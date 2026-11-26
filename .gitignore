@@ -63,3 +63,6 @@ __pycache__/
 /models/
 /b5a_raw/
 *.csv.part
+
+# AEF local state
+.aef/state/
