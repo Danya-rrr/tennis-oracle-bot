@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "_task_format": {
+    "id": "T-001",
+    "title": "short imperative title",
+    "type": "feature | bugfix | refactor | research | experiment | chore",
+    "size": "S | M | L",
+    "status": "todo | in_progress | blocked | done | done-unverified | cancelled",
+    "branch": "aef/T-001-slug",
+    "acceptance": ["testable statement"],
+    "plan": [{"step": "goal", "verify": "command", "status": "todo | done"}],
+    "checks": {"tests": "pass | fail | not_run", "lint": "pass | fail | not_run", "review": "approve | changes_requested | not_run"},
+    "blocked_reason": "",
+    "next": "the very next concrete action",
+    "created": "YYYY-MM-DD",
+    "updated": "YYYY-MM-DD"
+  },
+  "tasks": [
+    {
+      "id": "T-000",
+      "title": "Connect project to AEF (onboarding audit)",
+      "type": "chore",
+      "size": "M",
+      "status": "done",
+      "branch": "aef/T-000-onboarding",
+      "acceptance": [
+        "project-profile.yaml has verified commands",
+        "project-context.md within 60 lines",
+        "architecture.md, state files and onboarding report written",
+        "committed on a local branch"
+      ],
+      "plan": [],
+      "checks": {"tests": "pass", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "",
+      "next": "",
+      "created": "2026-11-26",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-001",
+      "title": "Fix predictions.same_player for short surnames and non-ASCII letters",
+      "type": "bugfix",
+      "size": "M",
+      "status": "todo",
+      "branch": "aef/T-001-same-player-matching",
+      "acceptance": [
+        "'Li Y.' ~ 'Yu Li', 'Ng K.' ~ 'Kristie Ng', 'Sørensen L.' ~ 'Louise Sorensen' match",
+        "existing negatives (e.g. sisters Mirra/Erika) still do not match",
+        "fill_results finds candidates for pairs with surnames < 3 letters",
+        "regression tests fail before and pass after; full suite green"
+      ],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "",
+      "next": "Write failing tests in tests/test_predictions.py for the verified cases (itfbot/journals/predictions.py:49-69, 168-177)",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-002",
+      "title": "Add a spend cap to auto's Apify run-sync call",
+      "type": "bugfix",
+      "size": "S",
+      "status": "todo",
+      "branch": "aef/T-002-apify-auto-cap",
+      "acceptance": [
+        "_apify_run passes maxTotalChargeUsd from config/CLI",
+        "effective cap is printed in the run summary",
+        "test with netfake asserts the parameter is sent"
+      ],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "Needs owner decision on the cap value (e.g. $1 per call).",
+      "next": "Ask owner for the cap value; confirm run-sync endpoint accepts maxTotalChargeUsd (aef-researcher, Apify docs)",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-003",
+      "title": "Serialise journal read-modify-write with a per-file lock",
+      "type": "bugfix",
+      "size": "M",
+      "status": "todo",
+      "branch": "aef/T-003-journal-locks",
+      "acceptance": [
+        "predictions, positions and core_log rewrites hold util.file_lock on a sidecar lock",
+        "multiprocess test: two concurrent writers lose no rows",
+        "test_write_paths stays green"
+      ],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "",
+      "next": "aef-architect: choose lock granularity and check interaction with expguard guarded writers",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-004",
+      "title": "Refuse silent column loss in predictions._save",
+      "type": "bugfix",
+      "size": "S",
+      "status": "todo",
+      "branch": "aef/T-004-predictions-header-guard",
+      "acceptance": [
+        "save aborts (or backs up) when existing header has columns not in COLS",
+        "test with an old/extra-column file"
+      ],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "",
+      "next": "Read itfbot/journals/predictions.py:24-42 and core_log header check (core_log.py:36) for the existing pattern",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-005",
+      "title": "Redact secrets centrally before exception text reaches Telegram",
+      "type": "bugfix",
+      "size": "S",
+      "status": "todo",
+      "branch": "aef/T-005-redact-secrets",
+      "acceptance": [
+        "one redact() helper masks Apify/OddsPapi/Telegram tokens and api keys in URLs",
+        "used in auto_cmd (auto.py:28) and _apify_run HTTP error path (apify.py:577)",
+        "test: exception containing a token is masked in the sent message"
+      ],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "",
+      "next": "Inventory existing masking in apify.py:47 and oddspapi.py:157,318,330 to reuse",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-006",
+      "title": "Independent review of the 5 riskiest files",
+      "type": "research",
+      "size": "M",
+      "status": "todo",
+      "branch": "",
+      "acceptance": ["aef-code-reviewer report for predictions.py, oddspapi.py, core_cmds.py, core/match.py, apify.py with verified findings turned into tasks"],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "",
+      "next": "Brief aef-code-reviewer with the risk list from .aef/architecture.md",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-007",
+      "title": "Measure real test coverage baseline",
+      "type": "chore",
+      "size": "S",
+      "status": "todo",
+      "branch": "",
+      "acceptance": ["coverage report recorded in .aef/reports; uncovered modules listed"],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "",
+      "next": "Run the coverage command from project-profile.yaml (coverage 7.17.3 installed locally)",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-008",
+      "title": "Add Europe/Warsaw DST and day-boundary tests for predictions/review",
+      "type": "feature",
+      "size": "M",
+      "status": "todo",
+      "branch": "aef/T-008-dst-tests",
+      "acceptance": ["tests cover DST change days and midnight 'yesterday' boundary for record (late=1) and fill_results"],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "",
+      "next": "Find how times/dates are derived in predictions.py and auto.py (local time vs UTC)",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    },
+    {
+      "id": "T-009",
+      "title": "Update CLAUDE.md Structure (25 modules missing) and decide on dead asof.py",
+      "type": "chore",
+      "size": "S",
+      "status": "todo",
+      "branch": "aef/T-009-docs-structure",
+      "acceptance": ["every itfbot module listed under a group", "owner decision recorded for asof.py (delete/keep)"],
+      "plan": [],
+      "checks": {"tests": "not_run", "lint": "not_run", "review": "not_run"},
+      "blocked_reason": "Deleting asof.py needs owner confirmation.",
+      "next": "Draft the Structure section from .aef/architecture.md",
+      "created": "2026-11-27",
+      "updated": "2026-11-27"
+    }
+  ]
+}

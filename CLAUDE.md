@@ -83,3 +83,6 @@ OddsPapi (кефи), Telegram (сповіщення). Нові залежнос�
 - Не застосовувати поправку `calibration` всередині `core_match`: контур A працює з сирою моделлю.
 - Не коміти токени й файли стану; не читати `.apify_token`, `.telegram_token`, `.oddspapi_key`.
 - Не вводити платні виклики Apify/OddsPapi в перевірки: без `--yes`/кошторису вони лише оцінюють витрати.
+
+## AEF project context
+@.aef/project-context.md
