@@ -22,6 +22,7 @@ technology:
 commands:
   install: ""                                          # none: stdlib only
   test: "python -m unittest discover -s tests -b"      # verified 2026-11-27: 1095 tests OK, 2 skipped, 301 s
+  test_fast: "python -m unittest discover -s tests -p test_<name>.py -b"  # verified 2026-11-27: test_predictions.py, 31 OK, 9.6 s; run once per touched module
   test_one: "python -m unittest discover -s tests -p test_<name>.py -b"   # verified (per-file runs)
   test_pytest: "python -m pytest tests -q"             # found (pytest 8.3.5 installed locally, not on VPS), not run
   coverage: "python -m coverage run --source=itfbot -m unittest discover -s tests -b && python -m coverage report -m"   # found, not run
@@ -38,6 +39,7 @@ testing:
   known_expected_failures: ["test_market_audit D13 (@expectedFailure, documented)"]
   slow_markers: []
   duration: "5-8 min full suite (5-12 min under load)"
+  full_suite_seconds: 301        # measured 2026-11-27 (1095 OK, 2 skipped); expect up to ~720 under load
 
 agents:
   enabled: [aef-researcher, aef-architect, aef-qa-engineer, aef-code-reviewer]
