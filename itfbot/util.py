@@ -1,0 +1,211 @@
+"""Дрібні спільні допоміжні функції (розбір назв і дат, лінійна алгебра, log loss)."""
+import contextlib, datetime, json, math, os, re, sys, unicodedata
+
+from .config import DAY_UA
+
+
+class LockTimeout(OSError):
+    pass
+
+
+@contextlib.contextmanager
+def file_lock(path, timeout=120.0):
+    """Ексклюзивне блокування між процесами (fcntl.flock / msvcrt.locking) на окремому файлі. ОС знімає його, коли процес завершився
+    (зокрема аварійно), тож «завислого» блокування після збою не буває. Не дочекались за timeout -> LockTimeout (операцію не виконуємо)."""
+    import time as _t
+    fh = open(path, "a+b")
+    t0 = _t.time()
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if _t.time() - t0 > timeout:
+                    raise LockTimeout(f"блокування {os.path.basename(path)} не звільнилось за {timeout:.0f} с")
+                _t.sleep(0.05)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+@contextlib.contextmanager
+def atomic_write(path, mode="w", **kw):
+    """Запис через тимчасовий файл + os.replace: збій посередині запису не залишає обрізаний файл замість старого."""
+    tmp = path + ".tmp"
+    f = open(tmp, mode, **kw)
+    try:
+        yield f
+        f.close()
+        os.replace(tmp, path)
+    except BaseException:
+        f.close()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def publish_new(tmp, final):
+    """Атомарно публікує готовий тимчасовий файл під новою назвою БЕЗ перезапису: якщо final уже існує — FileExistsError.
+    os.replace тут не годиться: він мовчки перезаписав би файл, створений паралельним процесом. POSIX і NTFS: жорстке
+    посилання (атомарне, падає при наявній цілі); якщо посилання неможливі — os.rename (на Windows теж не перезаписує)."""
+    try:
+        os.link(tmp, final)
+    except FileExistsError:
+        raise
+    except (AttributeError, NotImplementedError, PermissionError, OSError) as e:
+        if isinstance(e, FileExistsError):
+            raise
+        if os.name != "nt":
+            raise
+        os.rename(tmp, final)
+        return
+    os.remove(tmp)
+
+
+@contextlib.contextmanager
+def atomic_new_csv(path, header, expect_rows):
+    """Новий CSV атомарно: запис у <path>.part (розширення не .csv, тож load_matches і K4 його не бачать), fsync, перевірка
+    (заголовок і кількість рядків), публікація без перезапису. Під час запису видно або нічого, або повний файл.
+    yield -> csv.writer (заголовок уже записано)."""
+    import csv as _csv
+    tmp = path + ".part"
+    f = open(tmp, "w", newline="", encoding="utf-8")
+    try:
+        w = _csv.writer(f)
+        w.writerow(header)
+        yield w
+        f.flush()
+        os.fsync(f.fileno())
+        f.close()
+        with open(tmp, newline="", encoding="utf-8") as g:
+            rows = list(_csv.reader(g))
+        if not rows or rows[0] != [str(h) for h in header] or len(rows) - 1 != expect_rows:
+            raise IOError(f"перевірка {os.path.basename(path)} не пройдена: рядків {max(len(rows) - 1, 0)} замість {expect_rows}")
+        publish_new(tmp, path)
+    except BaseException:
+        if not f.closed:
+            f.close()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def load_items(path):
+    """JSON-файл зі списком матчів (розклад, результати): зрозуміла помилка замість traceback; нерядкові елементи відкидаються."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        sys.exit(f"Не вдалося прочитати {os.path.basename(path)}: {e}")
+    if not isinstance(data, list):
+        sys.exit(f"{os.path.basename(path)}: очікується JSON-список матчів, а не {type(data).__name__}")
+    return [x for x in data if isinstance(x, dict)]
+
+
+# ---------- бектести ----------
+def _ll(p, y):
+    p = min(max(p, 1e-4), 1 - 1e-4)
+    return -(y * math.log(p) + (1 - y) * math.log(1 - p))
+
+
+def _solve(A, y):
+    n = len(A)
+    M = [A[i][:] + [y[i]] for i in range(n)]
+    for c in range(n):
+        piv = max(range(c, n), key=lambda r: abs(M[r][c]))
+        if abs(M[piv][c]) < 1e-12:
+            return None
+        M[c], M[piv] = M[piv], M[c]
+        for r in range(n):
+            if r != c:
+                f = M[r][c] / M[c][c]
+                if f:
+                    for k in range(c, n + 1):
+                        M[r][k] -= f * M[c][k]
+    return [M[i][n] / M[i][i] for i in range(n)]
+
+
+# ---------- імпорт результатів зі скрапера Flashscore (Apify) ----------
+def _truthy(x):
+    return x is True or str(x).strip().lower() in ("true", "1", "yes")
+
+
+def _ascii(s):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(c)).replace("ł", "l").replace("Ł", "L")
+
+
+def _fs_when(it):
+    """Час початку за Варшавою (UTC+1 взимку, +2 влітку — беремо локальний час комп'ютера)."""
+    stt = str(it.get("startTime") or "")
+    try:
+        dt = datetime.datetime.strptime(stt[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).astimezone()
+        return dt.strftime("%a %d.%m %H:%M")
+    except ValueError:
+        return str(it.get("date") or "")
+
+
+def _days(d):
+    y, m, dd = d // 10000, (d // 100) % 100, d % 100
+    return datetime.date(y, m, dd).toordinal()
+
+
+def _surf_norm(s):
+    s = (s or "").lower()
+    return "Clay" if "clay" in s or "ґрунт" in s or "грунт" in s else "Grass" if "grass" in s or "трав" in s \
+        else "Carpet" if "carpet" in s else "Hard" if "hard" in s or "хард" in s else ""
+
+
+# ---------- щоденний відбір з розкладу ----------
+def _item_when(it):
+    """(мітка часу, день, день тижня 0=Пн) для матчу з розкладу; час локальний."""
+    stt = str(it.get("startTime") or "")
+    try:
+        dt = datetime.datetime.strptime(stt[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).astimezone()
+        return DAY_UA[dt.weekday()] + dt.strftime(" %d.%m %H:%M"), dt.date().toordinal(), dt.weekday()
+    except ValueError:
+        pass
+    ds = str(it.get("date") or "")[:10]
+    try:
+        d = datetime.date(int(ds[:4]), int(ds[5:7]), int(ds[8:10]))
+    except ValueError:
+        d = datetime.date.today()
+    return DAY_UA[d.weekday()] + d.strftime(" %d.%m"), d.toordinal(), d.weekday()
+
+
+def _tokset(name):
+    return {t for t in re.sub(r"[^\w\s]", " ", str(name).lower()).split() if len(t) > 2}
+
+
+def _fnum(x):
+    try:
+        v = float(str(x).replace(",", "."))
+        return v if v > 1.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+_FOLD = str.maketrans({"ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ø": "o", "Ø": "O", "ß": "ss", "ı": "i"})     # літери, які NFKD не розкладає
+
+
+def norm_name(s):
+    """Ім'я без діакритики, регістру й розділових знаків: 'Zoë Ż-Kowalska' -> 'zoe z kowalska'."""
+    t = unicodedata.normalize("NFKD", (s or "").translate(_FOLD))
+    t = "".join(c for c in t if not unicodedata.combining(c)).lower()
+    return " ".join(re.sub(r"[^a-z0-9а-яіїєґ ]+", " ", t).split())

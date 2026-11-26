@@ -1,0 +1,27 @@
+# ADR-015, license firewall. Пишет только человек (guard-хук).
+# commercial_use: allowed | forbidden | unknown. Денежный контур (цена, отбор) принимает данные только из allowed;
+# unknown трактуется как запрет, пока ты не проверишь условия.
+sources:
+  sackmann_archive:
+    commercial_use: forbidden
+    license: CC BY-NC-SA 4.0
+    url: https://huggingface.co/datasets/Aneeshers/tennis-sackmann-archive
+  open_meteo_free:
+    commercial_use: forbidden
+    license: free tier — non-commercial
+    url: https://open-meteo.com/
+  tennis_data:
+    commercial_use: unknown       # V11: проверить условия сайта
+    url: http://www.tennis-data.co.uk/
+  oddspapi:
+    commercial_use: unknown       # V10: ToS по отчёту T0A
+    url: https://oddspapi.io/
+  odds_api_io:
+    commercial_use: unknown       # V10: ToS по отчёту T0A
+    url: https://odds-api.io/
+  itf_results_provider:
+    commercial_use: unknown       # V14: провайдер исходов ITF W по отчёту T0A; переименуй ключ под него
+  manual:
+    commercial_use: allowed       # цены, которые ты ввёл сам (T0C)
+  rules_primary_sources:
+    commercial_use: allowed       # правила формата матча из регламентов ITF/WTA/турниров (T07)

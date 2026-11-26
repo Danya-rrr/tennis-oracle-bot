@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/claude-code-settings.json",
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.apify_token)",
+      "Read(./.telegram_token)",
+      "Read(./.oddspapi_key)"
+    ]
+  }
+}

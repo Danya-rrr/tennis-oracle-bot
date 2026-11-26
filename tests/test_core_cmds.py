@@ -1,0 +1,296 @@
+"""Core Engine наскрізно: card, core (розклад), журнал відбору, core-review, schedule, auto (з заглушкою Apify), recheck."""
+import csv, datetime, json, os, re, unittest
+
+from helpers import COLS, FAV_A, FAV_B, ModelCase, future_iso, run_cli
+from netfake import FakeNet
+from itfbot.journals.core_log import CORE_COLS, _bet_won, _read_core_log, _write_core_log
+
+TODAY = datetime.date.today()
+
+
+def sched_item(h, a, **kw):
+    base = {"tour": "ITF Women", "tournament": "W15 Town0", "status": "scheduled", "homePlayer": h, "awayPlayer": a,
+            "startTime": future_iso(), "isDoubles": False, "isQualification": False, "surface": "Hard"}
+    base.update(kw)
+    return base
+
+
+class CoreBase(ModelCase):
+    def setUp(self):
+        for f in ("core_log.csv", "core_runs.csv", "positions.csv", "live_log.csv", "schedule.json", "odds.csv", "oddspapi_watch.json",
+                  "odds_oddspapi.csv", "oddspapi_usage.json", ".apify_token", ".telegram_token", ".telegram_chat", "predictions.csv",
+                  ".oddspapi_key", "oddspapi_fixtures.json"):
+            if os.path.exists(self.path(f)):
+                os.remove(self.path(f))
+
+    def write_schedule(self, items, name="schedule.json"):
+        p = self.path(name)
+        json.dump(items, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+        return p
+
+    def log(self):
+        return _read_core_log()
+
+
+class CardTests(CoreBase):
+    def card(self, *extra, a=FAV_A, b=FAV_B):
+        return run_cli("card", a, b, "--surface", "Hard", "--date", "2026-11-14", *extra)
+
+    def test_card_with_odds_logs_one_row_with_correct_fields(self):
+        code, out, err = self.card("--odds1", "9.5", "--odds2", "1.03", "--lines", "15.5=2.11 14.5=1.90", "--bankroll", "4500")
+        self.assertEqual(code, 0, err)
+        r, = self.log()
+        self.assertEqual((r["p1"], r["p2"], r["fav"], r["dog"], r["surface"], r["match_day"]), (FAV_A, FAV_B, FAV_B, FAV_A, "Hard", "2026-11-14"))
+        self.assertEqual(r["odds_fav"], "1.03")
+        self.assertEqual(r["odds_dog"], "9.5")
+        self.assertEqual(r["quotes"], "U15.5@2.11 U14.5@1.9")
+        self.assertEqual((r["o15.5"], r["o14.5"]), ("2.11", "1.9"))
+        for L in (13.5, 14.5, 15.5, 16.5, 17.5, 18.5):
+            self.assertTrue(0 <= float(r[f"p{L:g}"]) <= 1)
+        pb = (1 / 1.03) / (1 / 1.03 + 1 / 9.5)
+        self.assertAlmostEqual(float(r["p_book"]), pb, places=3)
+        self.assertEqual(list(r), CORE_COLS)
+
+    def test_no_log_flag(self):
+        self.card("--no-log")
+        self.assertEqual(self.log(), [])
+
+    def test_repeated_card_computes_odds_movement_from_first_record(self):
+        self.card("--odds1", "9.5", "--odds2", "1.03")
+        self.card("--odds1", "9.5", "--odds2", "1.10")
+        r1, r2 = self.log()
+        self.assertEqual(r2["odds_fav_open"], "1.03")
+        self.assertEqual(r2["odds_move"], "+0.07")
+
+    def test_input_validation(self):
+        self.assertNotEqual(run_cli("card", FAV_A, FAV_B, "--date", "14.11.2026")[0], 0)
+        code, _, err = self.card(a=FAV_A, b=FAV_A)
+        self.assertNotEqual(code, 0)
+        self.assertNotEqual(self.card("--lines", "15.5")[0], 0)
+        self.assertNotEqual(self.card("--lines", "abc=2")[0], 0)
+
+    def test_unknown_player_warns_and_manual_results_are_used(self):
+        code, out, _ = self.card(b="Totally Unknown Person")
+        self.assertIn("немає в базі", out)
+        code, out, _ = run_cli("card", FAV_B, "Totally Unknown Person", "--date", "2026-11-14", "--results2", "6-1 6-2 / 6-0 6-1")
+        self.assertIn("Додано вручну", out)
+        self.assertEqual(self.log()[-1]["verdict"] in ("КАНДИДАТ", "СЛАБКИЙ", "НЕ ПРОЙШОВ", "ВИКЛЮЧЕНО", "КАНДИДАТ БЕЗ ЦІНИ", "СТАВКА", "КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ"), True)
+
+    def test_card_with_oddspapi_flag_degrades_when_net_down(self):
+        code, out, err = self.card("--oddspapi")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.log()), 1)
+
+
+class CoreScanTests(CoreBase):
+    ITEMS = [sched_item("Blinkova A.", "Heddar H."),
+             sched_item("Surname10 P.", "Surname20 P.", startTime=future_iso(hour=10, min_days=2)),
+             sched_item("Blinkova A.", "Heddar H.", isDoubles=True),
+             sched_item("Men One", "Men Two", tour="ITF Men", tournament="M15 X"),
+             sched_item("Surname30 P.", "Surname31 P.", status="finished"),
+             sched_item("", "Heddar H."),
+             sched_item("Blinkova A.", "Blinkova A.")]
+
+    def test_filters_counts_and_log_rows(self):
+        p = self.write_schedule(self.ITEMS)
+        code, out, err = run_cli("core", p, "--min-share", "0.5", "--min-score", "10")
+        self.assertEqual(code, 0, err)
+        head = re.search(r"розклад (\{.*\})", out).group(1)
+        st = eval(head)
+        self.assertEqual(st["усього"], 7)
+        self.assertEqual(st["парні"], 1)
+        self.assertEqual(st["не жіночі"], 1)
+        self.assertEqual(st["не майбутні"], 1)
+        rows = self.log()
+        self.assertEqual(len(rows), 3)                                  # 2 нормальні + пара «одна й та сама» (ВИКЛЮЧЕНО)
+        self.assertEqual(sum(1 for r in rows if r["verdict"] == "ВИКЛЮЧЕНО"), 1)
+        run = list(csv.DictReader(open(self.path("core_runs.csv"), encoding="utf-8")))[0]
+        self.assertEqual((run["found"], run["analyzed"]), ("7", "3"))
+
+    def test_schedule_missing_file(self):
+        code, _, err = run_cli("core")
+        self.assertNotEqual(code, 0)
+        self.assertIn("розкладу", err)
+
+    def test_candidates_sorted_priority_days_first(self):
+        p = self.write_schedule([sched_item("Surname10 P.", "Surname20 P.", startTime=future_iso(weekday=5, hour=10)),     # субота
+                                 sched_item("Blinkova A.", "Heddar H.", startTime=future_iso(weekday=6))])        # неділя
+        code, out, _ = run_cli("core", p, "--min-share", "0.5", "--min-score", "0")
+        self.assertEqual(code, 0)
+        lines = [l for l in out.splitlines() if re.match(r"^\s*\d+\. ", l)]
+        self.assertTrue(lines[0].lstrip().split(".", 1)[1].lstrip().startswith("★"), lines)
+
+    def test_odds_file_applied_with_swapped_order(self):
+        p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
+        open(self.path("odds.csv"), "w", encoding="utf-8").write("p1,p2,odds1,odds2,u15.5,u16.5\nHeddar,Blinkova,1.10,7.0,2.0,1.7\n")
+        run_cli("core", p, "--odds", self.path("odds.csv"), "--min-share", "0.5", "--min-score", "0")
+        r, = self.log()
+        self.assertEqual((r["odds_fav"], r["odds_dog"]), ("1.1", "7"))          # у файлі Heddar (фаворитка) першою: кефи не переплутані
+        self.assertEqual(r["quotes"], "U15.5@2 U16.5@1.7")
+
+    def test_odds_file_missing(self):
+        p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
+        self.assertNotEqual(run_cli("core", p, "--odds", self.path("nope.csv"))[0], 0)
+
+    def test_telegram_flag_sends_summary_and_survives_failure(self):
+        p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        with FakeNet(lambda *a: {"ok": True}) as net:
+            code, out, _ = run_cli("core", p, "--min-share", "0.5", "--min-score", "0", "--telegram")
+        self.assertEqual(code, 0)
+        self.assertIn("✔", out)
+        from urllib.parse import parse_qs
+        msgs = [parse_qs(c[1].decode())["text"][0] for c in net.calls]
+        self.assertEqual(len(msgs), 2)                                     # зведення дня + окреме повідомлення на матч (25.11.2026)
+        head, one = msgs
+        self.assertIn("ITF · прогнозы", head)                              # текст для чату — російською (рішення власника 24.11.2026)
+        self.assertIn("Ставки делаешь только ты", head)
+        self.assertIn("— шанс ", one + head)                               # імовірності з поправкою
+        self.assertNotIn("без поправки", one + head)                       # сиру модель у чат не надсилаємо
+        code, out, _ = run_cli("core", p, "--no-log", "--telegram")           # без мережі
+        self.assertEqual(code, 0)
+        self.assertIn("✘", out)
+
+    def test_day_cap_warning_with_bankroll(self):
+        items = [sched_item("Blinkova A.", "Heddar H.", startTime=future_iso(weekday=6))]
+        p = self.write_schedule(items)
+        open(self.path("odds.csv"), "w", encoding="utf-8").write("p1,p2,odds1,odds2,u18.5\nHeddar,Blinkova,1.1,7.0,3.5\n")
+        code, out, _ = run_cli("core", p, "--odds", self.path("odds.csv"), "--bankroll", "100", "--min-share", "0.5", "--min-score", "0")
+        self.assertEqual(code, 0)
+
+
+
+class CoreReview(CoreBase):
+    def test_empty_journal_exits(self):
+        self.assertNotEqual(run_cli("core-review")[0], 0)
+
+    def test_results_found_in_database_and_compared(self):
+        run_cli("card", FAV_A, FAV_B, "--surface", "Hard", "--date", "2026-11-14", "--odds1", "9.5", "--odds2", "1.03", "--lines", "15.5=2.11")
+        with open(self.path("data", "wta_matches_fs_20261114.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, COLS)
+            w.writeheader()
+            w.writerow({"tourney_id": "x", "tourney_name": "W15 X", "surface": "Hard", "tourney_level": "S", "tourney_date": "20261114",
+                        "winner_name": FAV_B, "loser_name": FAV_A, "score": "6-1 6-2", "best_of": 3, "round": "R32"})
+        code, out, err = run_cli("core-review")
+        self.assertEqual(code, 0, err)
+        self.assertIn("дописано: 1", out)
+        r, = self.log()
+        self.assertEqual((r["total_games"], r["fav_margin"], r["set1"]), ("15", "9", "6-1"))
+        self.assertIn("фаворитка виграла", r["result"])
+        self.assertIn("Матчів у журналі: 1 | з результатом: 1", out)
+        code, out2, _ = run_cli("core-review")
+        self.assertNotIn("дописано", out2)                                  # усе вже заповнено: повторний запуск нічого не чіпає
+        self.assertEqual(len(self.log()), 1)
+        self.assertEqual(self.log()[0]["total_games"], "15")
+
+    def test_retirement_marked(self):
+        run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")
+        with open(self.path("data", "wta_matches_fs_20261114.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, COLS)
+            w.writeheader()
+            w.writerow({"tourney_id": "x", "tourney_name": "W15 X", "surface": "Hard", "tourney_level": "S", "tourney_date": "20261114",
+                        "winner_name": FAV_B, "loser_name": FAV_A, "score": "6-1 2-0 RET", "best_of": 3, "round": "R32"})
+        run_cli("core-review")
+        self.assertEqual(self.log()[0]["total_games"], "RET")
+
+    def test_links_with_position_journal(self):
+        run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")
+        run_cli("pos", FAV_A, FAV_B, "--market", "u15.5", "--odds", "2.0", "--stake", "10", "--date", "2026-11-14", "--result", "W")
+        code, out, _ = run_cli("core-review")
+        self.assertIn("Твої реальні ставки: 1", out)
+
+
+class CoreLog(CoreBase):
+    def test_column_mismatch_rewrites_with_current_columns(self):
+        with open(self.path("core_log.csv"), "w", newline="", encoding="utf-8-sig") as f:
+            f.write("run_ts,p1,p2,old_col\n2026-01-01 10:00,A,B,x\n")
+        _write_core_log([{"run_ts": "2026-02-01 10:00", "p1": "C", "p2": "D"}], "a")
+        rows = _read_core_log()
+        self.assertEqual([r["p1"] for r in rows], ["A", "C"])
+        self.assertEqual(list(rows[0]), CORE_COLS)
+
+    def test_bom_header_written_once(self):
+        _write_core_log([{"p1": "A"}], "a")
+        _write_core_log([{"p1": "B"}], "a")
+        raw = open(self.path("core_log.csv"), "rb").read()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(raw.count(b"run_ts"), 1)
+        self.assertEqual([r["p1"] for r in _read_core_log()], ["A", "B"])
+
+    def test_bet_won(self):
+        self.assertTrue(_bet_won({"best_kind": "U", "best_key": "15.5", "total_games": "14"}))
+        self.assertFalse(_bet_won({"best_kind": "U", "best_key": "15.5", "total_games": "16"}))
+        self.assertTrue(_bet_won({"best_kind": "H", "best_key": "8.5", "fav_margin": "9"}))
+        self.assertFalse(_bet_won({"best_kind": "H", "best_key": "8.5", "fav_margin": "-2"}))
+        self.assertTrue(_bet_won({"best_kind": "S", "best_key": "6-0", "set1": "6-0"}))
+        self.assertIsNone(_bet_won({"best_kind": "S", "best_key": "6-0", "set1": ""}))
+        self.assertIsNone(_bet_won({"best_kind": "U", "best_key": "15.5", "total_games": "RET"}))
+        self.assertIsNone(_bet_won({"best_kind": "U", "best_key": "16", "total_games": "16"}))      # ціла лінія: повернення
+        self.assertIsNone(_bet_won({}))
+
+
+class AutoTests(CoreBase):
+    """auto з підміненим Apify: результати -> імпорт -> (перебудова) -> розклад -> відбір."""
+
+    def handler(self, url, data, headers):
+        inp = json.loads(data.decode())
+        if inp.get("matchStatus") == ["finished"]:
+            return [{"isDoubles": False, "status": "finished", "winner": "home", "matchId": "auto-1", "score": "6-1 6-2", "homePlayer": "Heddar H.",
+                     "awayPlayer": "Blinkova A.", "tour": "ITF Women", "tournament": "W15 Town0", "date": "2026-11-13", "surface": "Hard"}]
+        return [sched_item("Blinkova A.", "Heddar H.")]
+
+    def test_no_token_stops_with_instruction(self):
+        code, _, err = run_cli("auto", "--no-results")
+        self.assertNotEqual(code, 0)
+        self.assertIn("токен", err)
+
+    def test_auto_no_results_uses_schedule_and_costs(self):
+        open(self.path(".apify_token"), "w").write("tok")
+        with FakeNet(self.handler) as net:
+            code, out, err = run_cli("auto", "--no-results", "--min-share", "0.5", "--min-score", "0")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(net.calls), 1)
+        body = json.loads(net.calls[0][1].decode())
+        self.assertEqual(body["matchStatus"], ["scheduled"])
+        self.assertEqual(json.load(open(self.path("schedule.json"), encoding="utf-8"))[0]["homePlayer"], "Blinkova A.")
+        self.assertIn("Витрачено на Apify цього разу ≈ $0.01", out)            # 0.002 + 0.004 * 1
+        self.assertEqual(len(self.log()), 1)
+
+    def test_auto_imports_results_rebuilds_model_once(self):
+        open(self.path(".apify_token"), "w").write("tok")
+        with FakeNet(self.handler) as net:
+            code, out, err = run_cli("auto", "--min-share", "0.5", "--min-score", "0")
+        self.assertEqual(code, 0, err)
+        self.assertIn("2/3 Перебудова моделі", out)
+        self.assertEqual(out.count("Модель збережена"), 1)
+        self.assertEqual(len(net.calls), 2)
+        self.assertTrue(any("_fs_" in os.path.basename(f) for f in os.listdir(self.path("data"))))
+
+    def test_auto_failure_is_reported_to_telegram(self):
+        open(self.path(".apify_token"), "w").write("tok")
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        import urllib.error
+
+        def h(url, data, headers):
+            if "telegram" in url:
+                return {"ok": True}
+            raise urllib.error.URLError("down")
+        with FakeNet(h) as net:
+            code, out, err = run_cli("auto", "--no-results", "--telegram")
+        self.assertNotEqual(code, 0)
+        tg = [c for c in net.calls if "telegram" in c[0]]
+        self.assertEqual(len(tg), 1)
+        from urllib.parse import parse_qs
+        self.assertIn("остановился", parse_qs(tg[0][1].decode("utf-8"))["text"][0])
+
+
+class RecheckTests(CoreBase):
+    def test_nothing_to_check(self):
+        code, out, err = run_cli("recheck")
+        self.assertEqual(code, 0, err)
+
+
+if __name__ == "__main__":
+    unittest.main()

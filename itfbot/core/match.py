@@ -1,0 +1,446 @@
+"""Core Engine: оцінка одного матчу, друк картки, зіставлення імен."""
+import datetime, math, re, sys
+
+from .. import model
+from ..config import (
+    CAT_NAMES, CAT_W, CF_NAMES, CORE_HCP, CORE_LINES, CORE_MIN_EDGE, CORE_MIN_SCORE, CORE_MIN_SHARE, DAY_UA,
+    DEFAULT_TAX, FAV_MIN_N, MAX_STAKE_PCT, ODDS_HI, ODDS_LO, PRIO_DAYS, PUSH_REFUND_FULL, STALE_DAYS, SURFACES, WIN_TAX_FROM,
+)
+from .distributions import (
+    LM_UMIN, _cls, _lm_p, _lm_z, _lo_step, _mkt_name, _mkt_p, _mkt_push, _u_lo, core_dist, core_market,
+)
+from .scoring import _ftxt, core_score, core_total
+from .state import Core, NoCore, P_LAST, P_N, _dstr, _me, _side_full, core_x
+from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name
+from ..model import load_model
+from ..players import load_aliases
+
+
+def core_ctx(model_path=None, dq_path=None, expect=None):
+    """Без аргументів — як до контуру A (model.json). З явними шляхами (версії реєстру контуру A) — перевірене читання
+    model.read_model (SHA до розбору, dq обов'язковий) БЕЗ зміни глобального стану модуля model."""
+    if model_path is None and dq_path is None and expect is None:
+        elo, tot, pt = load_model()
+        return _ctx_from(model._CORE_RAW, model._DQ_RAW, elo, tot, pt)
+    from ..ratings import Elo, Totals
+    r = model.read_model(model_path or model.MODEL_FILE, dq_path or model.DQ_FILE, expect)
+    d = r["model"]
+    try:
+        elo, tot, pt = Elo.load(d["elo"]), Totals.load(d["totals"]), d.get("pt", {})
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise model.ModelIntegrityError("model: структура не від цієї версії бота")
+    ctx = _ctx_from(d.get("core"), r["dq"], elo, tot, pt)
+    ctx["model_sha256"], ctx["dq_sha256"] = r["model_sha256"], r["dq_sha256"]
+    return ctx
+
+
+def _ctx_from(raw, dq_raw, elo, tot, pt):
+    if not raw or raw.get("names") != CF_NAMES:
+        raise NoCore()
+    bins = {}
+    for k, bn in raw["bins"].items():
+        c, j = k.split("|")
+        bins[(int(c), int(j))] = [bn[0], bn[1], {int(t): v for t, v in bn[2].items()},
+                                  {int(t): v for t, v in bn[3].items()}, bn[4], bn[5]]
+    C = Core.load(raw["state"])
+    from ..dataquality import Live
+    dq = Live(dq_raw) if dq_raw else None
+    return {"dq": dq, "elo": elo, "tot": tot, "pt": pt, "C": C, "w": raw["w"], "bins": bins, "day": raw["state"]["day"], "n": raw.get("n", 0),
+            "months": {int(k): v for k, v in (raw.get("months") or {}).items()},
+            "lm": {"b": {float(k): v for k, v in raw["lm"]["b"].items()}, "use": {float(k): v for k, v in raw["lm"]["use"].items()}}
+            if raw.get("lm") else None}
+
+
+def _db_gaps(ctx):
+    """Прогалини всередині бази: місяці за останній рік до її кінця, де матчів менше чверті від звичного.
+    Повертає текст на кшталт '07.2026–10.2026' або ''. (Те, що база закінчилась давно, показує окреме попередження.)"""
+    months = ctx.get("months") or {}
+    if len(months) < 12:
+        return ""
+    vals = sorted(months.values())
+    usual = vals[len(vals) // 2]
+    end = datetime.date.fromordinal(ctx["day"])
+    y, mo, keys = end.year, end.month, []
+    for _ in range(12):
+        mo -= 1
+        if mo == 0:
+            y, mo = y - 1, 12
+        keys.append(y * 100 + mo)
+    bad = sorted(k for k in keys if months.get(k, 0) < 0.25 * usual)
+    if not bad:
+        return ""
+    runs, a_, b_ = [], bad[0], bad[0]
+    for k in bad[1:]:
+        nxt = b_ + 1 if b_ % 100 < 12 else (b_ // 100 + 1) * 100 + 1
+        if k == nxt:
+            b_ = k
+        else:
+            runs.append((a_, b_))
+            a_ = b_ = k
+    runs.append((a_, b_))
+    f = lambda k: f"{k % 100:02d}.{k // 100}"
+    return ", ".join(f(x) if x == z else f"{f(x)}–{f(z)}" for x, z in runs)
+
+
+def _db_warn(ctx, day, scan=False):
+    """Попередження про свіжість бази перед звітом (day = день матчу або сьогодні для розкладу)."""
+    late = day - ctx["day"]
+    if late > 10 and scan:
+        print(f"⚠ База закінчується {_dstr(ctx['day'])} ({late} дн. тому). Форма, навантаження і нові гравчині після цієї дати моделі невідомі. "
+              f"Поповнити: {_me()} backfill (спершу покаже ціну)")
+    elif late > 10:
+        print(f"⚠ База закінчується {_dstr(ctx['day'])}, за {late} дн. до матчу. Свіжішу форму і нових гравчинь модель не бачить: онови через auto.")
+    gaps = _db_gaps(ctx)
+    if gaps:
+        print(f"⚠ У базі майже немає матчів за {gaps}. Хто грав лише тоді, виглядає так, ніби мав перерву, а нові гравчині здаються дебютантками. "
+              f"Свіжі матчі гравчинь-кандидаток: auto --fill-usd 1 або {_me()} fill; усю базу: {_me()} backfill (обидві спершу показують ціну).")
+
+
+def _core_ctx_or_exit():
+    try:
+        return core_ctx()
+    except NoCore:
+        sys.exit(f"У model.json ще немає Core Engine (модель зібрана старою версією). Запусти один раз: {_me()} build")
+
+
+def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=None, quoted=None, tax=DEFAULT_TAX,
+               bankroll=None, min_share=CORE_MIN_SHARE, min_score=CORE_MIN_SCORE, meta=None, manual=False):
+    """Повна оцінка матчу n1 - n2. odds12 = (кеф на n1, кеф на n2); quoted = [(тип, ключ, кеф)], тип U/H/S.
+    Нічого не друкує: повертає словник для показу і журналу."""
+    C, elo = ctx["C"], ctx["elo"]
+    # Якщо база свіжа, дні рахуємо до дня матчу. Якщо стара, то перерву й навантаження міряємо до кінця бази:
+    # інакше всі гравчині виглядали б так, ніби давно не грають, хоча база просто не знає їхніх свіжих матчів.
+    dref = day if day - ctx["day"] <= 10 else ctx["day"] + 3
+    x, _, _ = core_x(C, elo, n1, n2, surf, day, qual, dref)
+    s = min(max(0.5 + sum(wk * xk for wk, xk in zip(ctx["w"], x)), 0.03), 0.97)
+    fav1 = s >= 0.5
+    fav, dog = (n1, n2) if fav1 else (n2, n1)
+    u = max(s, 1.0 - s)
+    F, D = _side_full(C, fav, surf, day, dref), _side_full(C, dog, surf, day, dref)
+    cls = _cls(F["n"], D["n"])
+    dm = core_dist(ctx["bins"], u, cls)
+    dl = _lo_step(lambda v: core_dist(ctx["bins"], v, cls), u, F["var"], D["var"], dm["sh"]) if dm else None
+    if dm is None or dl is None:
+        sys.exit(f"У моделі немає розподілів з історії (замало матчів у базі). Спершу: {_me()} download, потім build")
+    mk, ml = core_market(dm), core_market(dl)
+    lm, lm_used = ctx.get("lm"), []
+    if lm and cls != 2 and u >= LM_UMIN and any(lm["use"].values()):
+        sg = 1.0 if fav1 else -1.0
+        ulo = _u_lo(u, F["var"], D["var"])
+        pu, pul = dict(mk["pu"]), dict(ml["pu"])
+        for L in CORE_LINES:
+            if lm["use"].get(L):
+                pu[L] = _lm_p(lm["b"][L], _lm_z(u, cls, qual, sg * x[5], sg * x[10], sg * x[11]))
+                pul[L] = _lm_p(lm["b"][L], _lm_z(ulo, cls, qual, sg * x[5], sg * x[10], sg * x[11]))
+                lm_used.append(L)
+        hi_p = hi_l = 0.0
+        for L in CORE_LINES:                 # імовірність не може спадати з ростом лінії; песимістична не вища за основну
+            hi_p = pu[L] = max(pu[L], hi_p)
+            hi_l = pul[L] = min(max(pul[L], hi_l), pu[L])
+        mk, ml = dict(mk, pu=pu), dict(ml, pu=pul)
+    of = od = None
+    if odds12 and (odds12[0] or odds12[1]):
+        of, od = (odds12[0], odds12[1]) if fav1 else (odds12[1], odds12[0])
+        if not of:                       # кеф дали лише на одну, і це не фаворитка моделі
+            of, od = None, None
+    ident = 0.5 if "heur" in (st1, st2) or "amb" in (st1, st2) else 1.0
+    subs, why, pos, neg, data, excl = core_score(F, D, surf, mk["sh"], mk["pu"][16.5], mk["pw"], (of, od) if of else None,
+                                                 ident, mk["n"], True, [(k, o) for kind, k, o in (quoted or []) if kind == "U"])
+    if "amb" in (st1, st2):
+        excl = [("amb", ())]
+    if manual:
+        data.append(("manual", ()))
+    if day - ctx["day"] > 10:
+        data.append(("db_old", (_dstr(ctx["day"]), day - ctx["day"])))
+    score = core_total(subs)
+    share = mk["sh"]
+    if excl:
+        verdict = "ВИКЛЮЧЕНО"
+    elif share < min_share:
+        verdict = "НЕ ПРОЙШОВ"
+    elif score < min_score:
+        verdict = "СЛАБКИЙ"
+    else:
+        verdict = "КАНДИДАТ"
+    lines = []
+    for L in CORE_LINES:
+        p = mk["pu"][L]
+        pl = min(ml["pu"][L], p)
+        need = max((1.0 + CORE_MIN_EDGE) / (p * (1.0 - tax)), 1.0 / (pl * (1.0 - tax))) if pl > 0.02 else None
+        lines.append((L, p, pl, need))
+    bets, best, stake, cap = [], None, None, None
+    r_push = 1.0 if PUSH_REFUND_FULL else 1.0 - tax          # скільки повертається при push (ціла лінія): частка від ставки
+    for kind, key, o in (quoted or []):
+        if kind == "U" and key in mk["pu"]:
+            p, pl = mk["pu"][key], min(ml["pu"][key], mk["pu"][key])
+            pp = ppl = 0.0                                    # лінії .5: повернення неможливе
+        else:
+            p = _mkt_p(dm, kind, key)
+            pl = min(_mkt_p(dl, kind, key), p)
+            pp, ppl = _mkt_push(dm, kind, key), _mkt_push(dl, kind, key)
+        eff = o * (1.0 - tax)
+        b = eff - 1.0
+        e, el = p * eff + pp * r_push - 1.0, pl * eff + ppl * r_push - 1.0      # EV на 1 zł: виграш·eff + повернення − 1
+        bets.append({"kind": kind, "key": key, "odds": o, "p": p, "pl": pl, "pp": pp, "ppl": ppl, "be": (1.0 - pp * r_push) / eff, "e": e, "el": el,
+                     "need": max((1.0 + CORE_MIN_EDGE - pp * r_push) / (p * (1.0 - tax)), (1.0 - ppl * r_push) / (pl * (1.0 - tax))) if pl > 0.02 else None,
+                     "ok": e >= CORE_MIN_EDGE and el >= 0.0, "q": (el * abs(el) / b) if b > 0 else -9.0})
+    if verdict == "КАНДИДАТ" and bets:
+        good = [b for b in bets if b["ok"]]
+        if good and D["n"] == 0:
+            verdict = "КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ"      # про слабку база не знає нічого: ставку без перевірки не радимо
+        elif good:
+            # серед ліній із запасом спершу беремо тотал з кефом у пріоритетному діапазоні; якщо такого немає, найкращу з решти
+            pri = [b for b in good if b["kind"] == "U" and ODDS_LO <= b["odds"] <= ODDS_HI]
+            best = max(pri or good, key=lambda b: b["q"])
+            best["pri"] = bool(pri)
+            verdict = "СТАВКА"
+            eff = best["odds"] * (1.0 - tax)
+            # Стеля ставки вдвічі нижча, коли оцінка тримається на слабкій опорі: про слабшу майже нічого не відомо,
+            # букмекер бачить матч зовсім інакше, ніж база (тоді помиляється радше база, ніж ринок), або база застаріла.
+            half = "про слабку майже немає даних" if D["n"] < 3 else \
+                "букмекер оцінює матч зовсім інакше, ніж база" if any(c == "odds_gap" for c, _ in neg) else \
+                f"база закінчується за {day - ctx['day']} дн. до матчу" if day - ctx["day"] > 45 else \
+                "в однієї з гравчинь давно немає свіжих матчів у базі" if (F["days"] or 0) > 120 or (D["days"] or 0) > STALE_DAYS else ""
+            cap_pct = MAX_STAKE_PCT * (0.5 if half else 1.0)
+            f = min(0.25 * best["el"] / (eff - 1.0), cap_pct)
+            best["cap_pct"], best["cap_why"] = cap_pct, half
+            cap = math.floor(WIN_TAX_FROM / eff)
+            best["f"] = f
+            if bankroll:
+                stake = min(f * bankroll, cap)
+        else:
+            verdict = "КАНДИДАТ БЕЗ ЦІНИ"
+    q6 = min(subs[5] if subs[5] is not None else 0.0, 0.44 if D["n"] < 3 else 0.69 if D["n"] < 10 else 1.0)
+    # достовірність окремо від оцінки й імовірності: кількість матчів, свіжість, впізнавання гравчині, невизначеність рейтингу
+    nodata = D["n"] == 0 or F["n"] < FAV_MIN_N or any(c in ("fav_unknown", "fav_dead", "dog_dead", "amb") for c, _ in excl)
+    return {"n1": n1, "n2": n2, "fav": fav, "dog": dog, "F": F, "D": D, "surf": surf, "day": day, "qual": qual,
+            "wd": datetime.date.fromordinal(day).weekday(), "share": share, "share_lo": min(ml["sh"], share), "mk": mk, "ml": ml,
+            "subs": subs, "why": why, "pos": pos, "neg": neg, "data": data, "excl": excl, "score": score, "verdict": verdict,
+            "conf": "даних недостатньо" if nodata else "висока" if q6 >= 0.70 else "середня" if q6 >= 0.45 else "низька",
+            "of": of, "od": od, "pb": ((1.0 / of) / (1.0 / of + 1.0 / od) if od else None) if of else None,
+            "lines": lines, "bets": bets, "best": best, "stake": stake, "cap": cap, "tax": tax, "bankroll": bankroll,
+            "min_share": min_share, "min_score": min_score, "meta": meta or {},
+            "psr_f": C.psr(F["r"]), "psr_d": C.psr(D["r"]), "lm_used": lm_used}
+
+
+def _is_sel(v):
+    return v == "СТАВКА" or v.startswith("КАНДИДАТ")
+
+
+def _hist_item(C, e):
+    return f"{'В' if e[2] else 'П'} {e[10]} (PSR {C.psr(e[7]):.0f})"
+
+
+def _side_lines(C, S, role, surf):
+    out = []
+    if S["n"] == 0:
+        out.append(f"{role}  {S['name']} · у базі немає матчів; модель вважає її дебютанткою (PSR ≈{C.psr(S['r']):.0f} ±{C.psr_pm(S['var']):.0f})")
+        return out
+    n, cm = S["n"], S["cm"]
+    out.append(f"{role}  {S['name']} · PSR {C.psr(S['r']):.0f} ±{C.psr_pm(S['var']):.0f} · виграла {S['w']} з {n} матчів ({S['w'] / n:.0%})")
+    l2 = []
+    if S["gsh"] is not None:
+        l2.append(f"за всі матчі в базі взяла {S['gsh']:.0%} геймів" + (f" (проти явно слабших {S['fg'] / S['ft']:.0%})" if role == "СИЛЬНА" and S["ft"] else ""))
+    if role == "СИЛЬНА":
+        l2.append(f"розгромні перемоги {S['bw']} з {cm}")
+        if S["fn"]:
+            l2.append(f"проти явно слабших виграла {S['fw']} з {S['fn']}")
+        if S["beat"] is not None:
+            l2.append(f"середній PSR переможених {C.psr(S['beat']):.0f}")
+    else:
+        l2.append(f"розгромні поразки {S['hl']} з {cm}")
+        l2.append(f"матчі до 16 геймів {S['u16']} з {cm}")
+        if S["ut"]:
+            l2.append(f"проти явно сильніших бере {S['ug'] / S['ut']:.0%} геймів (матчів: {S['un']})")
+    if surf in SURFACES:
+        l2.append(f"на {surf}: виграла {S['sw']} з {S['sn']}")
+    out.append("        " + " | ".join(l2))
+    l3 = (f"        останній матч у базі {_dstr(S['last'])} ({S['age']} дн. до матчу) | "
+          f"{'перед кінцем бази' if S['rel'] else 'перед матчем'} за 7 днів матчів: {S['m7']}, за 14 днів: {S['m14']} (сетів: {S['sets14']})")
+    if S["ret"]:
+        l3 += f" | знялась під час матчу: {S['ret']}"
+    if S["wo"]:
+        l3 += f" | не вийшла на матч: {S['wo']}"
+    out.append(l3)
+    if S["h"]:
+        st = S["streak"]
+        ser = f"серія: {abs(st)} {'перемог' if st > 0 else 'поразок'} поспіль" if abs(st) >= 5 else \
+              f"серія: {abs(st)} {'перемоги' if st > 0 else 'поразки'} поспіль" if abs(st) >= 2 else ""
+        out.append(f"        останні {S['k10']}: виграла {S['w10']}" + (f" | {ser}" if ser else "") +
+                   f" | гра проти очікувань за 5 матчів: {100 * S['form']:+.0f} п.п.")
+        out.append("        " + " · ".join(_hist_item(C, e) for e in reversed(S["h"][-5:])))
+    return out
+
+
+def _conf_txt(c):
+    return c if c == "даних недостатньо" else "достовірність " + c
+
+
+def core_print(ev, C, full=True):
+    m, F, D, mk = ev["meta"], ev["F"], ev["D"], ev["mk"]
+    tax = ev["tax"]
+    print("─" * 92)
+    head = [m.get("when") or DAY_UA[ev["wd"]] + " " + _dstr(ev["day"])[:5]]
+    if ev["wd"] in PRIO_DAYS:
+        head[0] += " ★"
+    if m.get("t"):
+        head.append(str(m["t"]))
+    if ev["qual"]:
+        head.append("КВАЛ")
+    head.append(ev["surf"] or "покриття невідоме")
+    print(" | ".join(head))
+    print(f"{ev['n1']} — {ev['n2']}")
+    print(f"ВЕРДИКТ: {ev['verdict']} | оцінка {ev['score']:.0f}/100 | {_conf_txt(ev['conf'])}")
+    for fl in ev["excl"]:
+        print("   ✘ причина виключення: " + _ftxt(fl))
+    if ev["verdict"] == "НЕ ПРОЙШОВ":
+        print(f"   обов'язкова умова не виконана: очікувано ≈{ev['share']:.0%} геймів у фаворитки, а треба від {ev['min_share']:.0%}")
+    elif ev["verdict"] == "СЛАБКИЙ":
+        print(f"   розрив у рівні є, але оцінка нижча за поріг {ev['min_score']:.0f}: матч збережено в журналі для перевірки фільтрів")
+    print(f"Фаворитка за базою: {ev['fav']} · у цьому матчі очікувано ≈{ev['share']:.0%} геймів (песимістично {ev['share_lo']:.0%}) · "
+          f"виграє матч ≈{min(mk['pw'], 0.99):.0%} · у середньому {mk['mean']:.1f} геймів")
+    if ev["pb"] is not None:
+        print(f"Кеф на перемогу: {ev['of']:.2f} / {ev['od']:.2f} · букмекер дає фаворитці {ev['pb']:.0%}, модель {min(mk['pw'], 0.99):.0%} "
+              f"(різниця {100 * (mk['pw'] - ev['pb']):+.0f} п.п.)")
+    if full:
+        print("   Три різні числа: частка геймів гравчині за минулі матчі (у профілі), очікувана частка в цьому матчі (рядок вище),")
+        print("   імовірність кожної лінії тоталу (таблиця нижче). Оцінка 0–100 не є ймовірністю: це відповідність гіпотезі.")
+        print()
+        for ln in _side_lines(C, F, "СИЛЬНА", ev["surf"]) + _side_lines(C, D, "СЛАБКА", ev["surf"]):
+            print(ln)
+        print("\nОЦІНКА ПО КАТЕГОРІЯХ (скільки балів з можливих і чому):")
+        for i in range(10):
+            s = ev["subs"][i]
+            pts = f"{CAT_W[i] * s:>4.1f}/{CAT_W[i]:<2}" if s is not None else "   —   "
+            print(f"   {pts} {CAT_NAMES[i]}: {ev['why'][i] or 'немає даних'}")
+        if ev["pos"] or ev["neg"] or ev["data"]:
+            print("ФАКТОРИ:")
+            for sign, grp in (("+", ev["pos"]), ("−", ev["neg"]), ("?", ev["data"])):
+                for fl in grp:
+                    print(f"   {sign} {_ftxt(fl)}")
+    src = "усіх типів пар" if mk["pooled"] else "того ж типу"
+    print(f"\nТОТАЛИ: частота в {mk['n']:.0f} схожих матчах {src} з історії. Три кефи на кожну лінію (податок {tax:.0%}):")
+    print(f"   справедливий = 1 / імовірність; беззбитковий = той самий з податком; «від» = мінімально прийнятний:")
+    print(f"   очікуваний результат від +{CORE_MIN_EDGE:.0%} на ставку і не мінус у песимістичній оцінці.")
+    if full:
+        print("   (у матчі з двох сетів 6:x слабка бере щонайбільше: " + ", ".join(f"менше {L:g} = {int(L - 12.5)}" for L in CORE_LINES) + " геймів)")
+    for L, p, pl, need in ev["lines"]:
+        tail = f"від {need:.2f}" if need and need < 15 else "не ставити"
+        kf = f"справедливий {1.0 / p:.2f} · беззбитковий {1.0 / (p * (1.0 - tax)):.2f} · " if p > 0.02 and 1.0 / p < 30 else ""
+        print(f"   менше {L:g}: {p:>4.0%} (песимістично {pl:.0%})  →  {kf}{tail}")
+    if ev["lm_used"]:
+        print("   окрема модель лінії (на перевірці точніша за частоту в схожих матчах): " + ", ".join(f"менше {L:g}" for L in ev["lm_used"])
+              + ("; решта ліній: частота в схожих матчах" if len(ev["lm_used"]) < len(CORE_LINES) else ""))
+    fit = [(L, need) for L, p, pl, need in ev["lines"] if need and need <= ODDS_HI]
+    if fit:
+        print(f"   у пріоритетному діапазоні кефів {ODDS_LO:.2f}–{ODDS_HI:.2f} правило можуть пройти ставки на: "
+              + ", ".join(f"менше {L:g} (від {max(need, ODDS_LO):.2f})" for L, need in fit))
+    else:
+        print(f"   у пріоритетному діапазоні кефів {ODDS_LO:.2f}–{ODDS_HI:.2f} правило не пройде жодна лінія: потрібні вищі кефи")
+    ml = ev["ml"]
+    extra = []
+    for h in CORE_HCP:
+        p, pl = mk["hc"][h], min(ml["hc"][h], mk["hc"][h])
+        if p >= 0.15 and pl > 0.02:
+            extra.append(f"фора −{h:g}: {p:.0%} (від {max((1.0 + CORE_MIN_EDGE) / (p * (1.0 - tax)), 1.0 / (pl * (1.0 - tax))):.2f})")
+    p60, pl60 = mk["s1"]["6-0"], min(ml["s1"]["6-0"], mk["s1"]["6-0"])
+    if p60 >= 0.05 and pl60 > 0.01:
+        extra.append(f"1-й сет 6:0: {p60:.0%} (від {max((1.0 + CORE_MIN_EDGE) / (p60 * (1.0 - tax)), 1.0 / (pl60 * (1.0 - tax))):.2f})")
+    if extra:
+        print("   інші ринки: " + " · ".join(extra))
+    if ev["bets"]:
+        print(f"\nТВОЇ КЕФИ (податок {tax:.0%}; правило: очікуваний результат за моделлю від +{CORE_MIN_EDGE:.0%} на ставку і не мінус у песимістичній оцінці):")
+        for b in ev["bets"]:
+            mark = "✔ проходить правило" if b["ok"] else "✘ не проходить"
+            gap = f" | мінімально прийнятний {b['need']:.2f}, твій кеф {'вищий' if b['odds'] >= b['need'] else 'нижчий'} на {abs(b['odds'] - b['need']):.2f}" if b["need"] and b["need"] < 15 else ""
+            print(f"   {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f}: треба {b['be']:.1%}, модель {b['p']:.0%} (песимістично {b['pl']:.0%}) "
+                  f"→ очікуваний результат за моделлю {100 * b['e']:+.0f}% на ставку (песимістично {100 * b['el']:+.0f}%){gap}  {mark}")
+        b = ev["best"]
+        if b:
+            txt = f"НАЙКРАЩА ЛІНІЯ: {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f}" + ("" if b["pri"] else " (кеф поза пріоритетним діапазоном)")
+            if b["f"] < 0.001:
+                txt += " · ставка символічна (у песимістичній оцінці результат майже нульовий)"
+            elif ev["stake"] is not None:
+                txt += f" · ставка {ev['stake']:.0f} zł ({ev['stake'] / ev['bankroll']:.1%} банку)"
+            else:
+                txt += f" · ставка {b['f']:.1%} банку"
+            print(txt + f" — це 1/4 Kelly за песимістичною оцінкою, стеля {b['cap_pct']:.0%} банку на матч"
+                  + (f" (удвічі нижча, бо {b['cap_why']})" if b["cap_why"] else ""))
+            print("   Усі лінії одного матчу виграють і програють разом: це один ризик, тож ліміт спільний на весь матч.")
+            print(f"   Податок 10%: на купоні з цим кефом тримай ставку до {ev['cap']} zł, інакше виплата перейде 2 280 zł.")
+        elif ev["verdict"] == "КАНДИДАТ БЕЗ ЦІНИ":
+            print("   Матч підходить під гіпотезу, але за цими кефами правило не проходить: пропустити.")
+        elif ev["verdict"] == "КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ":
+            print("   За кефом правило проходить, але суперниці немає в базі, тож оцінка тримається на припущенні, що вона дебютантка.")
+            print("   Знайди її матчі на Flashscore і додай через --results (рахунки з її боку). Без цього бот ставку не радить.")
+        else:
+            print("   Матч не пройшов відбір, тому ставку бот не радить, навіть якщо кеф виглядає вигідним.")
+
+
+# ---------- пошук гравчинь ----------
+def _core_index(ctx):
+    elo, pt = ctx["elo"], ctx["pt"]
+    ctx["idx"] = _fs_index(elo, pt, "W")
+    low = {k.lower(): k for k in elo.n if pt.get(k) in (None, "W")}
+    for k in ctx["C"].prof:
+        low.setdefault(k.lower(), k)
+    ctx["low"] = low
+
+
+def core_resolve_fs(name, ctx):
+    """Ім'я з розкладу Flashscore -> (ім'я в базі, статус). ok = збіг однозначний; heur = найімовірніша з кількох тезок;
+    none = у базі немає; amb = кілька тезок, вибрати неможливо."""
+    idx, low, prof = ctx["idx"], ctx["low"], ctx["C"].prof
+    nm = name.strip()
+    exact = low.get(nm.lower())
+    sur, ini = _fs_parse_name(nm)
+    uniq = {}
+    if ini:
+        cands = _fs_cands(idx, sur, ini)
+        if len(ini) > 1:
+            c2 = [c for c in cands if len(c[2]) > 2 and c[2][1][0].lower() == ini[1]]
+            cands = c2 or cands
+        for full, n, _ in cands:
+            uniq[full] = n
+    if exact is not None:
+        if not uniq or exact in uniq:
+            return exact, "ok"
+        uniq[exact] = ctx["elo"].n.get(exact, 0)     # у базі є і скорочений запис (з імпорту), і повні імена тезок
+    if not uniq:
+        return nm, "none"
+    if len(uniq) == 1:
+        return next(iter(uniq)), "ok"
+    # кілька тезок: спершу ті, хто грав за останні 2 роки бази; якщо така одна, беремо її (з позначкою "перевір")
+    rec = {f: n for f, n in uniq.items() if f in prof and prof[f][P_N] and ctx["day"] - prof[f][P_LAST] <= 730}
+    if len(rec) == 1:
+        return next(iter(rec)), "heur"
+    top = sorted((rec or uniq).items(), key=lambda kv: -kv[1])
+    if top[0][1] >= 5 and top[0][1] >= 2 * top[1][1]:
+        return top[0][0], "heur"
+    return nm, "amb"
+
+
+def core_resolve_any(q, ctx):
+    """Ім'я, введене руками ('Blinkova', 'Anna Blinkova', 'Blinkova A.') -> (ім'я, статус, кандидати)."""
+    low = ctx["low"]
+    q = q.strip()
+    if q.lower() in low:
+        return low[q.lower()], "ok", []
+    al = load_aliases()
+    if q.lower() in al and al[q.lower()].lower() in low:
+        return low[al[q.lower()].lower()], "ok", []
+    from ..identity import canonical_for                      # реєстр ідентичностей: будь-яке відоме написання -> канонічне ім'я
+    cf = canonical_for(q)
+    if cf and cf.lower() in low:
+        return low[cf.lower()], "ok", []
+    full, st = core_resolve_fs(q, ctx)
+    if st in ("ok", "heur"):
+        return full, st, []
+    toks = [t for t in re.sub(r"[^\w\s-]", " ", q.lower()).split() if len(t) > 1]
+    hits = [k for lk, k in low.items() if toks and all(t in lk.split() for t in toks)]
+    if len(hits) == 1:
+        return hits[0], "ok", []
+    if len(hits) > 1:
+        hits.sort(key=lambda k: -ctx["elo"].n.get(k, 0))
+        return q, "amb", hits[:8]
+    return q, "none", []

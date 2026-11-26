@@ -1,0 +1,135 @@
+"""betting.py (податок, Келлі) і util.py (log loss, лінійна система, дати, назви)."""
+import datetime, math, unittest
+
+from itfbot.betting import eff_odds, kelly_stake
+from itfbot.config import MAX_KELLY_FRACTION, MAX_STAKE_PCT, WIN_TAX, WIN_TAX_FROM
+from itfbot.util import _ascii, _days, _fnum, _item_when, _ll, _solve, _surf_norm, _tokset, _truthy
+
+
+class EffOdds(unittest.TestCase):
+    def test_flat_tax(self):
+        self.assertAlmostEqual(eff_odds(2.0, 0.12), 1.76)
+        self.assertAlmostEqual(eff_odds(2.0, 0.0), 2.0)
+        self.assertAlmostEqual(eff_odds(2.0, 0.06), 1.88)
+
+    def test_no_stake_means_no_extra_tax(self):
+        self.assertAlmostEqual(eff_odds(100.0, 0.12), 88.0)
+
+    def test_extra_10pct_above_payout_limit(self):
+        o = 2.0
+        eff = o * 0.88
+        s_ok = WIN_TAX_FROM / eff                 # виплата рівно на межі: додаткового податку нема
+        self.assertAlmostEqual(eff_odds(o, 0.12, s_ok), eff)
+        self.assertAlmostEqual(eff_odds(o, 0.12, s_ok + 1), eff * (1 - WIN_TAX))
+
+    def test_monotone_in_odds(self):
+        self.assertLess(eff_odds(1.5, 0.12, 10), eff_odds(1.6, 0.12, 10))
+
+
+class Kelly(unittest.TestCase):
+    def test_no_edge_no_stake(self):
+        self.assertEqual(kelly_stake(0.5, 2.0, 1000, 0.12), (0.0, 0.0))      # eff 1.76: ev < 0
+
+    def test_formula_below_cap(self):
+        p, o, t = 0.58, 2.0, 0.12
+        b = o * (1 - t) - 1
+        full = (p * b - (1 - p)) / b
+        f, s = kelly_stake(p, o, 1000, t)
+        self.assertAlmostEqual(f, min(full * MAX_KELLY_FRACTION, MAX_STAKE_PCT))
+        self.assertAlmostEqual(s, f * 1000)
+
+    def test_capped_at_max_stake_pct(self):
+        f, s = kelly_stake(0.99, 3.0, 1000, 0.0)
+        self.assertEqual(f, MAX_STAKE_PCT)
+        self.assertAlmostEqual(s, MAX_STAKE_PCT * 1000)
+
+    def test_odds_with_nonpositive_net_win(self):
+        self.assertEqual(kelly_stake(0.9, 1.1, 1000, 0.12), (0.0, 0.0))      # після податку кеф ≤ 1
+
+    def test_stake_scales_with_bankroll(self):
+        self.assertAlmostEqual(kelly_stake(0.6, 2.2, 2000, 0.12)[1], 2 * kelly_stake(0.6, 2.2, 1000, 0.12)[1])
+
+
+class LogLoss(unittest.TestCase):
+    def test_values(self):
+        self.assertAlmostEqual(_ll(0.5, 1), math.log(2))
+        self.assertAlmostEqual(_ll(0.8, 1), -math.log(0.8))
+        self.assertAlmostEqual(_ll(0.8, 0), -math.log(0.2))
+
+    def test_clipped_not_infinite(self):
+        self.assertTrue(math.isfinite(_ll(0.0, 1)))
+        self.assertTrue(math.isfinite(_ll(1.0, 0)))
+        self.assertAlmostEqual(_ll(0.0, 1), _ll(1e-4, 1))
+
+
+class Solve(unittest.TestCase):
+    def test_known_system(self):
+        x = _solve([[2.0, 1.0], [1.0, 3.0]], [5.0, 10.0])
+        self.assertAlmostEqual(x[0], 1.0)
+        self.assertAlmostEqual(x[1], 3.0)
+
+    def test_needs_pivoting(self):
+        x = _solve([[0.0, 1.0], [1.0, 0.0]], [2.0, 3.0])
+        self.assertEqual([round(v, 9) for v in x], [3.0, 2.0])
+
+    def test_singular_returns_none(self):
+        self.assertIsNone(_solve([[1.0, 2.0], [2.0, 4.0]], [1.0, 2.0]))
+
+    def test_does_not_mutate_input(self):
+        A, y = [[2.0, 1.0], [1.0, 3.0]], [5.0, 10.0]
+        _solve(A, y)
+        self.assertEqual((A, y), ([[2.0, 1.0], [1.0, 3.0]], [5.0, 10.0]))
+
+    def test_3x3_residual(self):
+        A = [[4.0, -2.0, 1.0], [-2.0, 4.0, -2.0], [1.0, -2.0, 4.0]]
+        y = [11.0, -16.0, 17.0]
+        x = _solve(A, y)
+        for row, yy in zip(A, y):
+            self.assertAlmostEqual(sum(a * b for a, b in zip(row, x)), yy)
+
+
+class Helpers(unittest.TestCase):
+    def test_truthy(self):
+        for v in (True, "true", "True", " 1 ", "yes"):
+            self.assertTrue(_truthy(v), v)
+        for v in (False, None, "", "no", "0", "false", 0):
+            self.assertFalse(_truthy(v), v)
+
+    def test_ascii(self):
+        self.assertEqual(_ascii("Świątek Łukasz"), "Swiatek Lukasz")
+        self.assertEqual(_ascii("Zoë Hives"), "Zoe Hives")
+
+    def test_days_matches_date(self):
+        self.assertEqual(_days(20240229), datetime.date(2024, 2, 29).toordinal())
+        self.assertEqual(_days(20250101) - _days(20241231), 1)
+
+    def test_surf_norm(self):
+        for raw, exp in (("Clay", "Clay"), ("red clay", "Clay"), ("Hard", "Hard"), ("indoor hard", "Hard"), ("GRASS", "Grass"),
+                         ("Carpet", "Carpet"), ("", ""), (None, ""), ("грунт", "Clay"), ("трава", "Grass"), ("sand", "")):
+            self.assertEqual(_surf_norm(raw), exp, raw)
+
+    def test_tokset_drops_short_and_punctuation(self):
+        self.assertEqual(_tokset("Bosio, V."), {"bosio"})
+        self.assertEqual(_tokset("Ana-Maria De Silva"), {"ana", "maria", "silva"})
+
+    def test_fnum(self):
+        self.assertEqual(_fnum("2,11"), 2.11)
+        self.assertEqual(_fnum(1.9), 1.9)
+        for bad in ("", None, "x", "1.0", 1, "0.9"):
+            self.assertIsNone(_fnum(bad), bad)
+
+    def test_item_when_start_time_and_date_fallback(self):
+        label, day, _ = _item_when({"startTime": "2026-11-14T09:00:00"})
+        self.assertIn("14.11", label)
+        label2, day2, wd2 = _item_when({"date": "2026-11-15"})
+        self.assertEqual(label2, "Нд 15.11")
+        self.assertEqual(wd2, 6)
+        self.assertIn(day2 - day, (0, 1))
+
+    def test_item_when_bad_values_fall_back_to_today(self):
+        _, day, _ = _item_when({"startTime": "garbage", "date": "nonsense"})
+        self.assertEqual(day, datetime.date.today().toordinal())
+
+
+if __name__ == "__main__":
+    unittest.main()

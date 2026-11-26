@@ -1,0 +1,424 @@
+"""Журнал прогнозов predictions.csv и разбор «прогноз против факта» (pred-review, ежедневно в auto). Текст — на русском.
+
+Одна строка на матч (день + пара; одна и та же пара под разными написаниями имён — тоже одна строка, см. same_player).
+Прогноз записывается в момент запуска и обновляется следующими запусками до старта, пока нет результата; после результата
+строка не меняется. Матч, которого ещё не было в журнале, но чьё время по расписанию уже прошло (ITF часто начинает позже),
+записывается один раз с late=1 и дальше не обновляется. Факт (число геймов, кто выиграл, счёт) дописывается
+отдельно из базы после импорта результатов. Вероятности: u<L> — с поправкой (itfbot/calibration.py), m<L> — сырая модель;
+k<L> — минимальный кэф «ставить от» (calibration.need, налог запуска).
+"""
+import csv, datetime, math, os, re
+from collections import defaultdict
+
+from .. import calibration as cal
+from ..config import CORE_LINES, HERE, MODEL_FILE
+from ..core.match import _is_sel
+from ..core.state import _date_shift, _dord
+from ..data import load_matches
+from ..util import _ascii, atomic_write
+
+PRED_LOG = os.path.join(HERE, "predictions.csv")
+ODDS_HIST = os.path.join(HERE, "odds_history.csv")       # кэфы открытия/закрытия всех контор (пишет fill, Apify sports-odds-lab)
+CLOSE_BOOKS = ("Superbet.pl", "STS.pl", "Betclic.pl", "eFortuna.pl", "Pinnacle")
+DAY_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+COLS = (["match_day", "start", "tournament", "surface", "qual", "p1", "p2", "fav", "dog", "verdict", "score", "conf", "share",
+         "p_win", "mean_games"]
+        + [f"u{L:g}" for L in CORE_LINES] + [f"m{L:g}" for L in CORE_LINES] + [f"k{L:g}" for L in CORE_LINES]
+        + ["quotes", "cal", "model", "late", "first_ts", "last_ts", "total_games", "fav_won", "result", "close", "checked_ts"])
+
+
+def read():
+    if not os.path.exists(PRED_LOG):
+        return []
+    with open(PRED_LOG, newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def _save(rows):
+    """Переписывает журнал целиком (атомарно). BOM — чтобы Excel показывал кириллицу."""
+    with atomic_write(PRED_LOG, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=COLS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+
+
+def _key(day, a, b):
+    return (day, frozenset((a, b)))
+
+
+def _toks(name):
+    """Части имени без диакритики: (слова от 3 букв, инициалы). 'Dorofeeva-Rybas F.' -> ({'dorofeeva', 'rybas'}, {'f'})."""
+    t = re.sub(r"[^a-z ]+", " ", _ascii(name).lower()).split()
+    return {x for x in t if len(x) > 2}, {x for x in t if len(x) == 1}
+
+
+def same_player(a, b):
+    """Одна ли это игрок под разными написаниями: OddsPapi даёт 'Felitsata Dorofeeva-Rybas', Apify — 'Dorofeeva-Rybas F.'.
+    Нужна общая фамилия (слово от 3 букв), а инициалы, если есть, должны совпасть с первой буквой какого-то слова другого имени."""
+    if a == b:
+        return True
+    (wa, ia), (wb, ib) = _toks(a), _toks(b)
+    if not wa & wb:
+        return False
+    ra, rb = wa - wb, wb - wa                      # имена, кроме общей фамилии: Giorgia/Georgia — да, Mirra/Erika (сёстры) — нет
+    if ra and rb and not any(x[0] == y[0] for x in ra for y in rb):
+        return False
+    for ini, words, inis in ((ia, wb, ib), (ib, wa, ia)):
+        if ini and not any(any(w.startswith(c) for w in words) or c in inis for c in ini):
+            return False
+    return True
+
+
+def _same_pair(r, a, b):
+    return (same_player(r["p1"], a) and same_player(r["p2"], b)) or (same_player(r["p1"], b) and same_player(r["p2"], a))
+
+
+def _find(rows, day, a, b, pos=None):
+    """Индекс строки этого матча: сначала точное совпадение имён, затем нечёткое в тот же день. -> индекс или None."""
+    if pos is not None:
+        i = pos.get(_key(day, a, b))
+        if i is not None:
+            return i
+    for i, r in enumerate(rows):
+        if r["match_day"] == day and _same_pair(r, a, b):
+            return i
+    return None
+
+
+def merge_dups(rows):
+    """Склеивает строки одного матча под разными написаниями имён (та же дата и пара). Остаётся прогноз,
+    записанный до старта и последним; результат к нему дописывает fill_results. -> (строки, сколько убрано)."""
+    out, gone = [], 0
+    rank = lambda x: ((x.get("late") or "") != "1", x.get("last_ts") or "", _done(x))
+    for r in rows:
+        j = next((i for i, o in enumerate(out) if o["match_day"] == r["match_day"] and _same_pair(o, r["p1"], r["p2"])), None)
+        if j is None:
+            out.append(r)
+            continue
+        o = out[j]
+        keep = o if rank(o) >= rank(r) else r
+        keep["first_ts"] = min(filter(None, (o.get("first_ts"), r.get("first_ts"))), default=keep.get("first_ts", ""))
+        out[j] = keep
+        gone += 1
+    return out, gone
+
+
+def _model_id():
+    try:
+        return datetime.datetime.fromtimestamp(os.path.getmtime(MODEL_FILE)).strftime("%Y%m%d-%H%M")
+    except OSError:
+        return ""
+
+
+def record(evs, now=None):
+    """Дописывает или обновляет прогнозы. Прогноз фиксируется до старта: начавшийся матч (по времени расписания) не записывается
+    и не обновляется; строка с результатом тоже не меняется. -> (новых, обновлённых)."""
+    rows, gone = merge_dups(read())
+    pos = {_key(r["match_day"], r["p1"], r["p2"]): i for i, r in enumerate(rows)}
+    now = now or datetime.datetime.now()
+    ts, now_s = now.strftime("%Y-%m-%d %H:%M"), now.timestamp()
+    new = upd = 0
+    mid = _model_id()
+    for ev in evs:
+        md = datetime.date.fromordinal(ev["day"]).isoformat()
+        m, mk = ev.get("meta") or {}, ev["mk"]
+        late = m.get("ts") is not None and m["ts"] <= now_s
+        i = _find(rows, md, ev["n1"], ev["n2"], pos)
+        if late and i is not None:                  # прогноз уже зафиксирован (до старта или первым после) — не трогаем
+            continue
+        r = {"match_day": md, "start": m.get("when", ""), "tournament": m.get("t", ""), "surface": ev.get("surf") or "",
+             "qual": int(bool(ev.get("qual"))), "p1": ev["n1"], "p2": ev["n2"], "fav": ev["fav"], "dog": ev["dog"],
+             "verdict": ev["verdict"], "score": f"{ev['score']:.1f}", "conf": ev.get("conf", ""), "share": f"{ev['share']:.3f}",
+             "p_win": f"{min(mk['pw'], 0.99):.3f}", "mean_games": f"{mk['mean']:.1f}" if mk.get("mean") is not None else "",
+             "quotes": " ".join(f"{b['kind']}{b['key']}@{b['odds']:g}" for b in ev.get("bets", [])), "cal": cal.CAL_ID,
+             "model": mid, "late": "1" if late else "", "last_ts": ts}
+        for L, p, pl, _need in ev["lines"]:
+            if p is not None and L in CORE_LINES:
+                r[f"m{L:g}"], r[f"u{L:g}"] = f"{p:.3f}", f"{cal.under(p):.3f}"
+                k = cal.need(p, pl, ev.get("tax", 0.12)) if pl is not None else None
+                r[f"k{L:g}"] = f"{k:.2f}" if k else ""
+        if i is not None:
+            old = rows[i]
+            if (old.get("total_games") or "").strip():
+                continue
+            r["first_ts"] = old.get("first_ts") or ts
+            rows[i] = r
+            upd += 1
+        else:
+            r["first_ts"] = ts
+            pos[_key(md, ev["n1"], ev["n2"])] = len(rows)
+            rows.append(r)
+            new += 1
+    if new or upd or gone:
+        _save(rows)
+    return new, upd
+
+
+def fill_results(rows=None, today=None):
+    """Дописывает факт из базы для матчей, которые уже должны были пройти. -> (строки, сколько дописано, сколько ещё ждут)."""
+    rows = read() if rows is None else rows
+    rows, gone = merge_dups(rows)
+    today = today or datetime.date.today().isoformat()
+    need = [r for r in rows if not (r.get("total_games") or "").strip() and r["match_day"] <= today]
+    if not need:
+        if gone:
+            _save(rows)
+        return rows, 0, 0
+    dmin = int(min(r["match_day"] for r in need).replace("-", ""))
+    res = defaultdict(list)                  # слово фамилии -> матчи: в базе и в журнале имя может быть написано по-разному
+    for m in load_matches():
+        if m["tour"] == "W" and m["date"] >= _date_shift(dmin, -2):
+            for t in _toks(m["w"])[0] | _toks(m["l"])[0]:
+                res[t].append(m)
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    filled = 0
+    for r in need:
+        d0 = _dord(int(r["match_day"].replace("-", "")))
+        cand = {id(m): m for t in _toks(r["p1"])[0] | _toks(r["p2"])[0] for m in res.get(t, ())}.values()
+        cand = [m for m in cand if (same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"]))
+                or (same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"]))]
+        for m in sorted(cand, key=lambda m: (abs(_dord(m["date"]) - d0), m["w"] not in (r["p1"], r["p2"]))):
+            if abs(_dord(m["date"]) - d0) > 3:
+                break
+            fav_w = same_player(m["w"], r["fav"])
+            if m["total"] is None or m["ret"]:
+                r.update(total_games="RET", fav_won="", result="не доиграно")
+            else:
+                r.update(total_games=str(m["total"]), fav_won=str(int(fav_w)),
+                         result=" ".join(f"{x}-{y}" if fav_w else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
+            r["checked_ts"] = ts
+            filled += 1
+            break
+    closed = fill_close(rows)
+    if filled or gone or closed:
+        _save(rows)
+    return rows, filled, len(need) - filled
+
+
+def fill_close(rows):
+    """Кэфы закрытия «меньше» (последний кэф до старта) для матчей журнала из odds_history.csv — бесплатно, сколько есть:
+    туда попадают матчи игроков, которых подтягивал fill. Формат колонки close: '16.5:Superbet.pl=1.72,STS.pl=1.80 17.5:…'.
+    -> сколько строк дополнено."""
+    need = [r for r in rows if not (r.get("close") or "").strip() and _done(r)]
+    if not need or not os.path.exists(ODDS_HIST):
+        return 0
+    days = {r["match_day"] for r in need}
+    idx = defaultdict(list)
+    try:
+        with open(ODDS_HIST, newline="", encoding="utf-8") as f:
+            for o in csv.DictReader(f):
+                d = (o.get("start") or "")[:10]
+                if d in days and o.get("book") in CLOSE_BOOKS:
+                    idx[d].append(o)
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return 0
+    n = 0
+    for r in need:
+        got = defaultdict(dict)
+        for o in idx.get(r["match_day"], ()):
+            if not ((same_player(o["p1"], r["p1"]) and same_player(o["p2"], r["p2"]))
+                    or (same_player(o["p1"], r["p2"]) and same_player(o["p2"], r["p1"]))):
+                continue
+            try:
+                L, k = float(o["line"]), float(o.get("close_under") or o.get("open_under") or 0)
+            except ValueError:
+                continue
+            if L in CORE_LINES and k > 1:
+                got[L][o["book"]] = k
+        if got:
+            r["close"] = " ".join(f"{L:g}:" + ",".join(f"{b}={k:g}" for b, k in sorted(got[L].items())) for L in sorted(got))
+            n += 1
+    return n
+
+
+def _close(r):
+    """{линия: {контора: кэф закрытия}} из колонки close."""
+    out = {}
+    for part in (r.get("close") or "").split():
+        L, _, rest = part.partition(":")
+        try:
+            out[float(L)] = {b: float(k) for b, _, k in (x.partition("=") for x in rest.split(",") if "=" in x)}
+        except ValueError:
+            continue
+    return out
+
+
+def _taken(r):
+    """{линия: кэф} «меньше» из колонки quotes (кэфы конторы на момент прогноза, auto/core --oddspapi)."""
+    out = {}
+    for q in (r.get("quotes") or "").split():
+        if q.startswith("U") and "@" in q:
+            try:
+                L, k = q[1:].split("@")
+                out[float(L)] = float(k)
+            except ValueError:
+                continue
+    return out
+
+
+def _level(r):
+    m = re.match(r"\s*(W\d+)\b", r.get("tournament") or "")
+    return m.group(1) if m else "?"
+
+
+def _probs(r, kind="u"):
+    out = {}
+    for L in CORE_LINES:
+        v = (r.get(f"{kind}{L:g}") or "").strip()
+        if v:
+            out[L] = float(v)
+    return out
+
+
+def _done(r):
+    return (r.get("total_games") or "").strip().isdigit()
+
+
+def review_text(rows, day=None, sel_only=True):
+    """Разбор: прогнозы за день (по умолчанию вчера) против факта + накопленная калибровка. -> текст."""
+    day = day or (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    d = datetime.date.fromisoformat(day)
+    pick = [r for r in rows if r["match_day"] == day and (not sel_only or _is_sel(r["verdict"]))]
+    out = [f"ПРОГНОЗЫ ЗА {DAY_RU[d.weekday()]} {d.strftime('%d.%m')}: {len(pick)} (кандидаты отбора)"]
+    hits = n = 0
+    clvs = []
+    for r in sorted(pick, key=lambda r: r.get("start") or ""):
+        pc = _probs(r)
+        L = cal.main_line(pc)
+        if not _done(r):
+            why = "не доиграно" if r.get("total_games") == "RET" else "результата ещё нет в базе"
+            out.append(f"  · {r['fav']} — {r['dog']}: {why}" + (f" (прогноз <{L:g} {pc[L]:.0%})" if L else ""))
+            continue
+        tg = int(r["total_games"])
+        if L is None:
+            out.append(f"  · {r['fav']} — {r['dog']}: {tg} геймов ({r['result']})")
+            continue
+        ok = tg < L
+        n += 1
+        hits += ok
+        cl, tk = _close(r).get(L, {}), _taken(r).get(L)
+        mkt = ""
+        if cl:
+            best = max(cl.values())
+            mkt = f" · рынок к старту ≈{1 / best:.0%}"
+            if tk and "Superbet.pl" in cl:
+                clv = tk / cl["Superbet.pl"] - 1
+                clvs.append(clv)
+                mkt += f" · Superbet утром @{tk:.2f} → к старту @{cl['Superbet.pl']:.2f} (CLV {clv:+.0%})"
+        out.append(f"  {'✔' if ok else '✘'} {r['fav']} — {r['dog']}: {tg} геймов ({r['result']}) · прогноз <{L:g} {pc[L]:.0%}"
+                   + ("" if r.get("fav_won") == "1" else " · фаворитка проиграла") + mkt
+                   + (" · прогноз записан после времени по расписанию" if r.get("late") == "1" else ""))
+    if n:
+        exp = sum(_probs(r)[cal.main_line(_probs(r))] for r in pick if _done(r) and _probs(r))
+        out.append(f"  Итого: зашло {hits} из {n}; по прогнозу ожидалось ≈{exp:.1f}")
+    if clvs:
+        out.append(f"  CLV (Superbet: кэф утром против кэфа к старту): в среднем {sum(clvs) / len(clvs):+.1%} по {len(clvs)} матчам"
+                   " — плюс значит, что бот брал цену лучше рынка")
+    out += calib_table(rows, sel_only=sel_only)
+    return "\n".join(out)
+
+
+def calib_table(rows, sel_only=True, edges=(0.0, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01)):
+    """Накоплено: все линии всех матчей с результатом, по корзинам вероятности с поправкой."""
+    done = [r for r in rows if _done(r) and (not sel_only or _is_sel(r["verdict"]))]
+    if not done:
+        return []
+    B = defaultdict(lambda: [0, 0.0, 0.0, 0, 0.0])      # n, сумма прогноза с поправкой, сумма сырого, попаданий, Brier
+    for r in done:
+        tg = int(r["total_games"])
+        raw = _probs(r, "m")
+        for L, pc in _probs(r).items():
+            y = 1 if tg < L else 0
+            b = next(i for i in range(len(edges) - 1) if edges[i] <= pc < edges[i + 1])
+            B[b][0] += 1
+            B[b][1] += pc
+            B[b][2] += raw.get(L, pc)
+            B[b][3] += y
+            B[b][4] += (pc - y) ** 2
+    first = min(r["match_day"] for r in done)
+    out = [f"Накоплено с {first[8:10]}.{first[5:7]}: матчей с результатом {len(done)}; «меньше» по линиям 13.5–18.5:"]
+    for b in sorted(B):
+        n, s, sr, y, _br = B[b]
+        out.append(f"  прогноз {edges[b]:.0%}–{min(edges[b + 1], 1):.0%}: в среднем {s / n:.0%} → сбылось {y / n:.0%} · {n}")
+    out += metrics(done)
+    if len(done) < 100:
+        out.append("  Пока мало для вывода (нужно 100–200+ матчей).")
+    return out
+
+
+def _ll(p, y):
+    p = min(max(p, 1e-4), 1 - 1e-4)
+    return -math.log(p if y else 1 - p)
+
+
+def metrics(done):
+    """Brier и log loss (меньше — лучше) по всем линиям: с поправкой, сырая модель и, где есть кэфы закрытия, рынок без маржи;
+    попадания главной линии по уровням турнира; средний CLV Superbet. -> [строка]."""
+    S = {"u": [0, 0.0, 0.0], "m": [0, 0.0, 0.0]}
+    mk, both = [0, 0.0, 0.0], [0, 0.0]
+    lvl = defaultdict(lambda: [0, 0, 0.0])
+    byL = defaultdict(lambda: [0, 0, 0.0])                    # линия -> n, сбылось, сумма прогноза с поправкой
+    clvs = []
+    for r in done:
+        tg = int(r["total_games"])
+        pc, raw, cl, tk = _probs(r), _probs(r, "m"), _close(r), _taken(r)
+        for L, p in pc.items():
+            g = byL[L]
+            g[0] += 1
+            g[1] += tg < L
+            g[2] += p
+        for kind, pr in (("u", pc), ("m", raw)):
+            for L, p in pr.items():
+                y = tg < L
+                S[kind][0] += 1
+                S[kind][1] += (p - y) ** 2
+                S[kind][2] += _ll(p, y)
+        for L, books in cl.items():
+            if L in pc and books:
+                q = 1 / max(books.values())                  # лучший кэф «меньше» к старту -> грубая вероятность рынка (с маржой)
+                y = tg < L
+                mk[0] += 1
+                mk[1] += (q - y) ** 2
+                mk[2] += _ll(q, y)
+                both[0] += 1
+                both[1] += (pc[L] - y) ** 2
+            if L in tk and "Superbet.pl" in books:
+                clvs.append(tk[L] / books["Superbet.pl"] - 1)
+        L = cal.main_line(pc)
+        if L is not None:
+            g = lvl[_level(r)]
+            g[0] += 1
+            g[1] += tg < L
+            g[2] += pc[L]
+    out = []
+    n, b, ll = S["u"]
+    if n:
+        nm, bm, llm = S["m"]
+        out.append(f"  Brier {b / n:.3f} · log loss {ll / n:.3f} (сырая модель: {bm / max(nm, 1):.3f} · {llm / max(nm, 1):.3f}); меньше — лучше")
+    if mk[0]:
+        out.append(f"  Против рынка (линии с кэфом к старту, {mk[0]}): Brier бота {both[1] / both[0]:.3f}, рынка {mk[1] / mk[0]:.3f}")
+    if byL:                                                    # на истории 18.5 у кандидатов была завышена (CHANGELOG 26.11.2026)
+        out.append("  По линиям (прогноз → факт): " + " · ".join(
+            f"<{L:g} {g[2] / g[0]:.0%}→{g[1] / g[0]:.0%}" for L, g in sorted(byL.items())))
+    if lvl:
+        out.append("  Главная линия по уровням: " + " · ".join(
+            f"{k} {g[1]}/{g[0]} (ждали {g[2]:.1f})" for k, g in sorted(lvl.items(), key=lambda t: (t[0] == "?", t[0]))))
+    if clvs:
+        out.append(f"  CLV Superbet в среднем {sum(clvs) / len(clvs):+.1%} по {len(clvs)} линиям")
+    return out
+
+
+def pred_review_cmd(a):
+    """pred-review: дописать факт и показать разбор за день (по умолчанию вчера)."""
+    from ..integrations.telegram import tg_send
+    rows = read()
+    if not rows:
+        print(f"Журнал {os.path.basename(PRED_LOG)} пуст: его ведёт auto (и core) при каждом запуске.")
+        return
+    rows, filled, left = fill_results(rows)
+    print(f"Результатов дописано: {filled}; ещё ждут: {left} (результаты попадают в базу через auto).")
+    txt = review_text(rows, getattr(a, "day", None), sel_only=not getattr(a, "all", False))
+    print(txt)
+    if getattr(a, "telegram", False):
+        ok, msg = tg_send(txt)
+        print(("✔ " if ok else "✘ ") + msg)

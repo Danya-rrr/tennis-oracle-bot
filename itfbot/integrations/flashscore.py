@@ -1,0 +1,192 @@
+"""Імпорт результатів зі скрапера Flashscore і зіставлення скорочених імен."""
+import csv, datetime, os, re, sys
+from collections import defaultdict
+
+from .. import model
+from ..config import DATA_DIR, MODEL_FILE
+from ..data import load_matches
+from ..model import load_model
+from ..util import _ascii, _days, _truthy, load_items
+
+
+def _fs_parse_name(name):
+    """'Martinez Puche B.' -> ('martinez puche', ['b']); 'Glaser E. S.' -> ('glaser', ['e', 's'])."""
+    toks = name.replace(",", " ").split()
+    ini = []
+    while len(toks) > 1 and re.match(r"^[^\W\d_]\.?$", toks[-1]):
+        ini.insert(0, toks.pop()[0].lower())
+    return " ".join(toks).lower(), ini
+
+
+def _fs_index(elo, pt=None, tour=None):
+    """Індекс (прізвище, ініціал) -> гравці. Якщо задано tour, беремо лише гравців цього туру (щоб не плутати жінок і чоловіків)."""
+    idx = defaultdict(list)
+    for full, n in elo.n.items():
+        if pt and tour and pt.get(full) not in (None, tour):
+            continue
+        toks = full.split()
+        if len(toks) < 2:
+            continue
+        for k in (1, 2, 3):
+            if len(toks) > k:
+                idx[(" ".join(toks[-k:]).lower(), toks[0][0].lower())].append((full, n, toks))
+        for t in toks[1:]:                       # для складених прізвищ: 'Konishi Silva J.' -> 'Julia Konishi Camargo Silva'
+            idx[("#", _ascii(t).lower())].append((full, n, toks))
+    return idx
+
+
+def _fs_cands(idx, sur, ini):
+    cands = idx.get((sur, ini[0]), [])
+    if cands:
+        return cands
+    toks = [t for t in _ascii(sur).lower().split() if len(t) > 1]
+    if len(toks) < 2:
+        return []
+    lists = [idx.get(("#", t), []) for t in toks]
+    if not all(lists):
+        return []
+    common = set.intersection(*[{c[0] for c in l_} for l_ in lists])
+    return [c for c in lists[0] if c[0] in common and c[2][0][:1].lower() == ini[0]]
+
+
+_FS_LAST = {}                # {"day": останній день бази, "last": {ім'я: день останнього матчу}}, якщо в моделі є Core Engine
+
+
+def _fs_resolve(name, idx):
+    """Повне ім'я з бази, якщо збіг ОДНОЗНАЧНИЙ; інакше лишає як є (скорочене), щоб не склеїти різних людей."""
+    sur, ini = _fs_parse_name(name)
+    if not ini:
+        return name, False
+    cands = _fs_cands(idx, sur, ini)
+    if len(ini) > 1:
+        c2 = [c for c in cands if len(c[2]) > 2 and c[2][1][0].lower() == ini[1]]
+        cands = c2 or cands
+    uniq = {}
+    for full, n, _ in cands:
+        uniq[full] = n
+    if len(uniq) == 1:
+        return next(iter(uniq)), True
+    if len(uniq) > 1:
+        if _FS_LAST:                                  # серед тезок спершу ті, хто грав за останні 2 роки бази
+            rec = {f: n for f, n in uniq.items() if _FS_LAST["day"] - _FS_LAST["last"].get(f, 0) <= 730}
+            if len(rec) == 1:
+                return next(iter(rec)), True
+            uniq = rec or uniq
+        top = sorted(uniq.items(), key=lambda kv: -kv[1])
+        if top[0][1] >= 5 and (len(top) == 1 or top[0][1] >= 2 * top[1][1]):
+            return top[0][0], True
+    return name, False
+
+
+def import_flashscore_cmd(a):
+    path = a.file
+    if not os.path.exists(path):
+        sys.exit(f"Файлу {path} немає")
+    if path.lower().endswith(".json"):
+        items = load_items(path)
+    else:
+        with open(path, newline="", encoding="utf-8") as f:
+            items = list(csv.DictReader(f))
+    os.makedirs(DATA_DIR, exist_ok=True)
+    idxs, have_model = {}, os.path.exists(MODEL_FILE)
+    if have_model:
+        elo, _, pt_ = load_model()
+        if model._CORE_RAW:
+            _FS_LAST.update({"day": model._CORE_RAW["state"]["day"], "last": {p_: pr_[2] for p_, pr_ in model._CORE_RAW["state"]["prof"].items()}})
+        idxs = {"W": _fs_index(elo, pt_, "W"), "M": _fs_index(elo, pt_, "M")}  # окремо жінки/чоловіки, щоб не склеїти Estevez J. з Juan Estevez
+    else:
+        print("⚠ model.json нема: імена не зіставляються з базою (спочатку build). Скорочені імена створять окремих гравців.")
+    seen_path = os.path.join(DATA_DIR, ".fs_seen")
+    seen = set(open(seen_path).read().split()) if os.path.exists(seen_path) else set()
+    # існуючі матчі (щоб не рахувати двічі те, що вже є в базі Sackmann)
+    existing = defaultdict(list)
+    for m in load_matches():
+        existing[frozenset((m["w"], m["l"]))].append(m["date"])
+
+    st = defaultdict(int)
+    out = {"W": [], "M": []}
+    resolved = total_names = 0
+    for it in items:
+        st["усього"] += 1
+        if _truthy(it.get("isDoubles")):
+            st["парні"] += 1; continue
+        if str(it.get("status", "")).lower() != "finished":
+            st["не завершені"] += 1; continue
+        det = str(it.get("statusDetail", "")).lower()
+        is_wo = any(t in det for t in ("walkover", "w/o"))
+        if any(t in det for t in ("cancel", "abandon", "postpone")):
+            st["скасовані"] += 1; continue
+        win = str(it.get("winner", "")).lower()
+        if win not in ("home", "away"):
+            st["без переможця"] += 1; continue
+        mid = str(it.get("matchId", ""))
+        if mid and mid in seen:
+            st["вже імпортовані"] += 1; continue
+        toks = []
+        for tok in str(it.get("score", "")).replace(",", " ").split():
+            m_ = re.match(r"^(\d+)-(\d+)", tok)
+            if m_:
+                x, y = int(m_.group(1)), int(m_.group(2))
+                toks.append(f"{y}-{x}" if win == "away" else f"{x}-{y}")
+        retired = "retire" in det
+        if is_wo:
+            st["w/o (лише в профіль)"] += 1
+            score = "W/O"
+        elif not toks:
+            st["без рахунку"] += 1; continue
+        else:
+            score = " ".join(toks) + (" RET" if retired else "")
+        home, away = str(it.get("homePlayer", "")), str(it.get("awayPlayer", ""))
+        wn, ln = (home, away) if win == "home" else (away, home)
+        tour_s = (str(it.get("tour", "")) + " " + str(it.get("tournamentCategory", ""))).lower()
+        key = "W" if "women" in tour_s or re.match(r"^\s*w\d", str(it.get("tournament", "")).lower()) else "M"
+        idx = idxs.get(key, {})
+        wn, r1 = _fs_resolve(wn, idx) if idx else (wn, False)
+        ln, r2 = _fs_resolve(ln, idx) if idx else (ln, False)
+        resolved += r1 + r2; total_names += 2
+        date_s = str(it.get("date", "")).replace("-", "")
+        if not date_s.isdigit():
+            st["без дати"] += 1; continue
+        d = int(date_s)
+        if any(abs(_days(d) - _days(x)) <= 10 for x in existing.get(frozenset((wn, ln)), [])):
+            st["вже є в базі Sackmann"] += 1; continue
+        sf = str(it.get("surface", "")).lower()
+        surf = "Clay" if "clay" in sf else "Grass" if "grass" in sf else "Carpet" if "carpet" in sf else "Hard" if "hard" in sf else ""
+        out[key].append([d, it.get("tournament", ""), "S", surf, wn, ln, score, 3, "", "", "Q" if _truthy(it.get("isQualification")) else "", mid])
+        st["додано"] += 1
+        if mid:
+            seen.add(mid)
+    from .. import expguard
+    from ..util import atomic_new_csv
+    stamp = datetime.date.today().strftime("%Y%m%d")
+    header = ["tourney_date", "tourney_name", "tourney_level", "surface", "winner_name", "loser_name", "score", "best_of", "winner_rank", "loser_rank", "round", "match_id"]
+    try:
+        with expguard.import_scope("import-flashscore") as ctx:       # блокування, imports_log.jsonl, під час експерименту — класифікація M7
+            for key, rows in out.items():
+                if not rows:
+                    continue
+                pref = "wta" if key == "W" else "atp"
+                n = 0
+                while True:
+                    fn = os.path.join(DATA_DIR, f"{pref}_matches_fs_{stamp}{'' if n == 0 else '_' + str(n)}.csv")
+                    if not os.path.exists(fn):
+                        expguard.guard_write("import", fn)
+                        try:
+                            with atomic_new_csv(fn, header, len(rows)) as w:      # .part -> перевірка -> публікація без перезапису
+                                w.writerows(rows)
+                            break
+                        except FileExistsError:
+                            pass
+                    n += 1
+                expguard.register_new_file(ctx, fn, len(rows))
+                print("Записано:", fn, f"({len(rows)} матчів)")
+    except expguard.ExperimentGuard as e:
+        print("ІМПОРТ НЕ ВИКОНАНО (захист експерименту):", e)
+        return 0
+    with open(seen_path, "w") as f:
+        f.write("\n".join(sorted(seen)))
+    print("Підсумок:", ", ".join(f"{k} {v}" for k, v in st.items()))
+    if total_names:
+        print(f"Імена зіставлено з базою однозначно: {resolved}/{total_names} ({resolved / total_names:.0%}). Решта лишилась у скороченому вигляді ('Daems J.').")
+    print("Далі: python3 itf_bot.py build ... (щоб нові матчі потрапили в модель).")
+    return st["додано"]

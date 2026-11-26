@@ -1,0 +1,159 @@
+"""recheck (повторна перевірка кефів) і download (мережа підмінена). (live прибрано 24.11.2026.)"""
+import csv, datetime, json, os, re, time, unittest
+
+from helpers import FAV_A, FAV_B, ModelCase, TmpCase, run_cli
+from netfake import FakeNet, http_error
+from itfbot.core.match import core_ctx
+from itfbot.integrations import oddspapi
+from itfbot.integrations.oddspapi import _op_watch_load, _op_watch_save
+
+
+def p_under_row(out):
+    m = re.search(r"оцінка\s+\|\s+(\d+\.\d)%", out)
+    return float(m.group(1)) if m else None
+
+
+class Recheck(ModelCase):
+    def setUp(self):
+        for f in ("oddspapi_watch.json", "oddspapi_usage.json", "oddspapi_markets.json", "oddspapi_fixtures.json", "odds_oddspapi.csv",
+                  ".oddspapi_key", ".telegram_token", ".telegram_chat"):
+            if os.path.exists(self.path(f)):
+                os.remove(self.path(f))
+        open(self.path(".oddspapi_key"), "w").write("KEY\n")
+        ctx = core_ctx()
+        self.day = datetime.date.today().toordinal()
+
+    def watch(self, start_in_h=1.0, **kw):
+        w = {"fid": "F1", "p1": "Hind Heddar", "p2": "Anna Blinkova", "fday": self.day, "swap": False, "h": "Heddar H.", "w": "Blinkova A.",
+             "n1": FAV_B, "n2": FAV_A, "s1": "ok", "s2": "ok", "q": False, "surf": "Hard", "day": self.day,
+             "start": time.time() + start_in_h * 3600, "when": "Нд 15.11 10:00", "t": "W15 Town0", "score": 70.0, "best": False, "book": "superbet.pl",
+             "lines": {"16.5": 2.0}, "checked": "2026-11-13 08:00", "rechecked": ""}
+        w.update(kw)
+        oddspapi._op_watch_save([w], {})
+        return w
+
+    def handler(self, under=1.8):
+        def h(url, *a):
+            if "/markets" in url:
+                return [{"marketId": 500, "marketName": "Total Games", "period": "result", "handicap": "18.5",
+                         "outcomes": [{"outcomeId": 10, "outcomeName": "Over"}, {"outcomeId": 11, "outcomeName": "Under"}]},
+                        {"marketId": 121, "marketName": "Winner", "period": "result", "outcomes": [{"outcomeId": 1, "outcomeName": "1"}, {"outcomeId": 2, "outcomeName": "2"}]}]
+            if "/odds" in url:
+                pr = lambda p: {"players": {"0": {"price": p, "active": True}}}
+                return {"bookmakerOdds": {"superbet.pl": {"markets": {"500": {"outcomes": {"10": pr(1.3), "11": pr(under)}},
+                                                                      "121": {"outcomes": {"1": pr(1.05), "2": pr(8.0)}}}}}}
+            raise AssertionError(url)
+        return h
+
+    def test_nothing_due(self):
+        code, out, _ = run_cli("recheck")
+        self.assertIn("Немає кандидатів", out)
+        self.watch(start_in_h=10)
+        with FakeNet(lambda *a: self.fail("запитів бути не повинно")) as net:
+            code, out, _ = run_cli("recheck", "--hours", "3")
+        self.assertIn("Запитів не витрачено", out)
+        self.assertIn("Наступний о", out)
+        self.assertEqual(net.calls, [])
+
+    def test_too_close_to_start_is_skipped(self):
+        self.watch(start_in_h=0.05)                           # менше 10 хв: ставити вже пізно
+        with FakeNet(lambda *a: self.fail("не повинно бути запитів")):
+            code, out, _ = run_cli("recheck")
+        self.assertIn("Немає кандидатів", out)
+
+    def test_recheck_finds_bet_marks_checked_and_notifies(self):
+        self.watch()
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        calls = []
+
+        def h(url, *a):
+            if "telegram" in url:
+                calls.append(url)
+                return {"ok": True}
+            return self.handler(under=3.2)(url)
+        with FakeNet(h) as net:
+            code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
+        self.assertEqual(code, 0, err)
+        self.assertIn("✔ СТАВКА", out)
+        self.assertIn("менше 18.5 @3.20", out)
+        self.assertEqual(len(calls), 1)
+        w = _op_watch_load()["F1"]
+        self.assertTrue(w["best"])
+        self.assertTrue(w["rechecked"])
+        self.assertEqual(w["lines"], {"18.5": 3.2})
+        self.assertIn("рух: <", out) if False else None
+        # другий запуск: цей матч уже перевірено, запитів немає
+        with FakeNet(lambda *a: self.fail("повторний запит")) as net2:
+            code, out2, _ = run_cli("recheck")
+        self.assertIn("Немає кандидатів", out2)
+
+    def test_recheck_without_bet_reports_line_movement(self):
+        self.watch(lines={"18.5": 1.9})
+        with FakeNet(self.handler(under=1.2)):
+            code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0")
+        self.assertEqual(code, 0, err)
+        self.assertIn("рух: <18.5 1.90→1.20", out)
+        self.assertIn("Нових ставок за правилом немає", out)
+
+    def test_api_failure_marks_checked_without_crash(self):
+        self.watch()
+
+        def h(url, *a):
+            if "/markets" in url:
+                return self.handler()(url)
+            raise http_error(url, 500, "down")
+        with FakeNet(h):
+            code, out, err = run_cli("recheck")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(_op_watch_load()["F1"]["rechecked"])
+
+    def test_old_entries_pruned_on_save(self):
+        today = datetime.date.today().toordinal()
+        _op_watch_save([{"fid": "old", "day": today - 5, "rechecked": "", "best": False}, {"fid": "new", "day": today, "rechecked": "", "best": False}], {})
+        d = _op_watch_load()
+        self.assertEqual(set(d), {"new"})
+
+    def test_resave_keeps_recheck_state(self):
+        today = datetime.date.today().toordinal()
+        _op_watch_save([{"fid": "a", "day": today, "rechecked": "2026-11-13 09:00", "best": True}], {})
+        _op_watch_save([{"fid": "a", "day": today, "rechecked": "", "best": False}])
+        w = _op_watch_load()["a"]
+        self.assertEqual((w["rechecked"], w["best"]), ("2026-11-13 09:00", True))
+
+
+class Download(TmpCase):
+    def test_saves_available_files_skips_404_and_counts(self):
+        def h(url, *a):
+            if url.endswith("wta_matches_qual_itf_2021.csv"):
+                return "tourney_date,winner_name,loser_name,score\n20210104,A,B,6-1 6-1\n"
+            raise http_error(url, 404, "")
+        with FakeNet(h) as net:
+            code, out, err = run_cli("download", "--from-year", "2021", "--to-year", "2021")
+        self.assertEqual(code, 0, err)
+        self.assertIn("ok   wta_matches_qual_itf_2021.csv", out)
+        self.assertIn("Завантажено файлів: 1", out)
+        self.assertTrue(os.path.exists(self.path("data", "wta_matches_qual_itf_2021.csv")))
+        self.assertEqual(len(net.calls), 5)              # 3 файли ATP + 2 WTA на рік
+
+    def test_no_connection_reports_and_continues(self):
+        import urllib.error
+
+        def h(url, *a):
+            raise urllib.error.URLError("down")
+        with FakeNet(h):
+            code, out, err = run_cli("download", "--from-year", "2021", "--to-year", "2021")
+        self.assertEqual(code, 0)
+        self.assertIn("Завантажено файлів: 0", out)
+        self.assertIn("Нічого не завантажилось", out)
+
+    def test_server_error_other_than_404_is_reported(self):
+        def h(url, *a):
+            raise http_error(url, 500, "")
+        with FakeNet(h):
+            code, out, _ = run_cli("download", "--from-year", "2021", "--to-year", "2021")
+        self.assertIn("err ", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

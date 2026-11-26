@@ -1,0 +1,36 @@
+# Правила букмекера для денежного контура (CONTRACTS §13.4, ADR-013). Пишет только человек: guard-хук не даёт
+# Claude менять configs/books/. Каждое правило — по regulaminowi (первоисточник, не обзор), с source_url и checked_at.
+# verified: true — только после проверки всех полей. null = не заполнено: код откажется работать с книгой.
+book: <slug>                    # betclic, sts, superbet, fortuna, ...
+bettable: true                  # есть аккаунт и собираешься здесь ставить
+legal_pl_license: null          # true, если книга в реестре легальных операторов МФ
+verified: false
+checked_at: null                # YYYY-MM-DD
+source_urls: []                 # ссылки на regulamin и страницы акций
+
+tax:
+  # Упорядоченный список; первое подходящее правило задаёт τ (доля outlay, которая реально в игре).
+  # Типы: flat {tau}; free_quota {quota_pln, tau}; ako_share {window, qualifying_ako, share_threshold, ...}.
+  rules:
+    - type: flat
+      tau: 0.88                 # 12% налога со ставки
+      source_url: https://www.podatki.gov.pl/pozostale/gry-hazardowe/stawki-i-limity/
+
+void_refund: null               # V8: full (возвращается вся сумма) | tau (возвращается сумма × τ)
+min_stake_pln: null
+
+ako:
+  min_legs: null                # минимальное число событий для «квалифицированного» экспресса
+  min_leg_odds: null            # минимальный коэффициент каждой ноги
+  leg_push_rule: null           # odds_one (нога считается с коэффициентом 1) | void_coupon
+
+settlement:                     # V7
+  retirement:                   # void | settle_if_decided | advancing_player_wins
+    moneyline: null
+    game_handicap: null
+    total_games: null
+    set_handicap: null
+  deciding_tiebreak_counts_as_one_game: null
+  source_url: null
+
+limits_note: ""                 # наблюдения о лимитах аккаунта

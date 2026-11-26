@@ -1,0 +1,492 @@
+"""Поправка ймовірностей (itfbot/calibration.py), журнал прогнозів predictions.csv, огляд учорашніх прогнозів,
+auto без Apify (результати пропускаються, розклад з OddsPapi). Синтетична база в ізоляції; мережа — заглушка."""
+import csv, datetime, json, os, unittest
+from urllib.parse import parse_qs
+
+import helpers
+from helpers import COLS, FAV_A, FAV_B, run_cli, write_db
+from netfake import FakeNet, http_error
+from test_core_cmds import CoreBase, sched_item
+from itfbot import calibration as cal
+from itfbot.journals import predictions as P
+
+TODAY = datetime.date.today()
+YDAY = TODAY - datetime.timedelta(days=1)
+
+
+def fake_ev(day, p16=0.75, ts=None, n1=FAV_A, n2=FAV_B, verdict="КАНДИДАТ", bets=()):
+    lines = [(L, max(0.01, min(0.99, p16 + 0.1 * (L - 16.5))), 0.5, 2.0) for L in (13.5, 14.5, 15.5, 16.5, 17.5, 18.5)]
+    return {"day": day.toordinal(), "meta": {"when": "Пн 01.01 10:00", "t": "W15 Town0", "ts": ts, "src": "Superbet"},
+            "mk": {"pw": 0.95, "mean": 15.2}, "n1": n1, "n2": n2, "fav": n2, "dog": n1, "verdict": verdict, "score": 80.0,
+            "conf": "середня", "share": 0.8, "surf": "Hard", "qual": False, "lines": lines, "bets": list(bets)}
+
+
+class CalibrationTests(unittest.TestCase):
+    def test_monotone_with_fixed_ends(self):
+        ps = [i / 200 for i in range(201)]
+        ys = [cal.under(p) for p in ps]
+        self.assertEqual((ys[0], ys[-1]), (0.0, 1.0))
+        self.assertTrue(all(b >= a for a, b in zip(ys, ys[1:])))
+        self.assertIsNone(cal.under(None))
+
+    def test_high_probabilities_are_pulled_down(self):
+        self.assertAlmostEqual(cal.under(0.774), 0.681, places=3)          # вузол таблиці
+        self.assertLess(cal.under(0.75), 0.70)
+        self.assertLess(cal.under(0.90), 0.87)
+        self.assertAlmostEqual(cal.fair(0.5), 2.0)
+        self.assertIsNone(cal.fair(0))
+
+    def test_brief_shows_calibrated_and_book_value_after_tax_in_russian(self):
+        ev = fake_ev(TODAY, bets=[{"kind": "U", "key": 16.5, "odds": 1.9}])
+        txt = "\n".join(cal.brief(ev, 0.12))
+        pc = cal.under(0.75)
+        self.assertIn(f"меньше: ", txt)
+        self.assertIn(f"16.5 {pc:.0%} ({1 / pc:.2f})", txt)
+        self.assertNotIn("без поправки", txt)                                      # сиру модель не показуємо (рішення власника)
+        self.assertIn(f"<16.5 @1.90 → {100 * (pc * 1.9 * 0.88 - 1):+.0f}%", txt)
+        self.assertIn("кэфы Superbet", txt)
+
+    def test_min_odds_rule_uses_calibrated_probabilities_and_same_thresholds(self):
+        p, pl = 0.75, 0.70
+        pc, plc = cal.under(p), cal.under(pl)
+        k = cal.need(p, pl, 0.12)
+        self.assertAlmostEqual(k, max(1.10 / (pc * 0.88), 1 / (plc * 0.88)))
+        self.assertGreater(k, 1.10 / (p * 0.88))                                  # з поправкою поріг вищий, ніж за сирою P
+        self.assertAlmostEqual(pc * k * 0.88 - 1, 0.10, delta=0.10)               # на порозі: очікувано ≥ +10 % або песимістично ≥ 0
+        self.assertGreaterEqual(plc * k * 0.88 - 1, -1e-9)
+        self.assertIsNone(cal.need(0.01, 0.01, 0.12))
+
+    def test_entries_line_without_stake(self):
+        ev = fake_ev(TODAY)
+        ev.update(bankroll=100.0, D={"n": 12}, conf="середня")
+        en = cal.entries(ev, 0.12)
+        self.assertEqual([k for _L, k in en], sorted(k for _L, k in en))
+        self.assertTrue(all(k <= 5.0 for _L, k in en))
+        txt = "\n".join(cal.brief(ev, 0.12))
+        self.assertIn("СТАВИТЬ «меньше», если кэф не ниже:", txt)
+        self.assertNotIn("zł", txt)                                               # суму ставки не показуємо (рішення власника)
+
+    def test_live_table_starts_at_prematch_and_moves_with_score(self):
+        ev = fake_ev(TODAY)
+        ev["share_lo"] = 0.76
+        L = 16.5
+        tab = dict(cal.live_needs(ev, 0.12, L))
+        p, pl = next((p, pl) for x, p, pl, _n in ev["lines"] if x == L)
+        self.assertAlmostEqual(tab["0:0"], cal.need(p, pl, 0.12), places=6)       # 0:0 = передматчевий поріг
+        self.assertLess(tab["1:0"], tab["0:0"])                                    # фаворитка взяла гейм — «менше» ймовірніше
+        self.assertGreater(tab["0:1"], tab["0:0"])                                 # віддала — потрібен вищий кеф
+        self.assertLess(tab["2:0"], tab["1:0"])
+        self.assertGreater(tab["0:2"], tab["0:1"])
+        self.assertIn("ЛАЙВ <", "\n".join(cal.brief(ev, 0.12)))
+        self.assertEqual(cal.live_needs(ev, 0.12, 99.5), [])
+
+    def test_main_line_closest_to_65(self):
+        self.assertEqual(cal.main_line({15.5: 0.52, 16.5: 0.63, 17.5: 0.74}), 16.5)
+        self.assertIsNone(cal.main_line({}))
+
+
+class NoAdviceLineTests(unittest.TestCase):
+    def test_18_5_not_advised_but_still_in_journal(self):
+        ev = fake_ev(TODAY, 0.80)
+        ev["lines"] = [(L, p, p - 0.03, n) for L, p, _pl, n in ev["lines"]]
+        self.assertIn(18.5, cal.NO_ADVICE_LINES)
+        self.assertNotIn(18.5, [L for L, _k in cal.entries(ev, 0.12)])
+        self.assertNotEqual(cal.live_line(ev, 0.12), 18.5)
+
+
+class JournalTests(helpers.TmpCase):
+    def db_with_result(self, day, w, l, score):
+        rows = {day.year: [{"tourney_id": "x", "tourney_name": "W15 Town0", "surface": "Hard", "tourney_level": "W15",
+                            "tourney_date": day.strftime("%Y%m%d"), "winner_name": w, "loser_name": l, "score": score, "best_of": 3,
+                            "round": "R32", "winner_rank": "", "loser_rank": ""}]}
+        write_db(self.path("data"), rows)
+
+    def test_record_update_freeze_at_start_and_after_result(self):
+        future = (datetime.datetime.now() + datetime.timedelta(hours=5)).timestamp()
+        past = (datetime.datetime.now() - datetime.timedelta(hours=1)).timestamp()
+        t0 = datetime.datetime(2026, 1, 1, 8, 0)
+        self.assertEqual(P.record([fake_ev(TODAY, 0.75, future)], now=t0), (1, 0))
+        r, = P.read()
+        self.assertEqual(r["m16.5"], "0.750")
+        self.assertEqual(r["u16.5"], f"{cal.under(0.75):.3f}")
+        self.assertEqual(r["cal"], cal.CAL_ID)
+        self.assertTrue(r["u18.5"])                                          # 18.5 не радимо, але в журналі вона є
+        self.assertEqual(list(r), P.COLS)
+        self.assertEqual(P.record([fake_ev(TODAY, 0.70, future)], now=datetime.datetime(2026, 1, 1, 9, 0)), (0, 1))   # до старту — оновлення
+        r, = P.read()
+        self.assertEqual((r["m16.5"], r["first_ts"], r["last_ts"]), ("0.700", "2026-01-01 08:00", "2026-01-01 09:00"))
+        self.assertEqual(P.record([fake_ev(TODAY, 0.60, past)]), (0, 0))                                  # після старту — ні
+        self.assertEqual(P.read()[0]["m16.5"], "0.700")
+        self.assertEqual(P.record([fake_ev(TODAY, 0.60, past, n1="Xena Yellow", n2="Zoe Wills")]), (1, 0))   # новий після часу за розкладом —
+        late, = [r for r in P.read() if r["p1"] == "Xena Yellow"]                                                    # один раз, з позначкою
+        self.assertEqual(late["late"], "1")
+        self.assertEqual(P.record([fake_ev(TODAY, 0.90, past, n1="Xena Yellow", n2="Zoe Wills")]), (0, 0))   # і далі не оновлюється
+
+    def test_fill_results_oriented_to_favourite_and_frozen_after(self):
+        self.db_with_result(YDAY, FAV_B, FAV_A, "6-1 6-2")
+        P.record([fake_ev(YDAY, 0.75, None)])
+        rows, filled, left = P.fill_results()
+        self.assertEqual((filled, left), (1, 0))
+        r, = P.read()
+        self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("15", "1", "6-1 6-2"))
+        self.assertEqual(P.record([fake_ev(YDAY, 0.30, None)]), (0, 0))                                   # з результатом — не змінюється
+        txt = P.review_text(P.read(), YDAY.isoformat())
+        L = cal.main_line({x: cal.under(p) for x, p, _a, _b in fake_ev(YDAY, 0.75)["lines"]})
+        self.assertIn(("✔" if 15 < L else "✘") + f" {FAV_B} — {FAV_A}: 15 геймов (6-1 6-2)", txt)
+        self.assertIn("Накоплено с", txt)
+        self.assertIn("Пока мало", txt)
+
+    def test_favourite_lost_and_missing_result(self):
+        self.db_with_result(YDAY, FAV_A, FAV_B, "6-4 3-6 7-5")
+        P.record([fake_ev(YDAY, 0.75, None), fake_ev(YDAY, 0.75, None, n1="Nobody One", n2="Nobody Two")])
+        P.fill_results()
+        rows = {r["p1"]: r for r in P.read()}
+        self.assertEqual((rows[FAV_A]["fav_won"], rows[FAV_A]["result"], rows[FAV_A]["total_games"]), ("0", "4-6 6-3 5-7", "31"))
+        txt = P.review_text(P.read(), YDAY.isoformat())
+        self.assertIn("фаворитка проиграла", txt)
+        self.assertIn("Nobody Two — Nobody One: результата ещё нет в базе", txt)
+
+    def test_pred_review_command(self):
+        self.assertEqual(run_cli("pred-review")[0], 0)                                                    # порожній журнал
+        self.db_with_result(YDAY, FAV_B, FAV_A, "6-0 6-0")
+        P.record([fake_ev(YDAY, 0.75, None)])
+        code, out, err = run_cli("pred-review", "--day", YDAY.isoformat())
+        self.assertEqual(code, 0, err)
+        self.assertIn("Результатов дописано: 1", out)
+        self.assertIn("12 геймов", out)
+
+
+class NamesAndMarketTests(helpers.TmpCase):
+    """Одна пара під різними написаннями імен (OddsPapi — повні, Apify — 'Прізвище І.'), кефи закриття і CLV (25–26.11.2026)."""
+
+    def test_same_player(self):
+        s = P.same_player
+        self.assertTrue(s("Felitsata Dorofeeva-Rybas", "Dorofeeva-Rybas F."))
+        self.assertTrue(s("Giorgia Pedone", "Georgia Pedone"))
+        self.assertTrue(s("Astrid Wanja Brune Olsen", "Brune A."))
+        self.assertTrue(s("Kraljevic N. W.", "Nina Kraljevic"))
+        self.assertFalse(s("Anna Kubareva", "Kubareva M."))
+        self.assertFalse(s("Mirra Andreeva", "Erika Andreeva"))                  # сестри
+        self.assertFalse(s("Anna Smith", "Anna Jones"))
+
+    def test_duplicate_names_merge_into_one_row_and_result_is_found(self):
+        from unittest import mock
+        P.record([fake_ev(YDAY, 0.75, None, n1="Elina Nepliy", n2="Felitsata Dorofeeva-Rybas")], now=datetime.datetime(2026, 1, 1, 0, 12))
+        P.record([fake_ev(YDAY, 0.55, None, n1="Elina Nepliy", n2="Dorofeeva-Rybas F.", verdict="НЕ ПРОЙШОВ")],
+                 now=datetime.datetime(2026, 1, 1, 9, 47))
+        r, = P.read()                                                             # одна строка, последний прогноз до старта
+        self.assertEqual((r["m16.5"], r["first_ts"]), ("0.550", "2026-01-01 00:12"))
+        base = [{"tour": "W", "date": int(YDAY.strftime("%Y%m%d")), "w": "Dorofeeva-Rybas F.", "l": "Elina Nepliy", "total": 25,
+                 "ret": False, "sets": [(6, 2), (3, 6), (6, 2)], "gw": 15, "gl": 10}]
+        with mock.patch.object(P, "load_matches", lambda: base):
+            rows, filled, left = P.fill_results()
+        self.assertEqual((filled, left), (1, 0))
+        r, = P.read()
+        self.assertEqual((r["total_games"], r["fav_won"]), ("25", "1"))           # фаворитка (у fake_ev — n2) виграла під іншим написанням
+        # старый файл с двумя строками одного матча склеивается при чтении журнала ботом
+        rows = P.read()
+        dup = dict(rows[0], p2="Felitsata Dorofeeva-Rybas", total_games="", result="", last_ts="2026-01-01 00:12")
+        P._save(rows + [dup])
+        P.fill_results()
+        self.assertEqual(len(P.read()), 1)
+
+    def test_closing_odds_clv_and_metrics(self):
+        from unittest import mock
+        ev = fake_ev(YDAY, 0.75, None, bets=[{"kind": "U", "key": 16.5, "odds": 1.80}])
+        P.record([ev])
+        base = [{"tour": "W", "date": int(YDAY.strftime("%Y%m%d")), "w": FAV_B, "l": FAV_A, "total": 14, "ret": False,
+                 "sets": [(6, 2), (6, 2)], "gw": 12, "gl": 4}]
+        with open(P.ODDS_HIST, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["start", "match_id", "tournament", "qual", "p1", "p2", "winner", "total_games", "book", "line",
+                        "open_under", "close_under", "open_over", "close_over"])
+            w.writerow([YDAY.isoformat() + "T10:00", "m1", "W15 Town0", 0, FAV_A, FAV_B, 2, 14, "Superbet.pl", 16.5, 1.85, 1.60, 1.9, 2.2])
+            w.writerow([YDAY.isoformat() + "T10:00", "m1", "W15 Town0", 0, FAV_A, FAV_B, 2, 14, "STS.pl", 16.5, 1.85, 1.65, 1.9, 2.1])
+            w.writerow([YDAY.isoformat() + "T10:00", "m1", "W15 Town0", 0, FAV_A, FAV_B, 2, 14, "1xBet", 16.5, 1.85, 1.99, 1.9, 2.1])
+        with mock.patch.object(P, "load_matches", lambda: base):
+            P.fill_results()
+        r, = P.read()
+        self.assertEqual(P._close(r), {16.5: {"STS.pl": 1.65, "Superbet.pl": 1.60}})   # лише польські контори й Pinnacle
+        self.assertEqual(P._taken(r), {16.5: 1.80})
+        out = " | ".join(P.metrics(P.read()))
+        self.assertIn("Brier", out)
+        self.assertIn("CLV Superbet в среднем +12.5%", out)                        # 1.80 / 1.60 - 1
+        self.assertIn("W15 ", out)
+
+
+def op_fixture(p1, p2, status=0, cat="ITF Women", tn="Town0", days=1):
+    st = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)).replace(hour=9, minute=0, second=0, microsecond=0)
+    return {"fixtureId": f"f-{p1}", "participant1Name": p1, "participant2Name": p2, "statusId": status, "categoryName": cat,
+            "tournamentName": tn, "startTime": st.strftime("%Y-%m-%dT%H:%M:%S.000Z"), "sportId": 12}
+
+
+class AutoWithoutApifyTests(CoreBase):
+    def setUp(self):
+        super().setUp()
+        open(self.path(".apify_token"), "w").write("tok")
+
+    def test_schedule_falls_back_to_oddspapi_when_apify_has_no_funds(self):
+        open(self.path(".oddspapi_key"), "w").write("K")
+        fx = [op_fixture(FAV_A, FAV_B), op_fixture("Done A", "Done B", status=2), op_fixture("Utr A", "Utr B", cat="UTR Women"),
+              op_fixture("Dbl A / X", "Dbl B / Y")]
+
+        def h(url, data, headers):
+            if "apify" in url:
+                raise http_error(url, 403, '{"error":{"type":"platform-feature-disabled","message":"monthly usage limit"}}')
+            if "fixtures" in url:
+                return fx
+            raise AssertionError(url)
+        with FakeNet(h) as net:
+            code, out, err = run_cli("auto", "--no-results", "--min-share", "0.5", "--min-score", "0")
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("Беру розклад з OddsPapi", out)
+        sch = json.load(open(self.path("schedule.json"), encoding="utf-8"))
+        self.assertEqual([(s["homePlayer"], s["source"], s["tournament"]) for s in sch], [(FAV_A, "oddspapi", "ITF Town0")])
+        self.assertEqual(len([c for c in net.calls if "fixtures" in c[0]]), 1)
+        r, = self.log()
+        self.assertEqual({r["p1"], r["p2"]}, {FAV_A, FAV_B})                    # повне ім'я з OddsPapi зіставлено з базою
+        self.assertEqual(len(P.read()), 1)
+
+    def test_no_schedule_anywhere_stops_with_both_reasons(self):
+        def h(url, data, headers):
+            raise http_error(url, 403, "limit")
+        with FakeNet(h):
+            code, out, err = run_cli("auto", "--no-results")
+        self.assertNotEqual(code, 0)
+        self.assertIn("Apify", err)
+        self.assertIn("OddsPapi", err)
+
+    def test_results_failure_is_skipped_and_reported(self):
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        P.record([fake_ev(YDAY, 0.75, None)])
+
+        def h(url, data, headers):
+            if "telegram" in url:
+                return {"ok": True}
+            if json.loads(data.decode()).get("matchStatus") == ["finished"]:
+                raise http_error(url, 403, "monthly usage limit")
+            return [sched_item("Blinkova A.", "Heddar H.")]
+        with FakeNet(h) as net:
+            code, out, err = run_cli("auto", "--min-share", "0.5", "--min-score", "0", "--telegram")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Результаты не получены", out)
+        tg = [parse_qs(c[1].decode("utf-8"))["text"][0] for c in net.calls if "telegram" in c[0]]
+        self.assertEqual(len(tg), 3, tg)                                       # огляд учорашніх (з попередженням) + зведення + матч
+        self.assertIn("Результаты не получены", tg[0])
+        self.assertIn("ПРОГНОЗЫ ЗА", tg[0])
+        self.assertIn("ITF · прогнозы", tg[1])
+
+    def test_evening_run_without_results_does_not_repeat_review(self):
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        P.record([fake_ev(YDAY, 0.75, None)])
+
+        def h(url, data, headers):
+            return {"ok": True} if "telegram" in url else [sched_item("Blinkova A.", "Heddar H.")]
+        with FakeNet(h) as net:
+            code, out, err = run_cli("auto", "--no-results", "--min-share", "0.5", "--min-score", "0", "--telegram")
+        self.assertEqual(code, 0, err)
+        tg = [parse_qs(c[1].decode("utf-8"))["text"][0] for c in net.calls if "telegram" in c[0]]
+        self.assertEqual(len(tg), 2)                                           # зведення + матч, без огляду
+        self.assertNotIn("ПРОГНОЗЫ ЗА", "".join(tg))
+
+    def test_schedule_source_oddspapi_needs_no_apify_call(self):
+        open(self.path(".oddspapi_key"), "w").write("K")
+
+        def h(url, data, headers):
+            if "fixtures" in url:
+                return {"fixtures": [op_fixture(FAV_A, FAV_B, tn="Town0 Qualification")]}
+            raise AssertionError(url)
+        with FakeNet(h):
+            code, out, err = run_cli("auto", "--no-results", "--schedule-source", "oddspapi", "--min-share", "0.5", "--min-score", "0")
+        self.assertEqual(code, 0, err)
+        s, = json.load(open(self.path("schedule.json"), encoding="utf-8"))
+        self.assertTrue(s["isQualification"])
+
+    def _evening_fill(self, *extra):
+        from unittest import mock
+        from itfbot import auto
+        open(self.path(".oddspapi_key"), "w").write("K")
+        pick = mock.Mock(return_value=(["Fav A."], 0.15))
+        fill = mock.Mock(return_value=(0, 0.15))
+
+        def h(url, data, headers):
+            if "fixtures" in url:
+                return {"fixtures": [op_fixture(FAV_A, FAV_B)]}
+            raise AssertionError(url)                                            # жодного запиту Apify, крім fill (він підмінений)
+        with FakeNet(h), mock.patch.object(auto, "_fill_pick", pick), mock.patch.object(auto, "sol_fill", fill):
+            code, out, err = run_cli("auto", "--no-results", "--schedule-source", "oddspapi", "--fill-usd", "1",
+                                     "--min-share", "0.5", "--min-score", "0", *extra)
+        return code, out, err, pick, fill
+
+    def test_evening_oddspapi_schedule_still_fills_with_top_pairs_threshold(self):
+        from itfbot.config import FILL_MIN_SHARE
+        code, out, err, pick, fill = self._evening_fill()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(pick.call_args.kwargs["min_share"], FILL_MIN_SHARE)
+        self.assertEqual(fill.call_args.args[:3], (["Fav A."], "tok", 1.0))       # ключ Apify узято, хоча результатів і розкладу Apify немає
+        code, out, err, pick, fill = self._evening_fill("--fill-min-share", "0.7")
+        self.assertEqual(pick.call_args.kwargs["min_share"], 0.7)
+
+    def test_evening_fill_without_apify_key_is_skipped_not_fatal(self):
+        os.remove(self.path(".apify_token"))
+        code, out, err, pick, fill = self._evening_fill()
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("Подтягивание игроков пропущено", out)
+        pick.assert_not_called()
+        fill.assert_not_called()
+        self.assertEqual(len(P.read()), 1)                                         # прогнози все одно є
+
+
+def tg_ev(hhmm, p16, n_dog=20, conf="середня", fav="Anna Strong", dog="Bea Weak"):
+    lines = [(L, max(0.01, min(0.99, p16 + 0.1 * (L - 16.5))), max(0.01, min(0.99, p16 + 0.1 * (L - 16.5))) - 0.04, 2.0)
+             for L in (13.5, 14.5, 15.5, 16.5, 17.5, 18.5)]
+    h, mi = map(int, hhmm.split(":"))
+    return {"day": TODAY.toordinal(), "meta": {"when": f"Ср {TODAY.strftime('%d.%m')} {hhmm}", "t": "W35 Town", "ts": h * 3600 + mi * 60,
+                                               "src": "Superbet"},
+            "mk": {"pw": 0.97, "mean": 15.0}, "fav": fav, "dog": dog, "verdict": "КАНДИДАТ", "score": 80.0, "conf": conf,
+            "share": 0.82, "share_lo": 0.79, "qual": False, "lines": lines, "bets": [], "wd": 2, "D": {"n": n_dog}}
+
+
+class TelegramLayoutTests(helpers.TmpCase):
+    """Telegram (рішення власника 25.11.2026): зведення дня + окреме коротке повідомлення на кожен матч у порядку початку."""
+
+    def msgs(self, evs):
+        from unittest import mock
+        from itfbot.integrations import telegram as T
+        with mock.patch.object(T, "_db_gaps", lambda ctx: ""):
+            return T._tg_messages({"усього": 40}, evs, 3, 1, {"day": TODAY.toordinal()}, 0.12, TODAY.toordinal())
+
+    def test_summary_then_one_message_per_match_in_start_order(self):
+        evs = [tg_ev("13:00", 0.80), tg_ev("11:30", 0.80, fav="Cleo Early", dog="Dana Low"), tg_ev("12:00", 0.80, n_dog=0)]
+        head, *one = self.msgs(evs)
+        self.assertEqual(len(one), 3)
+        self.assertIn("ITF · прогнозы", head)
+        self.assertLess(head.index("11:30  Early — Low"), head.index("12:00"))
+        self.assertTrue(one[0].startswith("🟢 11:30"), one[0])
+        self.assertIn("Cleo Early — Dana Low", one[0])
+        self.assertTrue(one[1].startswith("⚪ 12:00"))                          # соперницы нет в базе -> скорее пропустить (26.11.2026)
+        self.assertIn("Соперницы нет в базе", one[1])
+        self.assertIn("мало данных о сопернице", one[1])
+        few, = self.msgs([tg_ev("12:00", 0.80, n_dog=7)])[1:]
+        self.assertTrue(few.startswith("⚪"))
+        self.assertIn("всего 7 матчей в базе", few)
+        low, = self.msgs([tg_ev("12:00", 0.80, conf="низька")])[1:]
+        self.assertTrue(low.startswith("🟡"))
+        self.assertIn("Ставить «меньше», если кэф не ниже:", one[0])
+        self.assertRegex(one[0], r"• \d+\.5 — шанс \d+% — от \d\.\d\d")
+        self.assertLessEqual(sum(1 for ln in one[0].splitlines() if ln.startswith("• ")), 3)
+        self.assertNotIn("0:1", one[0])                                         # лайв лише для рахунків, де фаворитка не позаду
+
+    def test_weak_match_is_marked_skip(self):
+        head, one = self.msgs([tg_ev("10:00", 0.45)])
+        self.assertTrue(one.startswith("⚪"), one)
+        self.assertIn("Скорее пропустить", one)
+
+    def test_warnings_retirement_fatigue_and_suspicious_odds(self):
+        from itfbot.integrations.telegram import _warns
+        e = tg_ev("12:00", 0.80)
+        d = e["day"]
+        e["F"] = {"m7": 5, "h": [[d - 10, "X", 0, 3, 2, 2, "", 0, 0, 1, ""], [d - 1, "Y", 1, 12, 10, 3, "", 0, 0, 0, ""]]}
+        e["D"] = {"n": 20, "h": [[d - 3, "Z", 0, 1, 4, 1, "", 0, 0, 1, ""]]}
+        e["bets"] = [{"kind": "U", "key": 16.5, "odds": 2.40}]                     # рынок ≈42%, модель намного выше
+        w = " | ".join(_warns(e, 0.12))
+        self.assertIn("снялась по ходу матча 10 дн. назад", w)
+        self.assertIn("вчера играла 3 сета", w)
+        self.assertIn("Соперница недавно снялась", w)
+        self.assertIn("5 матчей за 7 дней", w)
+        self.assertIn("подозрительно высокий", w)
+        e2 = tg_ev("12:00", 0.80)
+        e2["F"], e2["bets"] = {"m7": 1, "h": [[d - 4, "Y", 1, 12, 3, 2, "", 0, 0, 0, ""]]}, [{"kind": "U", "key": 16.5, "odds": 1.30}]
+        self.assertEqual(_warns(e2, 0.12), [])
+
+    def test_short_names(self):
+        from itfbot.integrations.telegram import _short
+        self.assertEqual(_short("Katarina Zavatska"), "Zavatska")
+        self.assertEqual(_short("Kraljevic N. W."), "Kraljevic")
+        self.assertEqual(_short("Noemy De Bessa"), "De Bessa")
+
+    def test_send_many_paces_and_reports_partial_failure(self):
+        from itfbot.integrations import telegram as T
+        open(T.TG_TOKEN_FILE, "w").write("1:T")
+        open(T.TG_CHAT_FILE, "w").write("5")
+        n = {"i": 0}
+
+        def h(url, data, headers):
+            n["i"] += 1
+            if n["i"] == 2:
+                raise http_error(url, 429, '{"ok":false,"parameters":{"retry_after":7}}')      # «слишком часто» -> повтор
+            if n["i"] == 5:
+                raise http_error(url, 400, "bad")
+            return {"ok": True}
+        with FakeNet(h) as net:
+            ok, msg = T.tg_send_many(["a", "b", "c", "d"])
+        self.assertFalse(ok)
+        self.assertIn("отправлено 3 из 4", msg)
+        self.assertEqual(len(net.calls), 5)
+
+
+class FillPickTests(CoreBase):
+    def test_threshold_limits_paid_fill_to_wide_gap_pairs(self):
+        from itfbot.config import FILL_MIN_SHARE
+        from itfbot.core.match import _core_index, core_ctx, core_match, core_resolve_fs
+        from itfbot.integrations.apify import _fill_pick
+        it = sched_item("Blinkova A.", "Heddar H.")
+        ctx = core_ctx()
+        _core_index(ctx)
+        (n1, s1), (n2, s2) = core_resolve_fs("Blinkova A.", ctx), core_resolve_fs("Heddar H.", ctx)
+        sh = core_match(ctx, n1, n2, "Hard", TODAY.toordinal(), False, s1, s2)["share"]
+        self.assertEqual(len(_fill_pick([it], 100, min_share=sh - 0.01)[0]), 2)
+        self.assertEqual(_fill_pick([it], 100, min_share=sh + 0.01)[0], [])
+        self.assertEqual(_fill_pick.__defaults__[-1], FILL_MIN_SHARE)
+
+
+class TourIndexTests(helpers.TmpCase):
+    def test_level_and_surface_from_recent_base(self):
+        from itfbot import auto
+        d = (TODAY - datetime.timedelta(days=5)).strftime("%Y%m%d")
+        with open(self.path("data", "wta_matches_fs_20260101.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, COLS)
+            w.writeheader()
+            w.writerow({"tourney_name": "W75 Florianópolis", "surface": "Clay", "tourney_date": d, "winner_name": "a", "loser_name": "b", "score": "6-0 6-0"})
+        idx = auto._tour_index()
+        self.assertEqual(idx[auto._tkey("Florianopolis")][1:], ("W75 Florianópolis", "Clay"))
+        self.assertEqual(auto._tkey("Heraklion 2"), "heraklion")
+        self.assertEqual(auto._tkey("W35 Heraklion 4"), "heraklion")
+
+
+class ToolsTests(unittest.TestCase):
+    def test_calib_fit_pulls_overconfident_model_down_and_is_monotone(self):
+        import random, sys
+        sys.path.insert(0, os.path.join(helpers.ROOT, "tools"))
+        import calib_fit
+        rnd = random.Random(1)
+        data = []
+        for i in range(3000):
+            p = rnd.random()
+            data.append((f"d{i % 40:02d}", p, int(rnd.random() < 0.5 + 0.6 * (p - 0.5))))    # модель надто впевнена
+        kn = calib_fit.fit(data)
+        ys = [cal.under(i / 100, kn) for i in range(101)]
+        self.assertTrue(all(b >= a for a, b in zip(ys, ys[1:])))
+        self.assertLess(cal.under(0.9, kn), 0.85)
+        self.assertGreater(cal.under(0.1, kn), 0.15)
+
+    def test_bundle_never_contains_keys_and_has_lf_script(self):
+        import sys, tarfile, tempfile, contextlib, io
+        sys.path.insert(0, os.path.join(helpers.ROOT, "tools"))
+        import make_vps_bundle as MB
+        with tempfile.TemporaryDirectory() as d:
+            with contextlib.redirect_stdout(io.StringIO()):
+                MB.main([d, "--code-only"])
+            names = tarfile.open(os.path.join(d, "itf_bot_code.tar")).getnames()
+            self.assertIn("itfbot/calibration.py", names)
+            self.assertFalse([n for n in names if os.path.basename(n) in MB.SECRETS or "__pycache__" in n])
+            self.assertNotIn(b"\r\n", open(os.path.join(d, "vps_bot.sh"), "rb").read())
+            self.assertTrue(os.path.exists(os.path.join(d, "SHA256SUMS")))
+        with self.assertRaises(SystemExit):
+            MB.main([os.path.join(helpers.ROOT, "tmp_bundle")])                  # усередині проєкту — відмова
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1456 @@
+# Tennis Oracle — доска задач. Редактирует только lead/человек (см. .claude/skills/lead/SKILL.md §4).
+# Состояние задач — в tasks/state.json, только через scripts/taskctl.py.
+# kind: code (по умолчанию) | gate | human.  paths: разрешённые для изменения пути (glob; "dir/" = префикс).
+#
+# v2 (2026-11-12): две дорожки (DECISIONS, вводная часть).
+#   E — деньги: женский ITF (W15–W100), прематч, тотал under + фора по геймам (ADR-013…015, ADR-017). Gate E0 → E1 → E2.
+#   M — модель: исходный план ТЗ (fundamentals, G1–G5), исследовательская.
+# Этапы: 1 — фундамент + экономика (G1, E0); 2 — признаки/GBM (M) + цена от рынка (E);
+#        3 — рынок и stack (M, G3) + движок ставок и бумажный период (E1); 4 — живые ставки (E2) + провайдер статов (M);
+#        5 — эксплуатация и live-калибровка (за E2, G4); 6 — LLM, shadow, релиз (G5).
+version: 2
+main_branch: main
+defaults:
+  timeout: 1800
+  checks:                      # перед тестом задачи на submit/approve
+    - uv run ruff check .
+    - uv run ruff format --check .
+    - uv run mypy
+  main_checks:                 # на done, в чистом checkout main
+    - uv run pytest -q -m "not slow and not network"
+  always_allowed:
+    - "tasks/notes/{id}.md"
+
+tasks:
+  # ═══════════════════════════ ЭТАП 1 — ФУНДАМЕНТ + ЭКОНОМИКА (G1, E0) ═══════════════════════════
+  - id: T00
+    title: Convert the TZ PDF into docs/spec/TZ.md
+    stage: 1
+    owner: platform-engineer
+    deps: []
+    spec: ["docs/spec/README.md"]
+    paths: ["docs/spec/TZ.md"]
+    goal: >
+      Перенести ТЗ из PDF в docs/spec/TZ.md без потерь: нумерация разделов как в PDF (§1…§12, 4.1, 5.1, 6.1, 8.1,
+      Приложение А), таблицы — markdown-таблицами, схемы (стр. 3 и 17) — текстовым описанием потока.
+    acceptance:
+      - "Все 12 разделов и приложение присутствуют с исходной нумерацией; таблицы читаемы."
+      - "Схема архитектуры и схема этапов/gate переданы текстом (компоненты и стрелки, 5 этапов и 4 gate)."
+      - "Никаких изменений смысла; расхождения с DECISIONS не правятся здесь."
+    test: "test -s docs/spec/TZ.md && grep -c '^## ' docs/spec/TZ.md"
+    checks: []
+    main_checks: []
+
+  - id: T01
+    title: Repository skeleton, tooling, docker compose, CI
+    stage: 1
+    owner: platform-engineer
+    deps: []
+    spec: ["TZ §10", "CONTRACTS §9", "CONTRACTS §10", "DECISIONS ADR-008"]
+    paths: ["pyproject.toml", "uv.lock", "Makefile", "docker-compose.yml", ".env.example", ".github/",
+            ".python-version", "src/tennis/__init__.py", "src/tennis/py.typed", "src/tennis/config.py",
+            "src/tennis/errors.py", "src/tennis/log.py", "tests/conftest.py", "tests/platform/",
+            "configs/README.md", ".gitignore", ".worktreeinclude", "README.md"]
+    goal: >
+      Монорепо по TZ §10 (пустые пакеты создаются задачами-владельцами, здесь — только каркас и инструменты).
+      uv + Python 3.12; ruff; mypy strict; pytest с маркерами и --import-mode=importlib (без __init__.py в tests/); Settings (pydantic-settings) по CONTRACTS §9;
+      docker compose: db (postgres:17), minio, mlflow; GitHub Actions CI. Зависимости этапов 1–3 сразу
+      (pandas, pyarrow, numpy, scipy, sqlalchemy, alembic, psycopg, pydantic, pydantic-settings, fsspec, s3fs, httpx,
+      tenacity, pandera, scikit-learn, lightgbm, optuna, mlflow, shap, huggingface_hub, openpyxl; dev: pytest,
+      hypothesis, mypy, ruff, pandas-stubs) — каждая с причиной в заметке.
+    acceptance:
+      - "`make check` (ruff, ruff format --check, mypy strict, pytest -m 'not slow and not network') зелёный."
+      - "`docker compose config` валиден; `docker compose up -d db minio mlflow` поднимает сервисы (linux/arm64 совместимые образы)."
+      - "Settings читает все переменные CONTRACTS §9, отсутствие обязательной даёт понятную ошибку; `.env.example` полный."
+      - "Маркеры integration/slow/network зарегистрированы (--strict-markers); naive datetime helpers отсутствуют."
+      - "`uv run mypy` и `uv run ruff check .` без аргументов проверяют src/ и tests/ (настройки в pyproject.toml) — так их вызывает taskctl."
+      - "CI workflow запускает те же чеки с Postgres service."
+    test: "make check"
+    checks: []
+    main_checks: ["make check"]
+
+  - id: T02
+    title: tennis.contracts — shared types from CONTRACTS.md
+    stage: 1
+    owner: platform-engineer
+    deps: [T01]
+    spec: ["CONTRACTS §1-§8", "CONTRACTS §12"]
+    paths: ["src/tennis/contracts.py", "tests/platform/test_contracts*.py"]
+    goal: >
+      Реализовать типы и Protocol'ы CONTRACTS.md (ID, перечисления, MatchRules/SetRule, MatchState, FeatureSnapshot,
+      WinPrediction, ScoreDistribution как Protocol + проверочные хелперы, NewsFlags, canonical_json, features_hash).
+    acceptance:
+      - "Имена, поля и типы совпадают с CONTRACTS.md 1-в-1."
+      - "canonical_json детерминирован (порядок ключей, float-округление, None→null) — тест на перестановки и float-шум."
+      - "Конструкторы с datetime отвергают naive datetime (NaiveDatetimeError)."
+      - "mypy strict без ignore."
+    test: "uv run pytest tests/platform -q"
+
+  - id: T03
+    title: Database schema, Alembic migrations, ephemeral test DB
+    stage: 1
+    owner: platform-engineer
+    deps: [T02]
+    spec: ["TZ §4", "CONTRACTS §2", "CONTRACTS §4", "CONTRACTS §11"]
+    paths: ["src/tennis/db/", "alembic.ini", "migrations/", "tests/db/", "tests/conftest.py", "docs/schema.md"]
+    goal: >
+      SQLAlchemy 2.0 модели и миграции для таблиц CONTRACTS §4 и §11; bitemporal-колонки; append-only predictions
+      (триггер) с проверкой made_at < start_time; фикстура db_engine с эфемерной БД; docs/schema.md.
+    acceptance:
+      - "Roundtrip upgrade→downgrade→upgrade на пустой БД проходит."
+      - "UPDATE/DELETE в predictions отклоняются БД; вставка с made_at >= start_time отклоняется."
+      - "event_time/known_at — timestamptz NOT NULL там, где требует CONTRACTS."
+      - "Нет БД → integration-тест падает с подсказкой, а не skip."
+      - "docs/schema.md перечисляет таблицы, ключи, индексы и владельца каждой таблицы."
+    test: "uv run pytest tests/db -q"
+
+  - id: T04
+    title: Immutable raw store (object storage + manifest)
+    stage: 1
+    owner: data-engineer
+    deps: [T03]
+    spec: ["TZ §4", "CONTRACTS §4"]
+    paths: ["src/tennis/ingestion/__init__.py", "src/tennis/ingestion/sources/__init__.py", "src/tennis/ingestion/raw_store.py",
+            "tests/ingestion/test_raw_store*.py", "tests/fixtures/ingestion/raw_store/"]
+    goal: put_raw/get_raw по CONTRACTS §4 поверх fsspec (file:// и s3:// MinIO) + манифест raw_objects.
+    acceptance:
+      - "Повторный put того же ключа с тем же содержимым — no-op; с другим — RawConflictError; объект не перезаписан."
+      - "get_raw возвращает байт-в-байт, sha256 проверяется при чтении."
+      - "Работает с file:// и с MinIO (integration-тест с docker compose)."
+      - "fetched_at обязателен и UTC."
+    test: "uv run pytest tests/ingestion -q -k raw_store"
+
+  - id: T05
+    title: Sackmann archive ingestion (pinned mirror)
+    stage: 1
+    owner: data-engineer
+    deps: [T04]
+    spec: ["DECISIONS ADR-003", "TZ §4", "CONTRACTS §4"]
+    paths: ["src/tennis/ingestion/sources/sackmann.py", "configs/sources/sackmann.yaml",
+            "tests/ingestion/test_sackmann*.py", "tests/fixtures/ingestion/sackmann/"]
+    goal: >
+      Загрузка ATP/WTA tour-level матчей, игроков и рейтингов из huggingface.co/datasets/Aneeshers/tennis-sackmann-archive
+      с pinned revision в raw; парсинг со schema-контрактами; флаги статуса матча из счёта (RET, W/O, DEF).
+    acceptance:
+      - "Ревизия (commit sha) зафиксирована в configs/sources/sackmann.yaml; повторный запуск идемпотентен."
+      - "Schema-контракты на колонки и типы; нарушения логируются отчётом, а не выбрасываются молча."
+      - "Парсер счёта корректно извлекает геймы по сетам, тай-брейки, RET/W/O/DEF (тесты на реальные строки из фикстур)."
+      - "В заметке: последняя дата матчей в архиве по ATP и WTA, число матчей по годам 2010–2026 (заполнить V3 в DECISIONS — запросом lead)."
+    test: "uv run pytest tests/ingestion -q -k sackmann"
+
+  - id: T06
+    title: tennis-data.co.uk ingestion (results + odds)
+    stage: 1
+    owner: data-engineer
+    deps: [T04]
+    spec: ["DECISIONS ADR-003", "DECISIONS ADR-004", "CONTRACTS §8"]
+    paths: ["src/tennis/ingestion/sources/tennis_data.py", "configs/sources/tennis_data.yaml", "tests/ingestion/test_tennis_data*.py",
+            "tests/fixtures/ingestion/tennis_data/"]
+    goal: >
+      Загрузка файлов ATP (2001+) и WTA (2007+) с tennis-data.co.uk в raw; парсинг даты матча, счёта по сетам,
+      статуса, рангов и коэффициентов (B365, PS, Max, Avg и исторических книг) в длинный формат odds по CONTRACTS §8.
+    acceptance:
+      - "Разные форматы по годам (xls/xlsx/csv, меняющиеся колонки) обрабатываются; неизвестные колонки — в отчёт."
+      - "Каждая строка коэффициентов имеет source=tennis_data, bookmaker, market=moneyline, outcome A/B после линковки."
+      - "Числа: доля матчей с PS по годам — в заметке; для WTA отдельно доля матчей с PS и B365/Avg одновременно (запасной вход T0D)."
+      - "Время матча не выдумывается: у tennis-data только дата (start_time_precision = day)."
+    test: "uv run pytest tests/ingestion -q -k tennis_data"
+
+  - id: T07
+    title: Match-format rules table (tournament × year)
+    stage: 1
+    owner: data-engineer
+    deps: [T03]
+    spec: ["TZ §4", "TZ §6 Особые случаи", "CONTRACTS §3"]
+    paths: ["src/tennis/rules/", "configs/rules/", "tests/rules/"]
+    goal: get_rules(tournament, year, tour) по CONTRACTS §3 с таблицей configs/rules/match_format.csv.
+    acceptance:
+      - "Каждая строка таблицы содержит source_url первичного источника (ITF/ATP/WTA/турнир)."
+      - "Покрыты все Grand Slam ATP и WTA 2000–2026 (включая смены правил решающего сета 2019–2022), Tour-level по умолчанию, Finals, United Cup/Davis Cup/BJK Cup как отдельные строки."
+      - "Тесты на каждый задокументированный переход правил (год до/после) с ссылкой на источник в имени/докстринге."
+      - "Неизвестный турнир → правило по умолчанию для уровня + предупреждение в лог."
+      - "v2.1: ITF Women's World Tennis Tour W15–W100, одиночка, квалификация и основная сетка, 2025–2026 — правила по категориям из регламента ITF с source_url; явно ответить на V13 (третий сет или супер-тай-брейк)."
+    test: "uv run pytest tests/rules -q"
+
+  - id: T08
+    title: Entity resolution (players, tournaments, matches across sources)
+    stage: 1
+    owner: data-engineer
+    deps: [T05, T06]
+    spec: ["TZ §4 Entity resolution", "CONTRACTS §1", "DECISIONS ADR-003"]
+    paths: ["src/tennis/entities/", "configs/entities/", "tests/entities/", "tests/fixtures/entities/"]
+    goal: >
+      Единые player_id/tournament_id, таблица source_ids, overrides CSV; линковка матчей Sackmann ↔ tennis-data
+      (игроки + турнир + окно дат) для переноса точной даты и коэффициентов.
+    acceptance:
+      - "Доля слинкованных Tour-level матчей 2010–2026 ≥ 99% по ATP и ≥ 98% по WTA (или обоснованный отчёт, почему меньше)."
+      - "Нерешённые случаи — в отчёте с примерами; overrides применяются детерминированно."
+      - "Нет «один ко многим»: тест на уникальность связей и на однофамильцев."
+      - "Отчёт о линковке (числа по годам/турам) — в заметке."
+    test: "uv run pytest tests/entities -q"
+
+  - id: T09
+    title: Normalized layer rebuild (deterministic, bitemporal)
+    stage: 1
+    owner: data-engineer
+    deps: [T07, T08]
+    spec: ["TZ §4", "CONTRACTS §2", "CONTRACTS §4", "DECISIONS ADR-011"]
+    paths: ["src/tennis/normalized/", "tests/normalized/", "tests/fixtures/normalized/"]
+    goal: >
+      Команда rebuild строит normalized-таблицы (players, tournaments, tournament_editions, matches, match_stats,
+      rankings, odds_snapshots[moneyline]) только из raw; start_time/precision, round_order, event_time/known_at по CONTRACTS §2.
+    acceptance:
+      - "Два прогона rebuild дают идентичные хэши всех таблиц."
+      - "Реконсиляция: число матчей normalized = raw минус задокументированные исключения (дубли, не-Tour-level)."
+      - "Retirement/walkover/defaulted помечены; дубли удалены; пропуски статов посчитаны в отчёте."
+      - "Правило as-of CONTRACTS §2 выражено полем/функцией, которую используют признаки (тест на края: тот же день, раунды, RR)."
+    test: "uv run pytest tests/normalized -q"
+
+  - id: T10
+    title: Evaluation library — metrics, de-vig, bootstrap, walk-forward splitter
+    stage: 1
+    owner: eval-engineer
+    deps: [T02]
+    spec: ["TZ §8", "CONTRACTS §7", "CONTRACTS §8"]
+    paths: ["src/tennis/evaluation/", "tests/evaluation/"]
+    goal: >
+      log loss, Brier, ECE + reliability, RPS, CRPS, pinball, PIT; de-vig (multiplicative, power, Shin);
+      парный блочный бутстреп CI разницы; walk-forward splitter по датам из конфига; сегментация.
+    acceptance:
+      - "Метрики совпадают со sklearn/scipy или ручными расчётами на маленьких примерах (≥1 тест на метрику)."
+      - "De-vig: сумма вероятностей = 1, порядок сохраняется, Shin сходится на краевых коэффициентах."
+      - "Бутстреп: на синтетике с известной разницей покрытие 95% CI ∈ [0.92, 0.98] (seed фиксирован, тест slow-free)."
+      - "Splitter никогда не допускает пересечения train/val/calib/test (property-тест)."
+    test: "uv run pytest tests/evaluation -q"
+
+  - id: T11
+    title: configs/eval.yaml — windows, thresholds, protocol
+    stage: 1
+    owner: eval-engineer
+    deps: [T10]
+    spec: ["TZ §1 Критерии успеха", "TZ §8 Протокол", "DECISIONS ADR-004"]
+    paths: ["configs/eval.yaml", "src/tennis/evaluation/config.py", "tests/evaluation/test_eval_config*.py"]
+    goal: >
+      Зафиксировать до первых прогонов: tuning-фолды walk-forward (напр. train ≤T, val T+1 для T=2015…2022),
+      калибровочное окно, тестовое окно, окно рынка тотала (2026), пороги ТЗ §1 (X для closing line — как
+      «определяется на этапе 3»), сегменты, параметры бутстрепа и сиды. Валидатор схемы.
+      v2.1: денежный скоуп — женский ITF (ADR-017); окна дорожки M — по ATP/WTA, как в ТЗ.
+      Отдельно — калибровочное окно для σ market-implied модели (T32m) и окно её проверки (T37m): правилом от начала
+      доступных линий Pinnacle по тоталу/форе ITF W (например, первые 60% турнирных недель — калибровка, остальные —
+      проверка), а не датами: глубина истории станет известна только в T0A/T16a.
+      Пороги денежного контура здесь не задаются: они в configs/betting.yaml (ADR-013).
+    acceptance:
+      - "Окна не пересекаются; тестовое окно позже всех остальных (валидатор + тест)."
+      - "Каждый порог ТЗ §1 присутствует или явно помечен «задаётся на этапе 3»."
+      - "Обоснование выбора окон (объёмы матчей по окнам) — в заметке."
+    test: "uv run pytest tests/evaluation -q -k eval_config"
+
+  - id: H11
+    kind: human
+    title: Review and freeze configs/eval.yaml
+    stage: 1
+    owner: human
+    deps: [T11]
+    goal: >
+      Человек читает configs/eval.yaml и заметку T11, при согласии в своём терминале:
+      `uv run scripts/taskctl.py freeze-eval`, коммитит configs/eval.lock, затем `uv run scripts/taskctl.py human-done H11`.
+
+  - id: T12
+    title: Ratings — Elo and surface Elo with history
+    stage: 1
+    owner: feature-engineer
+    deps: [T09]
+    spec: ["TZ §5 Рейтинги", "DECISIONS ADR-010", "CONTRACTS §2"]
+    paths: ["src/tennis/features/__init__.py", "src/tennis/features/ratings/", "tests/features/test_elo*.py",
+            "tests/fixtures/features/"]
+    goal: Онлайн Elo (K = 250/(N+5)^0.4) и surface Elo; ratings_history с рейтингом до матча; batch-пересчёт истории.
+    acceptance:
+      - "Рейтинг до матча M зависит только от матчей, доступных по правилу as-of (тест с перестановкой будущих матчей)."
+      - "Детерминизм: два пересчёта дают идентичную ratings_history."
+      - "Walkover не обновляет рейтинги; retirement — по задокументированному правилу."
+      - "Пересчёт всей Tour-level истории — минуты (замер в заметке)."
+    test: "uv run pytest tests/features -q -k elo"
+
+  - id: T13
+    title: Baselines — rank, Elo, surface Elo, market-implied
+    stage: 1
+    owner: ml-engineer
+    deps: [T12, T10]
+    spec: ["TZ §6 #1", "CONTRACTS §6", "CONTRACTS §7"]
+    paths: ["src/tennis/models/__init__.py", "src/tennis/models/baselines.py", "tests/models/test_baselines*.py"]
+    goal: Бейзлайны в формате PredictionFrame; market-implied — де-виг PS из odds_snapshots (метод из конфига).
+    acceptance:
+      - "Симметрия p(A,B)+p(B,A)=1 для всех бейзлайнов."
+      - "Market-implied пропускает матчи без PS и сообщает покрытие."
+      - "Rank-бейзлайн использует ранг на дату матча (тест на as-of ранга)."
+    test: "uv run pytest tests/models -q -k baselines"
+
+  - id: T14
+    title: Gate-1 report — harness reproduces Elo baseline
+    stage: 1
+    owner: eval-engineer
+    deps: [T13, H11]
+    spec: ["TZ §8 Приёмка этапов", "DECISIONS ADR-010"]
+    paths: ["src/tennis/evaluation/gates/__init__.py", "src/tennis/evaluation/gates/g1.py", "tests/evaluation/test_gate1*.py",
+            "docs/gates/G1.md", "docs/gates/assets/G1/"]
+    goal: >
+      Воспроизвести Kovalchik (2016) для 538-Elo на ATP 2014 (log loss, accuracy) и дать таблицу бейзлайнов на
+      tuning-окнах eval.yaml (без тестового окна). Отчёт docs/gates/G1.md по шаблону.
+    acceptance:
+      - "Эталонные числа взяты из статьи с указанием таблицы/страницы; |Δ log loss| ≤ 0.01 или объяснение расхождения."
+      - "Таблица: rank, Elo, surface Elo, market (PS) — log loss, Brier, ECE с CI по годам tuning-окон, отдельно WTA и ATP (дорожка M)."
+      - "Команда воспроизведения отчёта одной строкой; отчёт генерируется скриптом (тест на фикстуре)."
+    test: "uv run pytest tests/evaluation -q -k gate1"
+
+  - id: H15
+    kind: human
+    title: Get free OddsPapi key (and odds-api.io free or trial key, if offered) into .env
+    stage: 1
+    owner: human
+    deps: []
+    goal: >
+      Зарегистрироваться на oddspapi.io → ODDSPAPI_API_KEY в .env; если odds-api.io даёт бесплатный ключ или trial —
+      ODDS_API_IO_KEY. Нужно только для probe (T0A), платить пока не нужно. Затем `uv run scripts/taskctl.py human-done H15`.
+
+  # ─────────────── Дорожка E, этап 1: экономика до любых моделей (ADR-013…016) ───────────────
+  - id: H00
+    kind: human
+    title: Book rules from regulaminy, data licenses, bankroll and placement windows
+    stage: 1
+    owner: human
+    deps: []
+    goal: >
+      По первоисточникам (regulaminy, не обзоры) заполнить configs/books/<book>.yaml по шаблону configs/books/_TEMPLATE.yaml
+      для каждого букмекера, где есть или будет аккаунт (минимум Betclic): налог и «Bez Podatku 2.0» (V6), правила AKO,
+      расчёт при снятии игрока по рынкам и тай-брейк в тотале (V7), возврат при push/void (V8), минимальная ставка.
+      У каждого правила source_url и checked_at; verified: true — только после проверки. Заполнить
+      configs/sources/licenses.yaml (V11, ADR-015). В configs/betting.yaml заполнить placement_windows — когда реально
+      можешь ставить (Europe/Warsaw). В tasks/notes/H00.md записать: банкролл (сумму, которую не жалко потерять целиком),
+      бюджет на данные в месяц, готов ли вводить цены вручную 10–15 минут в день, базу налога на выигрыш (V9) со ссылкой.
+      Затем `uv run scripts/taskctl.py human-done H00`.
+
+  - id: H17
+    kind: human
+    title: Provide an always-on OCI instance for the odds collector
+    stage: 1
+    owner: human
+    deps: []
+    goal: >
+      Бывший H48, перенесён на этап 1: линии нужно собирать круглосуточно с первых недель. OCI Ampere A1 (linux/arm64),
+      бакет Object Storage (S3-совместимый ключ), доступ по SSH; параметры — в .env.deploy (не в git). Затем `human-done H17`.
+
+  - id: T0A
+    title: Odds and results providers probe — PL books, ITF W coverage, markets, history, Pinnacle, ToS, price
+    stage: 1
+    owner: data-engineer
+    deps: [T04, H15]
+    spec: ["DECISIONS ADR-002", "DECISIONS ADR-004", "DECISIONS ADR-013", "DECISIONS ADR-017", "CONTRACTS §8", "CONTRACTS §13.3"]
+    paths: ["src/tennis/ingestion/sources/oddspapi.py", "src/tennis/ingestion/sources/odds_api_io.py",
+            "src/tennis/ingestion/probe.py", "configs/sources/oddspapi.yaml", "configs/sources/odds_api_io.yaml",
+            "tests/ingestion/test_odds_probe*.py", "tests/fixtures/ingestion/odds_probe/", "docs/gates/books_probe.md"]
+    goal: >
+      Тонкие клиенты OddsPapi и odds-api.io (лимиты, ретраи, ключи из Settings) и разовый probe-прогон
+      (`uv run python -m tennis.ingestion.probe`), ответы — в raw. Ответить числами на V2, V10, V12, V14 для женского ITF
+      (ADR-017): какие PL-букмекеры с лицензией МФ есть у каждого провайдера; по категориям W15–W100 и раундам
+      (квалификация/основная сетка) — доля матчей с победой, тоталом и форой по геймам у Pinnacle и у каждой PL-книги,
+      и у скольких книг сразу (для consensus, ADR-014 п.5); когда появляются линии относительно начала; как часто
+      обновляются цены; как отделяется in-play от прематча и есть ли признак начала матча; глубина истории ITF W;
+      источник исходов ITF W со счётом по сетам и статусом RET/W/O (у этого же провайдера или отдельный); лимиты
+      запросов и цена тарифов; ToS: хранение, аналитика, коммерческое использование.
+    acceptance:
+      - "docs/gates/books_probe.md: таблица провайдер × букмекер × категория × раунд × рынок с покрытием на выборке ≥ 2 недель ITF W (или на всём доступном), дата probe."
+      - "Ответы на V2, V10, V12, V14 числами или явным «нет данных»; цены тарифов — со ссылкой и датой; вывод, нужен ли consensus."
+      - "Бюджет запросов в неделю ITF W для расписания снапшотов T16a (пиковая и средняя неделя); рекомендация тарифа и запасного провайдера."
+      - "Клиенты соблюдают лимиты (OddsPapi: кулдаун ≥5 с, ≤3 букмекера на вызов) — тест на фейковом транспорте; тесты без сети."
+      - "Probe и клиенты не вызывают live/in-play эндпоинты (тест на список URL)."
+    test: "uv run pytest tests/ingestion -q -k odds_probe"
+
+  - id: H16
+    kind: human
+    title: Choose and pay the odds API plan from the probe report
+    stage: 1
+    owner: human
+    deps: [T0A]
+    goal: >
+      По docs/gates/books_probe.md выбрать самый дешёвый тариф, который даёт Pinnacle и хотя бы одного доступного тебе
+      PL-букмекера по женскому ITF с тоталом и форой, и исходы ITF W (если у того же провайдера их нет — второй, по отчёту);
+      оплатить помесячно, ключи в .env. Если PL-букмекера нет ни у одного провайдера — решить, готов ли ты к ручному
+      вводу цен (T0C). Затем `human-done H16`.
+
+  - id: T0M
+    title: Betting contracts (CONTRACTS §13) — types, tables with append-only triggers, forbidden secrets
+    stage: 1
+    owner: platform-engineer
+    deps: [T03]
+    spec: ["CONTRACTS §1", "CONTRACTS §9", "CONTRACTS §13", "CONTRACTS §14", "DECISIONS ADR-013"]
+    paths: ["src/tennis/contracts.py", "src/tennis/config.py", "src/tennis/errors.py", "src/tennis/db/", "migrations/",
+            "tests/db/", "tests/platform/", "docs/schema.md", ".env.example"]
+    goal: >
+      Типы CONTRACTS §13 в tennis.contracts (Market, BetMode, PriceSource, PricingMethod, BetResult, Selection, TaxRegime,
+      FairQuote, Signal) и Level.TOUR_125; миграция таблиц §13.3 с append-only триггерами и CHECK; VIEW offered_prices
+      (список bettable-букмекеров — таблицей, не хардкодом); ForbiddenSecretError в Settings (§9); ошибки
+      UnsupportedLineError, MarketFitError, LicenseViolationError в tennis.errors.
+    acceptance:
+      - "Имена и поля типов совпадают с CONTRACTS §13 1-в-1; Selection с линией, не кратной 0.5, → UnsupportedLineError."
+      - "UPDATE/DELETE в provider_event_links, provider_quotes, signals, bets, bet_legs, bet_settlements, bankroll_ledger, book_accounts отклоняются БД (интеграционный тест на каждую)."
+      - "bets: вставка с placed_at ≥ start_time любой ноги отклоняется; суммы — numeric(12,2)."
+      - "Settings падает с ForbiddenSecretError при переменной вида BETCLIC_PASSWORD (тест на несколько букмекеров и регистров); обычные переменные §9 не задеты."
+      - "Roundtrip миграций upgrade→downgrade→upgrade; docs/schema.md обновлён с владельцами новых таблиц."
+    test: "uv run pytest tests/db tests/platform -q"
+
+  - id: T0B
+    title: betting.economics and betting.books — tax regimes, EV, break-even, AKO share tracker
+    stage: 1
+    owner: betting-engineer
+    deps: [T0M, H00]
+    spec: ["CONTRACTS §13.1", "CONTRACTS §13.4", "DECISIONS ADR-013"]
+    paths: ["src/tennis/betting/__init__.py", "src/tennis/betting/economics.py", "src/tennis/betting/books.py",
+            "tests/betting/test_economics*.py", "tests/betting/test_books*.py", "tests/fixtures/betting/"]
+    goal: >
+      Формулы §13.1 (ev, breakeven_odds, min_price, экспресс с leg_push_rule); загрузка и валидация configs/books/*.yaml
+      (pydantic); движок правил налога (flat, free_quota, ako_share) → regime_for(...); трекер доли AKO и квоты без налога
+      по окну из правил. Никаких захардкоженных чисел конкретного букмекера.
+    acceptance:
+      - "Порог безубыточности воспроизводится: τ = 0.88 → +13.6% к честной цене; τ = 0.94 → +6.4%; τ = 1 → 0 (без push)."
+      - "ev с push: r = 1 и r = τ дают разные значения, совпадающие с ручным расчётом на целой линии."
+      - "Пример из regulaminu (configs/books/betclic.yaml, H00) воспроизводится тестом; если примера нет — тест на фикстуре с теми же правилами."
+      - "Property-тесты на границы: доля AKO ровно 50%, квота без налога исчерпана ровно, окно по числу ставок и по времени."
+      - "Books YAML без source_url/checked_at или с неизвестным типом правила → понятная ошибка; verified: false в режиме live → отказ."
+    test: "uv run pytest tests/betting -q -k 'economics or books'"
+
+  - id: T16a
+    title: Odds collector — ITF women prematch snapshots of Pinnacle and PL books (raw + provider_quotes)
+    stage: 1
+    owner: data-engineer
+    deps: [T0A, T0M, H16]
+    spec: ["DECISIONS ADR-004", "DECISIONS ADR-017", "CONTRACTS §8", "CONTRACTS §13.3"]
+    paths: ["src/tennis/ingestion/sources/oddspapi.py", "src/tennis/ingestion/sources/odds_api_io.py",
+            "src/tennis/ingestion/odds_collector.py", "src/tennis/ingestion/provider_quotes.py",
+            "configs/sources/odds_collector.yaml", "configs/sources/oddspapi.yaml", "configs/sources/odds_api_io.yaml",
+            "tests/ingestion/test_odds_collector*.py", "tests/ingestion/test_provider_quotes*.py",
+            "tests/fixtures/ingestion/odds_collector/"]
+    goal: >
+      Бывшие T16 (сбор) и T42. Сбор сразу после покупки тарифа, без ожидания entity resolution: fixtures женского ITF
+      (все категории и раунды, что отдаёт провайдер) → provider_events; котировки Pinnacle, PL-букмекеров из H00/H16 и
+      ещё ≥ 2 книг для consensus по рынкам moneyline, total games (все линии), game handicap (все линии), set handicap →
+      raw + provider_quotes. Снапшоты: появление линии, T−12 ч, T−6 ч, T−3 ч, T−1 ч, T−15 мин, последний до
+      prematch_cutoff (CONTRACTS §8), плюс чаще в окна размещения (configs/betting.yaml). Бэкафилл доступной истории
+      ITF W для тех же книг, если тариф позволяет. Только прематч.
+    acceptance:
+      - "Повторный запуск идемпотентен (put_raw no-op, unique в provider_quotes); загрузка возобновляемая."
+      - "Последний снапшот до prematch_cutoff сохраняется и при переносе матча; оценочное start_time ITF и первый признак in-play обрабатываются (тесты)."
+      - "Котировки с snapshot_ts ≥ prematch_cutoff не попадают в provider_quotes и считаются в отчёте прогона (тест)."
+      - "Лимиты API соблюдены в пиковую неделю ITF W (по числу событий из T0A): расчёт в заметке, тест на троттлинг."
+      - "В заметке: число событий и котировок по книгам и рынкам за первые сутки реального сбора и объём бэкафилла."
+    test: "uv run pytest tests/ingestion -q -k 'odds_collector or provider_quotes'"
+
+  - id: T0G
+    title: Always-on collector runtime on OCI — timers, health alerts, backups
+    stage: 1
+    owner: mlops-engineer
+    deps: [T16a, H17]
+    spec: ["DECISIONS ADR-008", "CONTRACTS §9"]
+    paths: ["deploy/collector/", "docs/RUNBOOK_collector.md", "tests/deploy/test_collector*.py"]
+    goal: >
+      Минимальный прод для сбора линий без Dagster (он отложен за E2): docker compose (Postgres + OCI Object Storage
+      через S3 API) под linux/arm64; systemd-таймеры для коллектора; healthcheck — алерт в Telegram, если в дни
+      турниров ITF W N часов нет новых снапшотов или растёт доля ошибок API; ежедневный бэкап Postgres в Object Storage;
+      скрипт обновления (git pull, uv sync, перезапуск таймеров); RUNBOOK.
+    acceptance:
+      - "Compose и unit-файлы проходят проверку (`docker compose config`; systemd-analyze verify или разбор в тесте)."
+      - "Логика healthcheck протестирована на синтетике: нет снапшотов в турнирный день → алерт; пауза между турнирами → нет алерта; без реальной отправки."
+      - "Восстановление из бэкапа проверено на локальной БД (скрипт + тест)."
+      - "docs/RUNBOOK_collector.md: установка с нуля, обновление, остановка, восстановление, где смотреть логи."
+    test: "uv run pytest tests/deploy -q -k collector"
+
+  - id: T0C
+    title: Manual price intake CLI for books without API coverage
+    stage: 1
+    owner: data-engineer
+    deps: [T16a]
+    spec: ["CONTRACTS §8", "CONTRACTS §13.3", "DECISIONS ADR-013"]
+    paths: ["src/tennis/ingestion/manual_prices.py", "tests/ingestion/test_manual_prices*.py",
+            "tests/fixtures/ingestion/manual_prices/"]
+    goal: >
+      CLI для человека: выбрать ближайшее событие ITF W из provider_events (поиск по фамилии, окно 24 ч), ввести книгу,
+      рынок, линию, исход, цену; или загрузить CSV. Запись в raw и в provider_quotes (provider=manual,
+      price_source=manual, snapshot_ts = время ввода). Нужен, если T0A не нашёл доступного PL-букмекера у провайдеров.
+    acceptance:
+      - "Ввод после start_time события отклоняется; дубликаты отклоняются; линия, не кратная 0.5, — ошибка."
+      - "CSV и интерактивный ввод дают одинаковые строки (тест на фикстуре)."
+      - "Список событий отсортирован по start_time и отфильтрован окном 24 ч; поиск по фамилии без учёта регистра и диакритики (тест: Świątek ↔ swiatek)."
+    test: "uv run pytest tests/ingestion -q -k manual_prices"
+
+  - id: T0D
+    title: De-vig choice on WTA proxy; hypothesis A on ITF W backfill (prices only)
+    stage: 1
+    owner: eval-engineer
+    deps: [T06, T10, T16a]
+    spec: ["DECISIONS ADR-014", "DECISIONS ADR-017", "CONTRACTS §8", "CONTRACTS §13.1"]
+    paths: ["src/tennis/evaluation/hyp_a.py", "tests/evaluation/test_hyp_a*.py", "docs/gates/hyp_a_history.md",
+            "docs/gates/assets/hyp_a/"]
+    goal: >
+      ADR-014 п.1: де-виг (multiplicative, power, Shin) выбрать по log loss на WTA tennis-data 2010–2026 — это
+      заместитель, исходов ITF W на этапе 1 ещё нет; перепроверка на ITF W — в T37m. Если бэкафилл T16a содержит ITF W
+      с PL-книгами: частота и размер «цена книги × τ выше честной» для under и форы same-line при τ = 1; 0.94; 0.88 по
+      срезам ADR-017 (категория, раунд, сила фаворита) — без исходов, ROI не считается. На tennis-data — ROI
+      moneyline справочно, с блочным бутстрепом по неделям.
+    acceptance:
+      - "Выбор де-вига с числами log loss и CI разницы между методами."
+      - "Таблица по τ и книгам: доля матчей с EV > 0, средний край, N; ROI с CI — только там, где есть исходы (tennis-data)."
+      - "Отчёт явно оговаривает ограничения: заместитель WTA ≠ ITF; у tennis-data момент снятия B365/PS неизвестен и не синхронен, Max недоступен игроку из PL — результат индикативный, решает T0F."
+      - "Retirement/walkover исключены и посчитаны отдельно; тест на маленькой фикстуре с ручным расчётом."
+    test: "uv run pytest tests/evaluation -q -k hyp_a"
+
+  - id: T0E
+    title: Power analysis — bets needed for CLV and PnL, time to accumulate at ITF W volume
+    stage: 1
+    owner: eval-engineer
+    deps: [T10]
+    spec: ["TZ §8 Правила интерпретации", "CONTRACTS §14"]
+    paths: ["src/tennis/evaluation/power.py", "tests/evaluation/test_power*.py", "docs/gates/power.md"]
+    goal: >
+      Бывший T38, перенесён на этап 1. N ставок, чтобы отличить средний CLV от нуля (односторонний α = 5%, мощность 80%)
+      при разных средних и разбросах CLV; то же для PnL при коэффициентах 1.5–2.5 и ROI 1–5%; поправка на блочную
+      зависимость (неделя турнира). Срок накопления при 5, 10, 20, 40 сигналах в неделю (ITF играется почти круглый год).
+      Для дорожки M — N матчей, чтобы отличить модель от рынка по log loss.
+    acceptance:
+      - "Метод проверен симуляцией с известным эффектом (эмпирическая мощность ≈ заявленной ±3 п.п.)."
+      - "Таблицы N и сроков в docs/gates/power.md; N_min для E1 и E2 — отдельной строкой."
+    test: "uv run pytest tests/evaluation -q -k power"
+
+  - id: T0F
+    title: E0 analysis — PL-book margins and +EV windows after tax (code + report generator)
+    stage: 1
+    owner: eval-engineer
+    deps: [T16a, T0B, T0C, T0D]
+    spec: ["DECISIONS ADR-013", "DECISIONS ADR-014", "DECISIONS ADR-017", "CONTRACTS §13", "CONTRACTS §14", "docs/gates/TEMPLATE_E.md"]
+    paths: ["src/tennis/evaluation/econ/__init__.py", "src/tennis/evaluation/econ/e0.py", "tests/evaluation/test_gate_e0*.py",
+            "tests/fixtures/evaluation/e0/"]
+    goal: >
+      Без модели, только same-line: тотал under и фора по геймам (ADR-014 п.4) как active; moneyline, over и фора по сетам —
+      shadow. Для каждого bettable-букмекера, рынка-стороны и режима τ: маржа букмекера и Pinnacle; «окна» по
+      CONTRACTS §14 в окна размещения (configs/betting.yaml); частота окон в неделю, средний край, время жизни цены;
+      доля пар с совпадающей линией; срезы ADR-017 (категория, раунд, сила фаворита, резкое движение линии, эталон
+      Pinnacle/consensus); покрытие ITF W у Pinnacle и PL-книг. Отдельный раздел — ответ на «где тотал легко подобрать»:
+      край по корзинам силы фаворита и рекомендация, ставить ли min_fav_prob и max_sharp_move до заморозки.
+      Источник: живые снапшоты T16a и бэкафилл, если в нём есть PL-книги.
+      Генератор `uv run python -m tennis.evaluation.econ.e0 --out docs/gates/E0.md` по TEMPLATE_E; `--status` печатает
+      объём собранного окна.
+    acceptance:
+      - "EV и окна совпадают с ручным расчётом на фикстуре из трёх матчей (under same-line, фора same-line, ML shadow) при τ = 1; 0.94; 0.88."
+      - "Окно учитывается, только если цена видна в окно размещения и котировка Pinnacle на тот же момент не старше max_price_age (тест на границы)."
+      - "Котировки после start_time не используются (тест)."
+      - "Генератор на фикстуре выдаёт отчёт со всеми разделами TEMPLATE_E и пустым «Решение человека»."
+    test: "uv run pytest tests/evaluation -q -k gate_e0"
+
+  - id: H0W
+    kind: human
+    title: Confirm the E0 data window is collected (≥ 4 weeks of snapshots or equivalent backfill)
+    stage: 1
+    owner: human
+    deps: [T0G, T0F]
+    goal: >
+      `uv run python -m tennis.evaluation.econ.e0 --status`: собрано ≥ 4 турнирных недель снапшотов ITF W в окна
+      размещения (или бэкафилл T16a с PL-книгами покрывает эквивалент). Недели без турниров не считаются.
+      Затем `human-done H0W`.
+
+  - id: T0H
+    title: Gate-E0 report on the collected window
+    stage: 1
+    owner: eval-engineer
+    deps: [H0W, T0E]
+    spec: ["docs/gates/TEMPLATE_E.md", "DECISIONS ADR-013", "DECISIONS ADR-017"]
+    paths: ["docs/gates/E0.md", "docs/gates/assets/E0/"]
+    goal: >
+      Сгенерировать docs/gates/E0.md генератором T0F на реальных данных; добавить выводы T0D (история) и T0E (сколько
+      ставок нужно для E1 и за какой срок при наблюдаемой частоте окон); окупаемость данных: оборот, нужный, чтобы
+      наблюдаемый край покрыл тариф, и банкролл, при котором это возможно с капами staking по умолчанию. Числа руками не правятся.
+    acceptance:
+      - "Отчёт пересобирается командой из раздела «Воспроизведение»; reviewer повторяет её и получает тот же файл."
+      - "Критерий E0 (≥ 5 окон в неделю со средним краем ≥ 2% у доступного букмекера после τ) отмечен выполнен/нет по каждому active-рынку (under, фора) отдельно и по эталону (Pinnacle, consensus)."
+      - "Раздел «Решение человека» пуст."
+    test: "test -s docs/gates/E0.md && grep -q 'Решение человека' docs/gates/E0.md"
+
+  - id: E0
+    kind: gate
+    title: "Gate E0: a reachable book and market with EV > 0 after tax"
+    stage: 1
+    owner: human
+    deps: [T0H, T0D]
+    report: docs/gates/E0.md
+
+  - id: G1
+    kind: gate
+    title: "Gate 1: harness reproduces known Elo results"
+    stage: 1
+    owner: human
+    deps: [T14]
+    report: docs/gates/G1.md
+
+  # ═══════════════════════════ ЭТАП 2 — ПРИЗНАКИ И GBM (M) + ЦЕНА ОТ РЫНКА (E) ═══════════════════════════
+  - id: T20
+    title: Serve/return Elo and Glicko-2
+    stage: 2
+    owner: feature-engineer
+    deps: [G1]
+    spec: ["TZ §5 Рейтинги", "CONTRACTS §2"]
+    paths: ["src/tennis/features/ratings/", "tests/features/test_serve_return_elo*.py", "tests/features/test_glicko*.py"]
+    goal: Serve/return Elo по очкам на подаче/приёме и Glicko-2 (рейтинг + RD) с историей «до матча».
+    acceptance:
+      - "Сверка Glicko-2 с эталонным примером Glickman (точные числа из статьи) в тесте."
+      - "As-of и детерминизм как в T12; матчи без статов не ломают serve/return Elo (политика в заметке)."
+    test: "uv run pytest tests/features -q -k 'serve_return or glicko'"
+
+  - id: T21
+    title: Venue metadata — location, altitude, indoor/outdoor, roof
+    stage: 2
+    owner: data-engineer
+    deps: [G1]
+    spec: ["TZ §5 Контекст", "DECISIONS ADR-007"]
+    paths: ["src/tennis/ingestion/sources/venues.py", "configs/venues/", "tests/ingestion/test_venues*.py",
+            "tests/fixtures/ingestion/venues/"]
+    goal: >
+      Таблица venues/tournament_editions: город, lat/lon, высота (Open-Meteo geocoding/elevation API), indoor/outdoor,
+      наличие крыши — с ручной таблицей исключений и источником для indoor/roof.
+    acceptance:
+      - "Все Tour-level издания 2010–2026 имеют координаты и высоту; пропуски — в отчёте."
+      - "indoor/roof не угадываются: источник или ручная правка с комментарием."
+    test: "uv run pytest tests/ingestion -q -k venues"
+
+  - id: T23
+    title: Form and fatigue features
+    stage: 2
+    owner: feature-engineer
+    deps: [G1, T21]
+    spec: ["TZ §5 Форма, Усталость"]
+    paths: ["src/tennis/features/form.py", "src/tennis/features/fatigue.py", "tests/features/test_form*.py",
+            "tests/features/test_fatigue*.py"]
+    goal: >
+      Форма (последние N с поправкой на уровень соперников, экспоненциальное затухание, форма на покрытии за год),
+      усталость (минуты/сеты 7 и 14 дней, дни отдыха, дистанция между турнирами). Окна/веса — гиперпараметры в конфиге.
+    acceptance:
+      - "Только матчи, доступные по as-of (тест на тот же день и на текущий турнир)."
+      - "Отсутствие minutes обрабатывается явно (оценка по геймам с флагом)."
+    test: "uv run pytest tests/features -q -k 'form or fatigue'"
+
+  - id: T24
+    title: H2H, style and profile features
+    stage: 2
+    owner: feature-engineer
+    deps: [G1]
+    spec: ["TZ §5 H2H, Стиль, Профиль"]
+    paths: ["src/tennis/features/h2h.py", "src/tennis/features/style.py", "src/tennis/features/profile.py",
+            "tests/features/test_h2h*.py", "tests/features/test_style*.py", "tests/features/test_profile*.py"]
+    goal: >
+      H2H общий и на покрытии со shrinkage; стиль (доли очков на подаче/приёме, эйсы, двойные, реализация БП,
+      hold%/break% с поправкой на соперников); профиль (возраст на дату, рост, рука, ранг и динамика ранга на дату).
+    acceptance:
+      - "Shrinkage: при 0 встреч признак = рейтинговый прогноз (тест)."
+      - "Ранг — последняя публикация строго до даты матча (тест)."
+    test: "uv run pytest tests/features -q -k 'h2h or style or profile'"
+
+  - id: T25
+    title: Context features — court speed as-of, indoor, altitude
+    stage: 2
+    owner: feature-engineer
+    deps: [T21]
+    spec: ["TZ §5 Контекст", "TZ §5.1"]
+    paths: ["src/tennis/features/context.py", "tests/features/test_context*.py"]
+    goal: >
+      court_speed по турниру×году из hold% и ace rate с поправкой на игроков: только прошлые издания и уже сыгранные
+      раунды текущего (as-of); indoor/outdoor, высота, уровень, раунд, формат. v2: погода (T22) отложена за E2,
+      её join в признаки — отдельной задачей после T22.
+    acceptance:
+      - "Тест: court_speed матча M не меняется после добавления статов матчей текущего издания, сыгранных после M."
+      - "Первое издание турнира → fallback на уровень/покрытие с флагом."
+    test: "uv run pytest tests/features -q -k context"
+
+  - id: T26
+    title: Feature builder, registry, leakage/determinism/parity tests
+    stage: 2
+    owner: feature-engineer
+    deps: [T20, T23, T24, T25]
+    spec: ["TZ §5 Правила построения", "TZ §10 Ключевые тесты", "CONTRACTS §5"]
+    paths: ["src/tennis/features/builder.py", "src/tennis/features/registry.py", "src/tennis/features/symmetry.py",
+            "configs/features.yaml", "tests/features/test_builder*.py", "tests/features/test_leakage*.py"]
+    goal: build/build_batch/symmetrize по CONTRACTS §5, features_snapshot в БД, реестр признаков (40–80 признаков).
+    acceptance:
+      - "test_leakage (TZ §5) на ≥200 матчах разных лет."
+      - "test_builder_determinism — одинаковый features_hash."
+      - "Паритет build_batch vs build на ≥500 случайных матчах (абсолютная разница ≤1e-9)."
+      - "Симметрия признаков-разностей f(B,A) = -f(A,B)."
+      - "Время build_batch на всей Tour-level истории — в заметке."
+    test: "uv run pytest tests/features -q -k 'builder or leakage'"
+
+  - id: T27
+    title: LightGBM P(win) — symmetrized, walk-forward Optuna, MLflow, SHAP
+    stage: 2
+    owner: ml-engineer
+    deps: [T26, T13]
+    spec: ["TZ §6 #3", "TZ §6.1", "CONTRACTS §6", "DECISIONS ADR-008"]
+    paths: ["src/tennis/models/gbm.py", "src/tennis/training/", "configs/models/", "tests/models/test_gbm*.py",
+            "tests/training/"]
+    goal: Обучение и тюнинг на tuning-фолдах eval.yaml, логирование в MLflow, SHAP, артефакт модели.
+    acceptance:
+      - "Assert: ни одна строка обучения/тюнинга не из тестового окна (тест с подложенным нарушением падает)."
+      - "Повторное обучение с тем же сидом → идентичные предсказания."
+      - "p(A,B)+p(B,A)=1 на инференсе."
+      - "В MLflow: параметры, сид, git sha, хэш снапшота данных, builder_version, метрики по фолдам."
+      - "Время обучения/память/latency — в заметке."
+    test: "uv run pytest tests/models tests/training -q -k 'gbm or training'"
+
+  - id: T28
+    title: Calibration — isotonic/Platt/beta on a separate window
+    stage: 2
+    owner: ml-engineer
+    deps: [T27]
+    spec: ["TZ §6 #6", "TZ §8"]
+    paths: ["src/tennis/models/calibration.py", "tests/models/test_calibration*.py"]
+    goal: Три калибратора, выбор по log loss на калибровочном окне, сохранение выбранного; ECE по сегментам.
+    acceptance:
+      - "Калибровочное окно не пересекается с обучением и тестом (assert + тест)."
+      - "Монотонность и границы (0,1) для всех методов; сериализация/загрузка без изменения выхода."
+    test: "uv run pytest tests/models -q -k calibration"
+
+  - id: T29
+    title: Gate-2 report — GBM vs surface Elo
+    stage: 2
+    owner: eval-engineer
+    deps: [T28]
+    spec: ["TZ §1", "TZ §8 Приёмка этапов"]
+    paths: ["src/tennis/evaluation/gates/g2.py", "tests/evaluation/test_gate2*.py", "docs/gates/G2.md", "docs/gates/assets/G2/"]
+    goal: Log loss GBM(+калибровка) vs surface Elo на ≥3 годах walk-forward с CI; reliability по сегментам.
+    acceptance:
+      - "Критерий ТЗ §1 (CI разницы не включает 0 на ≥3 годах) проверен и явно указан как пройден/не пройден."
+      - "ECE и reliability по покрытию, уровню, раунду, фаворит/андердог."
+    test: "uv run pytest tests/evaluation -q -k gate2"
+
+  - id: G2
+    kind: gate
+    title: "Gate 2: GBM consistently beats surface Elo"
+    stage: 2
+    owner: human
+    deps: [T29]
+    report: docs/gates/G2.md
+
+  # ─────────────── Дорожка E, этап 2: цена от рынка (ADR-014) ───────────────
+  - id: T0R
+    title: ITF women results ingestion — set and game scores, RET/W/O, normalized matches
+    stage: 2
+    owner: data-engineer
+    deps: [T09, T0A, H16]
+    spec: ["DECISIONS ADR-015", "DECISIONS ADR-017", "CONTRACTS §1", "CONTRACTS §2", "CONTRACTS §4", "CONTRACTS §7"]
+    paths: ["src/tennis/ingestion/sources/itf_results.py", "src/tennis/normalized/itf.py", "configs/sources/itf_results.yaml",
+            "tests/ingestion/test_itf_results*.py", "tests/normalized/test_itf*.py", "tests/fixtures/ingestion/itf_results/"]
+    goal: >
+      Исходы ITF W от провайдера, выбранного по T0A/H16 (V14): турнир, категория, раунд (включая квалификацию), игроки,
+      счёт по сетам и геймам, статус (completed/retired/walkover) с моментом снятия, время публикации → raw → matches
+      (tour = itf_w, Level.ITF_*) через rebuild T09; игроки — через source_ids/entities T08, без сопоставления с Sackmann.
+      Это единственный источник исходов для расчёта ставок, проверки σ и CLV-отчётов денежной дорожки.
+    acceptance:
+      - "Парсер счёта на реальных строках из фикстур: тай-брейки, супер-тай-брейк (если встречается), RET с частичным счётом, W/O."
+      - "known_at = время публикации результата провайдером; исправления — новыми raw-версиями (тест)."
+      - "Rebuild T09 детерминирован и с ITF W (два прогона — одинаковые хэши)."
+      - "В заметке: число матчей ITF W в неделю по категориям и раундам за доступный период, доля RET и W/O."
+    test: "uv run pytest tests/ingestion tests/normalized -q -k itf"
+
+  - id: T16b
+    title: Link odds events to ITF W results; odds_snapshots from provider_quotes
+    stage: 2
+    owner: data-engineer
+    deps: [T0R, T16a]
+    spec: ["DECISIONS ADR-004", "TZ §4.1 Чек-лист пилота", "CONTRACTS §2", "CONTRACTS §8", "CONTRACTS §13.3"]
+    paths: ["src/tennis/ingestion/odds_link.py", "tests/ingestion/test_odds_link*.py", "tests/fixtures/ingestion/odds_link/",
+            "docs/gates/odds_pilot.md"]
+    goal: >
+      Остаток исходного T16: provider_event_links (игроки + турнир + окно дат) между событиями odds-провайдера и матчами
+      ITF W из T0R; заполнение odds_snapshots по CONTRACTS §8 (opening/closing по prematch_cutoff); отчёт
+      docs/gates/odds_pilot.md по чек-листу ТЗ §4.1 для ITF W. Если odds и исходы от одного провайдера — линковка по его id.
+    acceptance:
+      - "Доля слинкованных событий ITF W ≥ 97% или разбор причин по категориям; неоднозначные — в отчёт, не угадываются."
+      - "odds_snapshots содержит opening/closing по CONTRACTS §8 (тест на фикстуре со снапшотами вокруг start_time и с переносом матча)."
+      - "Ссылки append-only; повторный прогон идемпотентен."
+    test: "uv run pytest tests/ingestion -q -k odds_link"
+
+  - id: T31
+    title: Markov core — exact DP with rules, state and random effect
+    stage: 2
+    owner: score-modeler
+    deps: [T02, T07]
+    spec: ["TZ §6 #4", "TZ §6 Совместное распределение", "CONTRACTS §3", "CONTRACTS §6", "DECISIONS ADR-008", "DECISIONS ADR-009"]
+    paths: ["src/tennis/models/markov.py", "tests/models/test_markov*.py"]
+    goal: >
+      match_distribution по CONTRACTS §6 для всех вариантов MatchRules, с MatchState и σ. v2.1: перенесён с этапа 3 и
+      не ждёт G1 (Elo денежной дорожке не нужен, ADR-014); основной случай — ITF W best-of-3.
+    acceptance:
+      - "test_markov_identities (hypothesis) — см. правила агента; MC-оракул согласуется в пределах допуска."
+      - "Все варианты решающего сета из configs/rules покрыты тестами, включая правила ITF W по категориям (V13) и Grand Slam."
+      - "best-of-3 распределение ≤ 20 мс, best-of-5 ≤ 50 мс (замер в заметке, не тест на скорость в CI)."
+    test: "uv run pytest tests/models -q -k markov"
+
+  - id: T32m
+    title: Market-implied Markov — fit (p_a, p_b) to sharp ML + total; sigma by surface from sharp handicaps
+    stage: 2
+    owner: score-modeler
+    deps: [T31, T16b, H11, E0]
+    spec: ["DECISIONS ADR-014", "DECISIONS ADR-015", "CONTRACTS §6", "CONTRACTS §8", "CONTRACTS §13.2"]
+    paths: ["src/tennis/models/market_implied.py", "configs/models/market_implied.yaml",
+            "tests/models/test_market_implied*.py", "tests/fixtures/models/market_implied/"]
+    goal: >
+      fit_market_implied по CONTRACTS §13.2: по де-вигу Pinnacle P(A wins) и P(under L* | нет push) найти (p_a, p_b) для
+      точного DP T31 при заданном σ. σ по покрытию — минимизацией log loss цен Pinnacle на форы по геймам на калибровочном
+      окне eval.yaml (ITF W). При sharp_fallback = consensus — та же подгонка на consensus-цене (ADR-014 п.5), версия
+      с пометкой. σ и версия — в configs/models/market_implied.yaml. License firewall (ADR-015) на входе.
+    acceptance:
+      - "Round-trip: распределение из известных (p_a, p_b, σ) → цены ML и тотала → подгонка возвращает p_a, p_b с точностью 1e-6 (hypothesis; разные правила, линии .5 и целые)."
+      - "Нет решения в [0.3, 0.9]² → MarketFitError с диагностикой, никакой молчаливой подстановки."
+      - "Подгонка σ только на калибровочном окне (assert + тест с подложенным нарушением)."
+      - "Строка из источника без статуса allowed в configs/sources/licenses.yaml → LicenseViolationError (тест)."
+      - "Время одной подгонки best-of-3 — в заметке; цель ≤ 200 мс на CPU."
+    test: "uv run pytest tests/models -q -k market_implied"
+
+  - id: T34m
+    title: Markets — fair probabilities for any total, handicap or set line from ScoreDistribution
+    stage: 2
+    owner: score-modeler
+    deps: [T32m]
+    spec: ["CONTRACTS §6", "CONTRACTS §13.2", "DECISIONS ADR-017"]
+    paths: ["src/tennis/models/markets.py", "tests/models/test_markets*.py"]
+    goal: >
+      fair_probabilities(dist, selection) → (p_win, p_push) для moneyline, тотала геймов (over/under), форы по геймам и
+      по сетам, счёта по сетам; линии кратны 0.5, целые — с push. Общий модуль для дорожки E (T60) и дорожки M (T34).
+    acceptance:
+      - "Push только на целых линиях; p_win + p_push + p_lose = 1; over/under и обе стороны форы согласованы между собой."
+      - "Фора по сетам согласована с маргиналами счёта (−1.5 = P(2:0) в best-of-3)."
+      - "Четвертная линия → UnsupportedLineError."
+    test: "uv run pytest tests/models -q -k markets"
+
+  - id: T37m
+    title: Pricing check — market-implied lines vs Pinnacle's own lines and ITF W outcomes; de-vig recheck
+    stage: 2
+    owner: eval-engineer
+    deps: [T34m, T16b, T0R]
+    spec: ["DECISIONS ADR-014", "DECISIONS ADR-017", "CONTRACTS §7", "CONTRACTS §14", "TZ §8 Тотал/Фора"]
+    paths: ["src/tennis/evaluation/pricing_eval.py", "tests/evaluation/test_pricing_eval*.py", "docs/gates/pricing_eval.md",
+            "docs/gates/assets/pricing_eval/"]
+    goal: >
+      На окне проверки eval.yaml (вне калибровки σ): (1) модель, подогнанная на ML и основной тотал Pinnacle, против
+      де-вига Pinnacle на других линиях (форы, альтернативные тоталы) — log loss по исходам и средняя разница
+      вероятностей; (2) PIT тотала геймов; (3) то же для линий PL-букмекеров, отличающихся от Pinnacle.
+      Вывод: пускать ли different-line сигналы и с каким порогом EV.
+    acceptance:
+      - "Корректная обработка push в log loss на целых линиях (тест)."
+      - "Сравнение только на одинаковом наборе матчей; покрытие и N в отчёте; CI блочным бутстрепом."
+      - "Явная рекомендация ev_threshold для market_implied (или «different-line отключить») с обоснованием числами."
+      - "Де-виг из T0D (выбран на WTA-заместителе) перепроверен на ITF W с исходами T0R; расхождение — в отчёт и запросом lead в DECISIONS."
+      - "Срезы по категории и силе фаворита: где перевод линий точен, а где нет."
+    test: "uv run pytest tests/evaluation -q -k pricing_eval"
+
+  # ═══════════════════════════ ЭТАП 3 — РЫНОК И STACK (M, G3) + ДВИЖОК СТАВОК И БУМАГА (E1) ═══════════════════════════
+  - id: T30
+    title: Market reference — closing definitions, PS-vs-Pinnacle-close check
+    stage: 3
+    owner: eval-engineer
+    deps: [G2, T16b, T0D]
+    spec: ["DECISIONS ADR-004 V1", "DECISIONS ADR-014", "CONTRACTS §8"]
+    paths: ["src/tennis/evaluation/market.py", "tests/evaluation/test_market*.py", "docs/gates/market_reference.md"]
+    goal: >
+      Ответить на V1: PS в tennis-data — closing или нет (сверка с Pinnacle close на WTA-матчах 2026, если коллектор их соберёт;
+      иначе V1 остаётся открытым — денежной дорожке ITF он не нужен);
+      де-виг — метод, выбранный в T0D (перепроверить на 2026, расхождение — в отчёт); рыночный эталон для P(win)
+      и для тотала/форы дорожки M.
+    acceptance:
+      - "Отчёт с распределением расхождений PS vs Pinnacle close/open и выводом (или явное «нет линий WTA 2026 — V1 открыт»); V1 заполнен запросом lead."
+      - "Де-виг из T0D подтверждён или опровергнут числами на 2026; функции market_p_win / market_total_line доступны как API."
+    test: "uv run pytest tests/evaluation -q -k market"
+
+  - id: T32
+    title: Level model, point-probability estimates (markov_raw) and sigma fit
+    stage: 3
+    owner: score-modeler
+    deps: [T31, T28]
+    spec: ["TZ §6 #5", "DECISIONS ADR-009.3", "CONTRACTS §6"]
+    paths: ["src/tennis/models/level.py", "tests/models/test_level*.py"]
+    goal: >
+      Оценки p̂ на подаче (Barnett–Clarke по as-of статам) → markov_raw; level-модель (регрессия общего уровня подачи по
+      контексту); σ по эмпирической дисперсии тотала на обучающем окне; PIT-проверка.
+    acceptance:
+      - "Обучение только на tuning-окнах (assert как в T27)."
+      - "PIT тотала на валидации без явного U/∩-образа (метрика в заметке и тест на синтетике)."
+    test: "uv run pytest tests/models -q -k level"
+
+  - id: T33
+    title: Stack — logistic meta-learner over Elo, GBM, markov_raw + calibration
+    stage: 3
+    owner: ml-engineer
+    deps: [T32]
+    spec: ["TZ §6 #6", "DECISIONS ADR-009.3"]
+    paths: ["src/tennis/models/stack.py", "tests/models/test_stack*.py"]
+    goal: Stack на отдельном временном отрезке, калибровка поверх, итоговый P(win) с интервалом (Glicko RD + ансамбль).
+    acceptance:
+      - "Окна stack/калибровки не пересекаются с обучением базовых моделей и тестом."
+      - "Интервал p_a_lo ≤ p_a ≤ p_a_hi; покрытие интервала на валидации — в заметке."
+    test: "uv run pytest tests/models -q -k stack"
+
+  - id: T34
+    title: Stack distribution — diff fitting to stack P(win) (track M)
+    stage: 3
+    owner: score-modeler
+    deps: [T33, T34m]
+    spec: ["TZ §6 Выход", "CONTRACTS §6"]
+    paths: ["src/tennis/models/stack_distribution.py", "tests/models/test_stack_distribution*.py"]
+    goal: >
+      Подбор diff (brentq) под stack-P(win) при level из T32, итоговое ScoreDistribution; цены рынков — через
+      tennis.models.markets из T34m (не дублировать).
+    acceptance:
+      - "|P_markov(win) − P_stack(win)| ≤ 1e-6 после подбора; отказ с ошибкой при несходимости."
+      - "Рынки считаются функциями T34m; тест на совпадение с прямым вызовом."
+    test: "uv run pytest tests/models -q -k stack_distribution"
+
+  - id: T35
+    title: Direct check — LightGBM quantile/ordinal for total and margin
+    stage: 3
+    owner: ml-engineer
+    deps: [G2]
+    spec: ["TZ §6 #7"]
+    paths: ["src/tennis/models/direct.py", "tests/models/test_direct*.py"]
+    goal: Квантили тотала и маржи геймов; метрика расхождения с Markov для алертов.
+    acceptance:
+      - "Квантили монотонны (без пересечений) после постобработки."
+      - "Метрика расхождения определена и протестирована на синтетике."
+    test: "uv run pytest tests/models -q -k direct"
+
+  - id: T36
+    title: With-market P(win) variant
+    stage: 3
+    owner: ml-engineer
+    deps: [T30, T28]
+    spec: ["DECISIONS ADR-005"]
+    paths: ["src/tennis/models/with_market.py", "tests/models/test_with_market*.py"]
+    goal: Вариант GBM с де-виганной PS вероятностью как признаком, отдельный артефакт и версия.
+    acceptance:
+      - "Используется только линия, известная до начала матча (по определению из T30)."
+      - "Fundamentals-only модель не меняется (тест на идентичность её артефакта)."
+    test: "uv run pytest tests/models -q -k with_market"
+
+  - id: T37
+    title: Totals/handicap evaluation vs market
+    stage: 3
+    owner: eval-engineer
+    deps: [T34, T35, T30]
+    spec: ["TZ §8 Тотал/Фора", "CONTRACTS §7"]
+    paths: ["src/tennis/evaluation/totals.py", "tests/evaluation/test_totals*.py"]
+    goal: CRPS, pinball, PIT, log loss over/under на линии рынка (с push), калибровка P(cover) фаворит/андердог, сравнение с direct.
+    acceptance:
+      - "Корректная обработка push в log loss (тест на целых линиях)."
+      - "Сравнение только на матчах с линией рынка; покрытие в отчёте."
+    test: "uv run pytest tests/evaluation -q -k totals"
+
+  - id: T39
+    title: Gate-3 report — gap to closing line, go/no-go evidence
+    stage: 3
+    owner: eval-engineer
+    deps: [T33, T34, T36, T37, T0E]
+    spec: ["TZ §1", "TZ §8", "TZ §11 Gate 3"]
+    paths: ["src/tennis/evaluation/gates/g3.py", "tests/evaluation/test_gate3*.py", "docs/gates/G3.md", "docs/gates/assets/G3/"]
+    goal: >
+      Разрыв с closing line Pinnacle: P(win) (fundamentals-only и with-market) на истории PS; тотал/фора на окне 2026;
+      CI, мощность, рекомендация. Тестовое окно открывается здесь один раз — зафиксировать это в отчёте.
+    acceptance:
+      - "Все строки таблицы критериев ТЗ §1 заполнены числами с CI или пометкой «недостаточно данных» с N из T0E."
+      - "Отдельный раздел «Решение человека» оставлен пустым для записи."
+    test: "uv run pytest tests/evaluation -q -k gate3"
+
+  - id: G3
+    kind: gate
+    title: "Gate 3: gap to closing line measured, written go/no-go decision"
+    stage: 3
+    owner: human
+    deps: [T39]
+    report: docs/gates/G3.md
+
+  # ─────────────── Дорожка E, этап 3: движок ставок и бумажный период (E1) ───────────────
+  - id: T61
+    title: betting.staking and betting.ledger — flat/fractional Kelly, caps, payout cap, stop rules, ledger CLI
+    stage: 3
+    owner: betting-engineer
+    deps: [T0B]
+    spec: ["DECISIONS ADR-013", "CONTRACTS §13", "CONTRACTS §13.4"]
+    paths: ["src/tennis/betting/staking.py", "src/tennis/betting/ledger.py", "configs/staking.yaml",
+            "tests/betting/test_staking*.py", "tests/betting/test_ledger*.py"]
+    goal: >
+      Размер ставки: flat (доля банкролла) и fractional Kelly по EV после τ; капы на ставку, на матч и на сумму открытых
+      за день; выплата по купону ≤ max_payout_per_coupon_pln; минимальная ставка книги; округление вниз до 1 PLN.
+      Стоп-правила ADR-013 и ADR-017 п.6 как чистые функции (просадка от максимума; средний CLV на последних N — значения
+      передаёт вызывающий; флаг изменения правил книги; integrity_stop — аннулирование ставки книгой или ограничение
+      аккаунта; live запрещён, пока live_bets_allowed: false). Леджер по §13.3, баланс =
+      сумма, paper и live раздельно; CLI `python -m tennis.betting.ledger`: `balance`, `history` и человеческие `deposit`,
+      `withdraw`, `adjust` (guard не даёт их запускать Claude). configs/staking.yaml — значения по умолчанию ADR-013,
+      bankroll_pln: null.
+    acceptance:
+      - "Кап нельзя превысить ни одним путём кода (hypothesis: любые EV, коэффициенты, банкролл, число открытых ставок)."
+      - "Выплата по купону никогда не выше max_payout_per_coupon_pln (property-тест)."
+      - "bankroll_pln: null → понятная ошибка при любом расчёте ставки."
+      - "Каждое стоп-правило срабатывает на синтетике и запрещает новые ставки (тест на каждое)."
+      - "Леджер append-only на уровне БД; баланс после серии операций совпадает с ручным расчётом (integration-тест)."
+    test: "uv run pytest tests/betting -q -k 'staking or ledger'"
+
+  - id: T60
+    title: betting.pricing and betting.selection — fair quotes, EV after tax, filters, signals
+    stage: 3
+    owner: betting-engineer
+    deps: [T34m, T37m, T61]
+    spec: ["DECISIONS ADR-013", "DECISIONS ADR-014", "DECISIONS ADR-015", "DECISIONS ADR-017", "CONTRACTS §13", "CONTRACTS §14"]
+    paths: ["src/tennis/betting/pricing.py", "src/tennis/betting/selection.py", "configs/betting.yaml",
+            "tests/betting/test_pricing*.py", "tests/betting/test_selection*.py"]
+    goal: >
+      fair_quote (§13.2): same-line — де-виг Pinnacle, иначе market-implied с σ из configs/models; consensus — только
+      если включён sharp_fallback (ADR-014 п.5). Для каждого матча перебираются все линии тотала и форы книги, берётся
+      максимальный EV. Отбор: скоуп ITF W, категории и раунды; active — under и фора по геймам (обе стороны), shadow —
+      победа, over, фора по сетам; EV после τ ≥ порога своего метода (порог different-line — из T37m); фильтры
+      min_fav_prob и max_sharp_move (null — выключены); диапазон коэффициентов; свежесть цен; окна размещения; срок
+      годности сигнала; не больше max_bets_per_match на матч; сумма — из T61. Полная схема configs/betting.yaml со
+      значениями по умолчанию ADR-013/017; placement_windows из H00 сохраняются. Выход — Signal (§13) в signals.
+    acceptance:
+      - "Сигнал с EV ниже порога своего метода не создаётся, ровно на пороге — создаётся (тест на границу)."
+      - "Цена книги или Pinnacle старше max_price_age не используется; сигнал после start_time − signal_buffer невозможен (тесты)."
+      - "Победа, over и фора по сетам дают только mode=shadow; under и фора по геймам — paper (или live, когда разрешено) (тест на конфиг)."
+      - "Перебор линий: из нескольких линий тотала/форы книги выбирается максимальный EV; min_fav_prob и max_sharp_move отсекают на границах (тесты)."
+      - "На матч не больше max_bets_per_match сигналов, выбирается максимальный EV (тест на матч с тремя кандидатами)."
+      - "Нет тотала у Pinnacle → нет сигнала по тоталу и форе; строка из запрещённого источника → LicenseViolationError (тесты)."
+      - "config_hash в сигнале = sha256 байтов betting.yaml + staking.yaml (тест)."
+    test: "uv run pytest tests/betting -q -k 'pricing or selection'"
+
+  - id: T62
+    title: betting.settlement — settle bets by book rules (retirement, push, void, AKO legs)
+    stage: 3
+    owner: betting-engineer
+    deps: [T61, T16b]
+    spec: ["DECISIONS ADR-013", "DECISIONS ADR-017", "CONTRACTS §13.1", "CONTRACTS §13.3"]
+    paths: ["src/tennis/betting/settlement.py", "tests/betting/test_settlement*.py", "tests/fixtures/betting/settlement/"]
+    goal: >
+      По исходу матча (счёт по сетам и геймам, статус) и правилам книги (configs/books) — результат каждой ноги и купона,
+      выплата, записи в bet_settlements и bankroll_ledger (paper/live; shadow — только результат). Снятие игрока — по
+      settlement.retirement книги; решающий тай-брейк — по deciding_tiebreak_counts_as_one_game. Исправление исхода —
+      новая строка с supersedes_id и корректирующая запись леджера.
+    acceptance:
+      - "Таблица случаев (ML/фора/тотал × завершён/снятие после 1-го сета/снятие до начала/walkover × правила книги) покрыта тестами с ручными ответами."
+      - "Push на целых линиях: возврат по void_refund книги (r = 1 или τ)."
+      - "AKO: push ноги по leg_push_rule; проигрыш любой ноги — проигрыш купона."
+      - "Повторный расчёт идемпотентен; исправление исхода создаёт новую строку и корректирующую запись леджера."
+    test: "uv run pytest tests/betting -q -k settlement"
+
+  - id: T63
+    title: betting.combos — doubles from independent legs, AKO share control
+    stage: 3
+    owner: betting-engineer
+    deps: [T60, T61]
+    spec: ["DECISIONS ADR-013", "DECISIONS ADR-017", "CONTRACTS §13.1"]
+    paths: ["src/tennis/betting/combos.py", "tests/betting/test_combos*.py"]
+    goal: >
+      Из одновременно активных сигналов собрать двойные экспрессы, если это выгоднее одиночек с учётом τ (правило AKO
+      книги: число ног, минимальный коэффициент ноги) и держит долю AKO в окне не ниже целевой; иначе — одиночки.
+      Капы staking — к купону целиком.
+    acceptance:
+      - "Ноги одного матча никогда не объединяются; нога с EV ≤ 0 никогда не входит в купон (тест)."
+      - "EV купона по формуле §13.1 совпадает с ручным расчётом (+3% и +3% → +6.09% при τ = 1)."
+      - "Доля AKO после рекомендованного набора не ниже целевой, если это возможно без ног с EV ≤ 0 (тест)."
+      - "Выплата купона ≤ max_payout_per_coupon_pln (тест)."
+    test: "uv run pytest tests/betting -q -k combos"
+
+  - id: T64
+    title: evaluation.clv and the E1 report generator
+    stage: 3
+    owner: eval-engineer
+    deps: [T60, T62, T0E]
+    spec: ["CONTRACTS §14", "DECISIONS ADR-013", "DECISIONS ADR-017", "docs/gates/TEMPLATE_E.md"]
+    paths: ["src/tennis/evaluation/clv.py", "src/tennis/evaluation/econ/e1.py", "tests/evaluation/test_clv*.py",
+            "tests/evaluation/test_gate_e1*.py", "tests/fixtures/evaluation/e1/"]
+    goal: >
+      CLV и CLV_raw по §14 для одиночек и экспрессов (честная цена закрытия — через betting.pricing.fair_quote на close);
+      агрегация с блочным бутстрепом по неделе турнира, односторонняя нижняя 95%-граница; срезы ADR-017; shadow отдельно.
+      Генератор `python -m tennis.evaluation.econ.e1 --out docs/gates/E1.md` и `--status` (N active-ставок после
+      betting.lock против N_min из T0E). В E1 входят только ставки с config_hash, совпадающим с замороженными конфигами.
+    acceptance:
+      - "CLV на фикстуре совпадает с ручным расчётом: same-line, different-line, push на целой линии, экспресс."
+      - "Ставки до заморозки или с другим config_hash не входят в E1 (тест)."
+      - "Бутстреп: покрытие одностороннего 95%-интервала на синтетике с известным средним ∈ [0.92, 0.98]."
+      - "Генератор на фикстуре выдаёт все разделы TEMPLATE_E, PnL помечен справочным, «Решение человека» пусто."
+    test: "uv run pytest tests/evaluation -q -k 'clv or gate_e1'"
+
+  - id: H65
+    kind: human
+    title: Freeze betting.yaml and staking.yaml before the paper period
+    stage: 3
+    owner: human
+    deps: [T60, T61, T62, T63, T64]
+    goal: >
+      Прочитать configs/betting.yaml и configs/staking.yaml (пороги, active/shadow, окна, банкролл, капы, стоп-правила).
+      В своём терминале: `uv run scripts/taskctl.py freeze betting && uv run scripts/taskctl.py freeze staking`, закоммитить
+      оба lock-файла, начальный депозит бумажного леджера `uv run python -m tennis.betting.ledger deposit --mode paper
+      --amount <банкролл>`. Затем `human-done H65`.
+
+  - id: T66
+    title: Paper runner — scheduled signals to Telegram, paper and shadow bets, settlement, stop rules
+    stage: 3
+    owner: mlops-engineer
+    deps: [H65, T0G, T64]
+    spec: ["DECISIONS ADR-013", "DECISIONS ADR-017", "CONTRACTS §9", "CONTRACTS §13", "CONTRACTS §14"]
+    paths: ["src/tennis/ops/", "deploy/collector/", "docs/RUNBOOK_collector.md", "tests/ops/"]
+    goal: >
+      Задания на рантайме T0G: после каждого снапшота — fair quotes и отбор (T60), сумма (T61), экспрессы (T63);
+      сигнал в Telegram: матч, рынок, линия, сторона, книга, минимальная цена, срок годности, сумма, EV, метод; запись
+      бумажной ставки по доступной цене (mode=paper) и shadow-ставок; ежедневный расчёт (T62); проверка стоп-правил
+      перед каждым сигналом (CLV последних N — из evaluation.clv); еженедельная сводка CLV. Live-сигналы — только при
+      staking.live_bets_allowed: true. Отказ работать, если lock-файлы не совпадают с конфигами.
+    acceptance:
+      - "Сигнал после start_time − signal_buffer невозможен; повторный прогон не дублирует сигналы и ставки (идемпотентность по signal_id)."
+      - "Несовпадение lock с конфигом → прогон останавливается с алертом (тест)."
+      - "Сработавшее стоп-правило → сигналы не отправляются, отправляется алерт (тест на синтетике, без реальной отправки)."
+      - "live_bets_allowed: false → ни одного сигнала mode=live (тест)."
+      - "Текст Telegram-сигнала содержит все поля из goal (snapshot-тест)."
+    test: "uv run pytest tests/ops -q"
+
+  - id: H67
+    kind: human
+    title: Confirm the paper period is complete (N ≥ N_min active bets after freeze) or a stop rule fired
+    stage: 3
+    owner: human
+    deps: [T66]
+    goal: >
+      `uv run python -m tennis.evaluation.econ.e1 --status` показывает N ≥ N_min. Если раньше сработало стоп-правило —
+      всё равно отметить, причину записать в tasks/notes/H67.md. Затем `human-done H67`.
+
+  - id: T68
+    title: Gate-E1 report — paper CLV over the frozen period
+    stage: 3
+    owner: eval-engineer
+    deps: [H67]
+    spec: ["docs/gates/TEMPLATE_E.md", "CONTRACTS §14"]
+    paths: ["docs/gates/E1.md", "docs/gates/assets/E1/"]
+    goal: Сгенерировать docs/gates/E1.md генератором T64 на накопленных бумажных ставках; числа руками не правятся.
+    acceptance:
+      - "Отчёт пересобирается командой из «Воспроизведения»; reviewer получает тот же файл."
+      - "Критерий E1 (нижняя односторонняя 95%-граница среднего CLV по active-ставкам > 0 при N ≥ N_min) отмечен выполнен/нет."
+      - "Раздел «Решение человека» пуст."
+    test: "test -s docs/gates/E1.md && grep -q 'Решение человека' docs/gates/E1.md"
+
+  - id: E1
+    kind: gate
+    title: "Gate E1: paper CLV > 0 after tax on frozen rules"
+    stage: 3
+    owner: human
+    deps: [T68]
+    report: docs/gates/E1.md
+
+  # ═══════════════════════════ ЭТАП 4 — ЖИВЫЕ СТАВКИ (E2) + ПРОВАЙДЕР СТАТОВ И PREDICTOR (M) ═══════════════════════════
+  - id: H40
+    kind: human
+    title: Start provider trials (api-tennis.com, Goalserve; optional Sportradar quote)
+    stage: 4
+    owner: human
+    deps: [G3]
+    goal: >
+      Получить trial-ключи api-tennis.com и Goalserve (опционально — запросить оффер Sportradar), положить в .env
+      (TENNIS_PROVIDER_API_KEY_* по заметке lead), затем `human-done H40`.
+
+  - id: T40
+    title: Stats provider pilot — adapters and comparison report
+    stage: 4
+    owner: data-engineer
+    deps: [H40]
+    spec: ["DECISIONS ADR-006", "TZ §4.1 Вопросы к провайдерам"]
+    paths: ["src/tennis/ingestion/sources/provider_api.py", "src/tennis/ingestion/sources/providers/", "configs/sources/providers.yaml",
+            "tests/ingestion/test_provider*.py", "tests/fixtures/ingestion/providers/", "docs/gates/provider_pilot.md"]
+    goal: >
+      Адаптеры кандидатов; на матчах января–июня 2026 сравнить с архивом Sackmann: полнота, совпадение определений статов,
+      время начала, retirement/walkover, задержка результатов, ToS (обучение, хранение). Рекомендация.
+    acceptance:
+      - "Отчёт отвечает на все вопросы ТЗ §4.1 и V4 с числами по каждому кандидату."
+      - "Маппинг статов провайдера в определения Sackmann описан и протестирован на фикстурах."
+    test: "uv run pytest tests/ingestion -q -k provider"
+
+  - id: H41
+    kind: human
+    title: Choose stats provider and buy the plan
+    stage: 4
+    owner: human
+    deps: [T40]
+    goal: По отчёту docs/gates/provider_pilot.md выбрать провайдера, оплатить, ключ в .env, `human-done H41`.
+
+  - id: T41
+    title: Production provider ingestion — schedule, results, stats, rankings
+    stage: 4
+    owner: data-engineer
+    deps: [H41]
+    spec: ["DECISIONS ADR-003", "DECISIONS ADR-006", "CONTRACTS §2"]
+    paths: ["src/tennis/ingestion/sources/provider_api.py", "src/tennis/ingestion/sources/providers/", "src/tennis/ingestion/schedule.py",
+            "src/tennis/normalized/", "tests/ingestion/test_provider*.py", "tests/ingestion/test_schedule*.py",
+            "tests/normalized/", "tests/fixtures/ingestion/providers/"]
+    goal: >
+      Расписание (ближайшие матчи со start_time), результаты, статы, рейтинги после конца архива; маппинг в канон;
+      entity resolution; продление истории с июня 2026; post-match corrections как новые raw-версии.
+    acceptance:
+      - "Разрыв между концом архива и провайдером закрыт без дублей (тест на стыке дат)."
+      - "known_at = fetched_at; коррекции не перезаписывают raw."
+    test: "uv run pytest tests/ingestion tests/normalized -q -k 'provider or schedule or normalized'"
+
+  - id: T43
+    title: Predictor — compose final outputs and hard rules
+    stage: 4
+    owner: ml-engineer
+    deps: [G3]
+    spec: ["TZ §8.1", "CONTRACTS §6", "CONTRACTS §11", "CONTRACTS §12"]
+    paths: ["src/tennis/models/predictor.py", "tests/models/test_predictor*.py"]
+    goal: >
+      predict(match) → P(win)+интервал, счёт по сетам, медиана/интервал тотала, P(over) на линиях рынка, фора, топ-SHAP;
+      hard rules по флагам (пока заглушка источника флагов); версии всех компонентов в выходе.
+    acceptance:
+      - "Сквозной тест TZ §8.1 на фикстурном матче: все выходы согласованы (одно распределение)."
+      - "withdrawal → нет прогноза; injury → расширенный интервал и пометка."
+    test: "uv run pytest tests/models -q -k predictor"
+
+  - id: T44
+    title: Prediction log writer and outcome/closing backfill
+    stage: 4
+    owner: mlops-engineer
+    deps: [G3]
+    spec: ["TZ §9 Prediction log", "CONTRACTS §11"]
+    paths: ["src/tennis/serving/__init__.py", "src/tennis/serving/prediction_log.py", "tests/serving/test_prediction_log*.py"]
+    goal: Запись прогноза до начала матча, backfill исходов и closing-линий, исправления новой записью.
+    acceptance:
+      - "Запись после start_time отклоняется; UPDATE/DELETE невозможны (интеграционный тест с БД)."
+      - "Backfill идемпотентен."
+    test: "uv run pytest tests/serving -q -k prediction_log"
+
+  # ─────────────── Дорожка E, этап 4: живые малые ставки (E2) ───────────────
+  - id: T70
+    title: Live placement intake — human confirms taken price and stake; skips; slippage; account state
+    stage: 4
+    owner: betting-engineer
+    deps: [E1]
+    spec: ["DECISIONS ADR-013", "CONTRACTS §13", "CONTRACTS §14"]
+    paths: ["src/tennis/betting/placement.py", "src/tennis/betting/accounts.py", "tests/betting/test_placement*.py",
+            "tests/betting/test_accounts*.py"]
+    goal: >
+      CLI для человека: `python -m tennis.betting.placement confirm <signal_id> --price <взятая> --stake <PLN> [--with <signal_id2>]`
+      → bets (mode=live, entered_by=human) + bet_legs + outlay в live-леджере; `skip <signal_id> --reason` (цена ушла,
+      лимит, не успел) → signal_skips; `book-state <book> ...` → book_accounts. Слиппедж §14. Отказ: сигнал просрочен,
+      цена ниже min_price, книга verified: false, сумма выше рассчитанной, live_bets_allowed: false.
+    acceptance:
+      - "Подтверждение после expires_at или с ценой ниже min_price отклоняется (тест)."
+      - "Ставка без подтверждения человеком не попадает в live-леджер и в E2 (тест)."
+      - "skip пишет причину; доля и причины пропущенных сигналов доступны E2-отчёту."
+      - "Повторное подтверждение того же сигнала отклоняется (идемпотентность)."
+    test: "uv run pytest tests/betting -q -k 'placement or accounts'"
+
+  - id: T71
+    title: E2 report generator — live CLV, slippage, skipped signals, account limits, data-cost coverage
+    stage: 4
+    owner: eval-engineer
+    deps: [T70]
+    spec: ["CONTRACTS §14", "DECISIONS ADR-013", "docs/gates/TEMPLATE_E.md"]
+    paths: ["src/tennis/evaluation/econ/e2.py", "tests/evaluation/test_gate_e2*.py", "tests/fixtures/evaluation/e2/"]
+    goal: >
+      Живой CLV по взятым ценам (mode=live, entered_by=human), сравнение с бумажным CLV тех же сигналов, слиппедж,
+      доля и причины пропущенных сигналов, состояние аккаунтов, PnL справочно, окупаемость данных (параметр
+      `--monthly-data-cost`). Генератор `python -m tennis.evaluation.econ.e2 --out docs/gates/E2.md` и `--status`.
+    acceptance:
+      - "Живой CLV на фикстуре совпадает с ручным расчётом; paper и live одного сигнала сопоставлены."
+      - "Критерий E2 вычисляется: нижняя граница живого CLV > 0, аккаунт без ограничений, N ≥ N_min(E2)."
+      - "Генератор выдаёт все разделы TEMPLATE_E; «Решение человека» пусто."
+    test: "uv run pytest tests/evaluation -q -k gate_e2"
+
+  - id: H72
+    kind: human
+    title: Run the live pilot; confirm N ≥ N_min live bets or a stop rule fired
+    stage: 4
+    owner: human
+    deps: [T71]
+    goal: >
+      Перед первым живым сигналом: staking.live_bets_allowed: true, заново `taskctl freeze staking`, депозит live-леджера
+      (`tennis.betting.ledger deposit --mode live`). Ставить только по сигналам, каждую — `placement confirm` или `skip`.
+      Когда `python -m tennis.evaluation.econ.e2 --status` показывает N ≥ N_min или сработал стоп — `human-done H72`
+      с причиной в tasks/notes/H72.md.
+
+  - id: T73
+    title: Gate-E2 report — live CLV, slippage, limits
+    stage: 4
+    owner: eval-engineer
+    deps: [H72]
+    spec: ["docs/gates/TEMPLATE_E.md", "CONTRACTS §14"]
+    paths: ["docs/gates/E2.md", "docs/gates/assets/E2/"]
+    goal: Сгенерировать docs/gates/E2.md генератором T71 на живых ставках; числа руками не правятся.
+    acceptance:
+      - "Отчёт пересобирается командой из «Воспроизведения»."
+      - "Критерий E2 отмечен выполнен/нет; раздел «Решение человека» пуст."
+    test: "test -s docs/gates/E2.md && grep -q 'Решение человека' docs/gates/E2.md"
+
+  - id: E2
+    kind: gate
+    title: "Gate E2: live CLV holds after slippage — scale up or stop"
+    stage: 4
+    owner: human
+    deps: [T73]
+    report: docs/gates/E2.md
+
+  # ═══════════════════════════ ЭТАП 5 — ЭКСПЛУАТАЦИЯ И LIVE-КАЛИБРОВКА (за E2, G4) ═══════════════════════════
+  # v2: Dagster, serving, мониторинг, деплой и погода отложены за E2 — на вопрос о прибыли не влияют.
+  - id: T22
+    title: Weather — historical forecasts for outdoor matches
+    stage: 5
+    owner: data-engineer
+    deps: [T21, E2]
+    spec: ["DECISIONS ADR-007", "TZ §4"]
+    paths: ["src/tennis/ingestion/sources/weather.py", "tests/ingestion/test_weather*.py", "tests/fixtures/ingestion/weather/"]
+    goal: >
+      Open-Meteo Historical Forecast API (2022+) на час начала outdoor-матча: температура, ветер, влажность, осадки;
+      known_at = время выпуска прогноза; до 2022 — отсутствие с флагом (ERA5 не используем).
+    acceptance:
+      - "known_at < start_time для всех записей (тест)."
+      - "Кэширование и лимиты API соблюдены; повторный прогон без новых вызовов."
+    test: "uv run pytest tests/ingestion -q -k weather"
+
+  - id: T45
+    title: Dagster pipelines and schedules
+    stage: 5
+    owner: mlops-engineer
+    deps: [T41, T0G, T43, T44, E2]
+    spec: ["TZ §9 Оркестрация", "DECISIONS ADR-008"]
+    paths: ["pipelines/", "pyproject.toml", "uv.lock", "tests/pipelines/", "docker-compose.yml"]
+    goal: Assets/jobs ТЗ §9 (news/explain — заглушки до этапа 5), партиции по дате, утренний прогон + перепрогон за 1–2 ч.
+    acceptance:
+      - "Материализация полного цепочки на фикстурных данных с фейковыми ресурсами проходит в тесте."
+      - "Повторный запуск по match_id идемпотентен."
+    test: "uv run pytest tests/pipelines -q"
+
+  - id: T46
+    title: FastAPI serving — /predict, /matches/upcoming
+    stage: 5
+    owner: mlops-engineer
+    deps: [T43, T44, E2]
+    spec: ["TZ §10 serving"]
+    paths: ["src/tennis/serving/api.py", "src/tennis/serving/schemas.py", "pyproject.toml", "uv.lock", "tests/serving/test_api*.py"]
+    goal: API поверх predictor и prediction log; схемы ответа; health-check.
+    acceptance:
+      - "Контрактные тесты ответов; ошибки — корректные HTTP-коды."
+      - "p95 latency /predict на фикстуре — в заметке."
+    test: "uv run pytest tests/serving -q -k api"
+
+  - id: T47
+    title: Model registry, rollback, monitoring and alerts
+    stage: 5
+    owner: mlops-engineer
+    deps: [T45]
+    spec: ["TZ §9 Ретрейн и релизы", "TZ §9 Мониторинг"]
+    paths: ["src/tennis/monitoring/", "Makefile", "pyproject.toml", "uv.lock", "tests/monitoring/", "pipelines/"]
+    goal: MLflow Registry + откат одной командой; Evidently (дрейф признаков/калибровки, пропуски); алерты Telegram; rolling log loss/CLV.
+    acceptance:
+      - "`make rollback` возвращает предыдущую версию (тест на локальном MLflow)."
+      - "Алерты по условиям ТЗ §9 срабатывают на синтетике (без реальной отправки в тестах)."
+    test: "uv run pytest tests/monitoring -q"
+
+  - id: T48
+    title: Deploy to OCI — compose prod, backups, runbook
+    stage: 5
+    owner: mlops-engineer
+    deps: [T45, T46, T47, H17]
+    spec: ["TZ §9 Стек и деплой", "DECISIONS ADR-008"]
+    paths: ["deploy/", "Dockerfile", ".dockerignore", "docs/RUNBOOK.md", "tests/deploy/"]
+    goal: Prod-compose под linux/arm64, бэкапы Postgres в Object Storage, восстановление, RUNBOOK.
+    acceptance:
+      - "Образ собирается для linux/arm64 (buildx) — команда и результат в заметке."
+      - "Восстановление из бэкапа проверено на тестовой БД (скрипт + тест на локальном compose)."
+    test: "uv run pytest tests/deploy -q"
+
+  - id: T49
+    title: Gate-4 report — live calibration vs backtest
+    stage: 5
+    owner: eval-engineer
+    deps: [T48]
+    spec: ["TZ §8 Приёмка этапов", "TZ §11 Gate 4"]
+    paths: ["src/tennis/evaluation/gates/g4.py", "tests/evaluation/test_gate4*.py", "docs/gates/G4.md", "docs/gates/assets/G4/"]
+    goal: После накопления live-прогнозов (N из T0E) сравнить калибровку live и бэктеста с CI; CLV.
+    acceptance:
+      - "Оценка только по prediction log; отчёт фиксирует N и период."
+    test: "uv run pytest tests/evaluation -q -k gate4"
+
+  - id: G4
+    kind: gate
+    title: "Gate 4: live calibration within backtest CI"
+    stage: 5
+    owner: human
+    deps: [T49]
+    report: docs/gates/G4.md
+
+  # ═══════════════════════════ ЭТАП 6 — LLM, SHADOW, РЕЛИЗ ═══════════════════════════
+  - id: T50
+    title: News agent — NewsFlags via tool use + web search
+    stage: 6
+    owner: llm-engineer
+    deps: [G4]
+    spec: ["TZ §7 News agent", "CONTRACTS §12"]
+    paths: ["src/tennis/llm/", "src/tennis/features/news_flags.py", "pyproject.toml", "uv.lock", "tests/llm/", "tests/fixtures/llm/"]
+    goal: Агент за N часов и за 1–2 ч до матча; валидный NewsFlags с источниками; кэш по (match_id, prompt_version).
+    acceptance:
+      - "Невалидный ответ → ретраи и пустой результат без падения пайплайна (тест на записанных ответах)."
+      - "Каждый флаг имеет source_url и fetched_at; prompt_version сохраняется."
+    test: "uv run pytest tests/llm -q -k news"
+
+  - id: T51
+    title: Explainer and numbers check
+    stage: 6
+    owner: llm-engineer
+    deps: [G4]
+    spec: ["TZ §7 Explainer", "TZ §10 test_explainer_numbers"]
+    paths: ["src/tennis/llm/explainer.py", "src/tennis/llm/prompts/", "tests/llm/test_explainer*.py", "tests/fixtures/llm/"]
+    goal: Вердикт по шаблону только из входных чисел, SHAP и флагов; автоматическая сверка чисел.
+    acceptance:
+      - "test_explainer_numbers ловит подменённое число и блокирует публикацию."
+    test: "uv run pytest tests/llm -q -k explainer"
+
+  - id: T52
+    title: Wire news and explain into pipelines; hard rules live
+    stage: 6
+    owner: mlops-engineer
+    deps: [T50, T51]
+    spec: ["TZ §7 Использование флагов", "TZ §9"]
+    paths: ["pipelines/", "tests/pipelines/"]
+    goal: Заменить заглушки news/explain, флаги — только hard rules и текст (не признаки).
+    acceptance:
+      - "Тест: флаги не попадают в features_snapshot."
+    test: "uv run pytest tests/pipelines -q"
+
+  - id: T53
+    title: Shadow mode and promotion command
+    stage: 6
+    owner: mlops-engineer
+    deps: [G4]
+    spec: ["TZ §9 Ретрейн и релизы"]
+    paths: ["src/tennis/monitoring/shadow.py", "pipelines/", "Makefile", "tests/monitoring/test_shadow*.py"]
+    goal: Параллельный прогон кандидата с записью в prediction log под своей версией; promote по метрикам с CI.
+    acceptance:
+      - "Shadow-прогнозы не влияют на основной выход (тест)."
+      - "Promote отказывает без статистически значимого улучшения (по методу eval)."
+    test: "uv run pytest tests/monitoring -q -k shadow"
+
+  - id: T54
+    title: Release report v1.0
+    stage: 6
+    owner: eval-engineer
+    deps: [T52, T53]
+    spec: ["TZ §1", "TZ §8"]
+    paths: ["src/tennis/evaluation/gates/release.py", "tests/evaluation/test_release*.py", "docs/gates/G5.md"]
+    goal: Итог v1.0 по всем критериям ТЗ §1 на prediction log, план следующей версии (live-ТЗ, Challenger).
+    acceptance:
+      - "Все критерии ТЗ §1 с числами и CI."
+    test: "uv run pytest tests/evaluation -q -k release"
+
+  - id: G5
+    kind: gate
+    title: "Release v1.0"
+    stage: 6
+    owner: human
+    deps: [T54]
+    report: docs/gates/G5.md

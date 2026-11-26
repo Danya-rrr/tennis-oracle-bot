@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Комплект для VPS (docs/DEPLOY.md): код, стан і скрипт встановлення в одній теці поза проєктом.
+
+  python tools/make_vps_bundle.py ВИХІДНА_ТЕКА [--code-only]
+
+Створює:
+  itf_bot_code.tar        itf_bot.py, itfbot/, tools/, tests/, docs/, examples/, CLAUDE.md, .gitignore, pytest.ini (без __pycache__)
+  itf_bot_state.tar.gz    data/ (*.csv і .sol_players.json), model.json, dq.json, журнали й кеші з кореня (без --code-only)
+  vps_bot.sh              копія tools/vps_bot.sh (setup / update / cron / check / status)
+  README_VPS.md           копія docs/DEPLOY.md
+  SHA256SUMS
+Ключі (.apify_token, .telegram_token, .telegram_chat, .oddspapi_key, .env) у комплект не потрапляють НІКОЛИ: шляхи до них
+відкидаються явно, навіть якщо їх додати до переліку. Лише stdlib.
+"""
+import argparse, glob, hashlib, os, shutil, sys, tarfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CODE = ["itf_bot.py", "itfbot", "tools", "tests", "docs", "examples", "CLAUDE.md", ".gitignore", "pytest.ini"]
+STATE_FILES = ["model.json", "dq.json", "odds_history.csv", "predictions.csv", "core_log.csv", "core_runs.csv", "positions.csv",
+               "aliases.csv", "identity_log.jsonl", "imports_log.jsonl", "data_provenance.jsonl", "oddspapi_markets.json",
+               "oddspapi_usage.json", "b5_log.jsonl", "schedule.json"]
+SECRETS = {".apify_token", ".telegram_token", ".telegram_chat", ".oddspapi_key", ".env"}
+
+
+def _skip(ti):
+    base = os.path.basename(ti.name)
+    if base in SECRETS or base == "__pycache__" or base.endswith((".pyc", ".tmp", ".lock")):
+        return None
+    return ti
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("out")
+    ap.add_argument("--code-only", action="store_true", dest="code_only", help="лише код (для update)")
+    a = ap.parse_args(argv)
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+    out = os.path.abspath(a.out)
+    if os.path.commonpath([out, ROOT]) == ROOT:
+        sys.exit("Вихідна тека має бути поза проєктом (щоб комплект не потрапив у наступний комплект).")
+    os.makedirs(out, exist_ok=True)
+    made = []
+    p = os.path.join(out, "itf_bot_code.tar")
+    with tarfile.open(p, "w") as t:
+        for x in CODE:
+            if os.path.exists(os.path.join(ROOT, x)):
+                t.add(os.path.join(ROOT, x), arcname=x, filter=_skip)
+    made.append(p)
+    if not a.code_only:
+        p = os.path.join(out, "itf_bot_state.tar.gz")
+        with tarfile.open(p, "w:gz") as t:
+            for f in sorted(glob.glob(os.path.join(ROOT, "data", "*.csv"))) + glob.glob(os.path.join(ROOT, "data", ".sol_players.json")):
+                t.add(f, arcname="data/" + os.path.basename(f))           # .sol_players.json — кого вже підтягнуто fill (щоб не платити двічі)
+            for x in STATE_FILES:
+                if x not in SECRETS and os.path.exists(os.path.join(ROOT, x)):
+                    t.add(os.path.join(ROOT, x), arcname=x)
+        made.append(p)
+    for src, dst in (("tools/vps_bot.sh", "vps_bot.sh"), ("docs/DEPLOY.md", "README_VPS.md")):
+        d = os.path.join(out, dst)
+        with open(os.path.join(ROOT, src), "rb") as f:
+            data = f.read()
+        if dst.endswith(".sh"):
+            data = data.replace(b"\r\n", b"\n")                       # bash на Linux не терпить CRLF
+        with open(d, "wb") as f:
+            f.write(data)
+        made.append(d)
+    with open(os.path.join(out, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as f:
+        for m in made:
+            f.write(f"{sha(m)}  {os.path.basename(m)}\n")
+    for m in made:
+        print(f"{os.path.basename(m):24} {os.path.getsize(m) / 1e6:8.1f} МБ")
+    print(f"Комплект: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

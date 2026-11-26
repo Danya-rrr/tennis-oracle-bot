@@ -1,0 +1,225 @@
+"""data.py: розбір рахунку (сума геймів, тайбрейки, матч-тайбрейк) і читання бази Sackmann."""
+import csv, os, unittest
+
+from helpers import TmpCase
+from itfbot.data import _is_mtb, _num, load_matches, parse_games, parse_score, parse_sets
+
+
+class ParseScore(unittest.TestCase):
+    def test_plain_two_sets(self):
+        self.assertEqual(parse_score("6-1 6-2"), (15, 2))
+
+    def test_three_sets(self):
+        self.assertEqual(parse_score("6-4 3-6 7-5"), (31, 3))
+
+    def test_tiebreak_set_counts_as_13_games(self):
+        # 7-6(5) = 13 геймів; очки тайбрейка в дужках не додаються
+        self.assertEqual(parse_score("7-6(5) 6-4"), (23, 2))
+        self.assertEqual(parse_score("7-6(10) 6-7(3) 6-3"), (13 + 13 + 9, 3))
+
+    def test_bracketed_match_tiebreak_is_one_game_always(self):
+        self.assertEqual(parse_score("6-4 3-6 [10-8]"), (10 + 9 + 1, 3))
+        self.assertEqual(parse_score("6-4 3-6 [10-8]", mtb=True), (20, 3))
+
+    def test_unbracketed_match_tiebreak_only_when_mtb_flag(self):
+        # 10-7 третім «сетом»: у ITF з 2019 це матч-тайбрейк = 1 гейм; без прапора це сет на 17 геймів
+        self.assertEqual(parse_score("6-4 3-6 10-7", mtb=True), (10 + 9 + 1, 3))
+        self.assertEqual(parse_score("6-4 3-6 10-7", mtb=False), (10 + 9 + 17, 3))
+
+    def test_old_long_third_set_not_mistaken_for_tiebreak(self):
+        # 9-7 третім сетом при mtb=True: max(a,b) < 10, значить це звичайний довгий сет
+        self.assertEqual(parse_score("6-4 3-6 9-7", mtb=True), (10 + 9 + 16, 3))
+
+    def test_one_zero_third_set_is_match_tiebreak(self):
+        self.assertEqual(parse_score("6-4 3-6 1-0", mtb=True), (20, 3))
+
+    def test_mtb_only_third_token(self):
+        # 10-8 на місці першого/другого сету не матч-тайбрейк
+        self.assertFalse(_is_mtb("10-8", 0, True))
+        self.assertFalse(_is_mtb("10-8", 1, True))
+        self.assertTrue(_is_mtb("10-8", 2, True))
+        self.assertFalse(_is_mtb("10-9", 2, True))        # різниця 1: не завершений тайбрейк
+        self.assertTrue(_is_mtb("[10-9]", 0, False))      # дужки: завжди
+
+    def test_unfinished_and_garbage_return_none(self):
+        for s in ("", None, "6-4 RET", "6-4 3-2 RET", "W/O", "WO", "DEF", "ABN", "UNK", "Played and unfinished", "Unfinished", "abc", "6-x"):
+            self.assertIsNone(parse_score(s), s)
+            self.assertIsNone(parse_games(s), s)
+            self.assertIsNone(parse_sets(s), s)
+
+    def test_whitespace_tolerant(self):
+        self.assertEqual(parse_score("  6-1   6-2  "), (15, 2))
+
+
+class ParseGamesAndSets(unittest.TestCase):
+    def test_games_winner_loser(self):
+        self.assertEqual(parse_games("6-1 3-6 6-4"), (15, 11))
+
+    def test_games_skip_match_tiebreak(self):
+        self.assertEqual(parse_games("6-4 3-6 [10-8]"), (9, 10))
+        self.assertEqual(parse_games("6-4 3-6 10-8", mtb=True), (9, 10))
+
+    def test_games_tiebreak_set_is_7_6(self):
+        self.assertEqual(parse_games("7-6(4) 6-3"), (13, 9))
+
+    def test_sets_list(self):
+        self.assertEqual(parse_sets("6-1 3-6 6-4"), [(6, 1), (3, 6), (6, 4)])
+
+    def test_sets_match_tiebreak_is_1_0(self):
+        self.assertEqual(parse_sets("6-4 3-6 [10-8]"), [(6, 4), (3, 6), (1, 0)])
+
+    def test_total_consistency(self):
+        for sc in ("6-1 6-2", "6-4 3-6 7-5", "7-6(5) 7-6(2)", "6-0 6-0"):
+            gw, gl = parse_games(sc)
+            self.assertEqual(parse_score(sc)[0], gw + gl)
+            self.assertEqual(parse_score(sc)[1], len(parse_sets(sc)))
+
+
+class Num(unittest.TestCase):
+    def test_values(self):
+        self.assertEqual(_num("12"), 12.0)
+        self.assertEqual(_num("3.5"), 3.5)
+        for bad in ("", None, "x", "1,5"):
+            self.assertIsNone(_num(bad))
+
+
+HEAD = ["tourney_id", "tourney_name", "surface", "tourney_level", "tourney_date", "winner_name", "loser_name",
+        "score", "best_of", "round", "winner_rank", "loser_rank"]
+
+
+def _row(**kw):
+    base = dict(tourney_id="1", tourney_name="W15 X", surface="Hard", tourney_level="W15", tourney_date="20240101",
+                winner_name="A A", loser_name="B B", score="6-1 6-2", best_of="3", round="R32", winner_rank="100", loser_rank="200")
+    base.update(kw)
+    return base
+
+
+class LoadMatches(TmpCase):
+    def write(self, name, rows):
+        os.makedirs(self.path("data"), exist_ok=True)
+        with open(self.path("data", name), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, HEAD)
+            w.writeheader()
+            w.writerows(rows)
+
+    def test_empty_dir(self):
+        self.assertEqual(load_matches(), [])
+
+    def test_basic_fields(self):
+        self.write("wta_x.csv", [_row()])
+        m, = load_matches()
+        self.assertEqual((m["w"], m["l"], m["tour"], m["date"], m["surface"]), ("A A", "B B", "W", 20240101, "Hard"))
+        self.assertEqual((m["total"], m["gw"], m["gl"], m["bo"], m["rd"], m["wr"], m["lr"]), (15, 12, 3, 3, "R32", 100.0, 200.0))
+        self.assertTrue(m["itf"])
+        self.assertFalse(m["ret"])
+        self.assertEqual(m["sets"], [(6, 1), (6, 2)])
+
+    def test_tour_from_file_name(self):
+        self.write("atp_x.csv", [_row()])
+        self.assertEqual(load_matches()[0]["tour"], "M")
+
+    def test_walkover_and_def_excluded_from_matches_wo_collected(self):
+        self.write("wta_x.csv", [_row(score="W/O", winner_name="C C", loser_name="D D"),
+                                 _row(score="DEF", winner_name="E E", loser_name="F F"), _row()])
+        wo = []
+        ms = load_matches(wo)
+        self.assertEqual(len(ms), 1)
+        self.assertEqual(wo, [(20240101, "C C", "D D", "W")])      # DEF в список не потрапляє
+
+    def test_retirement_kept_with_flag_but_no_total(self):
+        self.write("wta_x.csv", [_row(score="6-4 2-1 RET")])
+        m, = load_matches()
+        self.assertTrue(m["ret"])
+        self.assertIsNone(m["total"])
+        self.assertIsNone(m["gw"])
+
+    def test_malformed_rows_skipped(self):
+        self.write("wta_x.csv", [_row(tourney_date="oops"), _row(winner_name=""), _row(loser_name="  "), _row()])
+        self.assertEqual(len(load_matches()), 1)
+
+    def test_names_stripped(self):
+        self.write("wta_x.csv", [_row(winner_name="  A A ", loser_name="B B  ")])
+        m, = load_matches()
+        self.assertEqual((m["w"], m["l"]), ("A A", "B B"))
+
+    def test_itf_detection(self):
+        self.write("wta_x.csv", [_row(tourney_level="W25", tourney_name="x"), _row(tourney_level="P", tourney_name="WTA Brisbane"),
+                                 _row(tourney_level="S", tourney_name="Futures"), _row(tourney_level="", tourney_name="W35 Foo"),
+                                 _row(tourney_level="15", tourney_name="Foo")])
+        self.assertEqual([m["itf"] for m in load_matches()], [True, False, True, True, True])
+
+    def test_match_tiebreak_rule_depends_on_itf_and_year(self):
+        self.write("wta_x.csv", [_row(score="6-4 3-6 10-7", tourney_date="20240101"),
+                                 _row(score="6-4 3-6 10-7", tourney_date="20180101"),
+                                 _row(score="6-4 3-6 10-7", tourney_level="P", tourney_name="WTA Foo", tourney_date="20240101")])
+        t = sorted((m["date"], m["itf"], m["total"]) for m in load_matches())
+        self.assertEqual(t, [(20180101, True, 10 + 9 + 17), (20240101, False, 10 + 9 + 17), (20240101, True, 20)])
+
+    def test_flashscore_file_uses_exact_mtb_rule_and_flag(self):
+        self.write("wta_fs_2025.csv", [_row(score="6-4 3-6 10-7", tourney_level="", tourney_name="Foo", tourney_date="20240101")])
+        m, = load_matches()
+        self.assertTrue(m["fs"])
+        self.assertEqual(m["total"], 20)
+
+    def test_sorted_by_date_then_round_inside_week(self):
+        # у Sackmann усі раунди тижня мають одну дату: пізніший раунд не може потрапити в рейтинг раніше
+        self.write("wta_x.csv", [_row(round="F", winner_name="F1 F", loser_name="F2 F"), _row(round="Q1", winner_name="Q1 Q", loser_name="Q2 Q"),
+                                 _row(round="R32", winner_name="R1 R", loser_name="R2 R"), _row(tourney_date="20231225", round="F", winner_name="O1 O", loser_name="O2 O")])
+        order = [(m["date"], m["rd"]) for m in load_matches()]
+        self.assertEqual(order, [(20231225, "F"), (20240101, "Q1"), (20240101, "R32"), (20240101, "F")])
+
+    def test_surface_case_is_normalised(self):
+        self.write("wta_x.csv", [_row(surface="clay"), _row(surface=" HARD "), _row(surface="Grass"), _row(surface="carpet"), _row(surface="Indoor Hard")])
+        self.assertEqual([m["surface"] for m in load_matches()], ["Clay", "Hard", "Grass", "Carpet", "Indoor Hard"])
+
+    def test_best_of_default_and_unknown_surface(self):
+        self.write("wta_x.csv", [_row(best_of="", surface="")])
+        m, = load_matches()
+        self.assertEqual((m["bo"], m["surface"]), (3, ""))
+
+    def test_non_utf8_bytes_tolerated(self):
+        os.makedirs(self.path("data"), exist_ok=True)
+        with open(self.path("data", "wta_x.csv"), "wb") as f:
+            f.write((",".join(HEAD) + "\n").encode())
+            f.write(b"1,W15 X,Hard,W15,20240101,Zo\xeb A,B B,6-1 6-2,3,R32,1,2\n")
+        self.assertEqual(len(load_matches()), 1)
+
+    def test_missing_columns_row_skipped(self):
+        with open(self.path("data", "wta_bad.csv"), "w", newline="", encoding="utf-8") as f:
+            f.write("foo,bar\n1,2\n")
+        self.assertEqual(load_matches(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class LoadMatchesDataDir(TmpCase):
+    """RA11 (рішення власника 19.11.2026): лише необов'язковий data_dir; поведінка за замовчуванням незмінна."""
+
+    def _db(self, d):
+        from helpers import make_rows, write_db
+        write_db(d, make_rows((2024,), n_players=40, tournaments=2, per_t=8))
+
+    def test_default_equals_explicit_data_dir(self):
+        from itfbot import data
+        self._db(self.path("data"))
+        wo1, wo2 = [], []
+        a = load_matches(wo_out=wo1)
+        b = load_matches(wo_out=wo2, data_dir=data.DATA_DIR)
+        self.assertEqual(a, b)
+        self.assertEqual(wo1, wo2)
+        self.assertGreater(len(a), 0)
+
+    def test_other_dir_reads_only_that_dir_and_gives_same_rows_for_same_files(self):
+        import shutil
+        self._db(self.path("data"))
+        other = self.path("snap")
+        os.makedirs(other)
+        for n in os.listdir(self.path("data")):
+            shutil.copy(self.path("data", n), os.path.join(other, n))
+        self.assertEqual(load_matches(data_dir=other), load_matches())
+        empty = self.path("empty")
+        os.makedirs(empty)
+        self.assertEqual(load_matches(data_dir=empty), [])
+
