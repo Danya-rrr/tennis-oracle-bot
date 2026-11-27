@@ -15,7 +15,7 @@ from ..config import CORE_LINES, HERE, MODEL_FILE
 from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord
 from ..data import load_matches
-from ..util import _ascii, atomic_write
+from ..util import _LATIN, _ascii, atomic_write   # _LATIN: ø, đ, æ, ß — NFKD их не раскладывает
 
 PRED_LOG = os.path.join(HERE, "predictions.csv")
 ODDS_HIST = os.path.join(HERE, "odds_history.csv")       # кэфы открытия/закрытия всех контор (пишет fill, Apify sports-odds-lab)
@@ -46,8 +46,6 @@ def _key(day, a, b):
     return (day, frozenset((a, b)))
 
 
-# буквы, которые NFKD не раскладывает: без замены они выпадали из имени ('Sørensen' -> 'rensen')
-_LATIN = str.maketrans({"ø": "o", "đ": "d", "ð": "d", "æ": "ae", "œ": "oe", "ß": "ss", "þ": "th", "ı": "i", "ħ": "h"})
 # частицы фамилий: общая частица — ещё не общая фамилия ('Noemy De Bessa' и 'Nina De Souza')
 _PARTICLES = frozenset("de da di do du dos das del della der den van von la le el".split())
 

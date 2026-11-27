@@ -58,6 +58,32 @@ class Evaluate(unittest.TestCase):
         self.assertFalse(M.decision_grade("fuzzy") or M.decision_grade("none") or M.decision_grade(None))
 
 
+class Letters(unittest.TestCase):
+    """T-010: ø, đ, æ, ß, ł не розкладаються NFKD і раніше просто випадали ('Sørensen' -> 'srensen')."""
+
+    def test_names_with_letters_without_decomposition(self):
+        rel = M.name_relation
+        self.assertEqual(rel("Sørensen L.", "Louise Sorensen"), "partial")
+        self.assertEqual(rel("Đorđević A.", "Ana Dordevic"), "partial")
+        self.assertEqual(rel("Weiß J.", "Julia Weiss"), "partial")
+        self.assertEqual(rel("Ærøe M.", "Maja Aeroe"), "partial")
+        self.assertEqual(rel("Łucja Michałowska", "Lucja Michalowska"), "equal")
+        self.assertEqual(rel("Sørensen L.", "Louise Rensen"), "different")
+        self.assertEqual(M.name_tokens("SØRENSEN Louise"), frozenset(("sorensen", "louise")))
+
+    def test_same_match_with_and_without_special_letters_is_exact(self):
+        a = D("oddspapi", "1", p1="Louise Sørensen", p2="Ana Đorđević", tour="Sønderborg")
+        b = D("apify", "x", p1="Ana Dordevic", p2="Louise Sorensen", tour="Sonderborg")
+        self.assertEqual(M.place_tokens("ITF W15 Sønderborg"), frozenset(("sonderborg",)))
+        self.assertEqual(M.evaluate(a, b)[0], M.EXACT)
+
+    def test_schedule_key_is_unchanged(self):
+        """Ключ розкладу вже записаний у match_xref.jsonl (журнал лише дописується): нова згортка імен його не змінює."""
+        from itfbot import matchgate as G
+        self.assertEqual(G.schedule_key(None, [("Sørensen L.", "Łucja Michałowska")], T0), ("schedule", "083de3ef78f0"))
+        self.assertEqual(G.schedule_key(None, [("Ann Alpha", "Bea Beta")], T0), ("schedule", "9133528304d3"))
+
+
 class Register(Base):
     def test_new_match_gets_stable_uid_and_second_source_links_to_it(self):
         r1 = self.reg(D("oddspapi", "fx1"))

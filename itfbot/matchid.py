@@ -22,6 +22,7 @@ import hashlib, os, re, time, unicodedata
 from . import ledger as _ledger
 from . import scope as _scope
 from .config import HERE
+from .util import _LATIN
 
 XREF_FILE = os.path.join(HERE, "match_xref.jsonl")
 START_TOL_S = 3600
@@ -40,8 +41,15 @@ def decision_grade(level):
     return level in DECISION_LEVELS
 
 
-def _fold(s):
+def _fold_key(s):
+    """Стара згортка: літери без розкладу NFKD (ø, đ, ß, ł) випадають. Лише для ключів, уже записаних у match_xref.jsonl
+    (matchgate.schedule_key): журнал лише дописується, тож ключ того самого матчу не повинен змінитися. Для порівняння — _fold."""
     return unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().lower()
+
+
+def _fold(s):
+    """Малі латинські літери без діакритики; ø, đ, æ, ß, ł транслітеруються, а не випадають ('Sørensen' -> 'sorensen')."""
+    return _fold_key(str(s or "").lower().translate(_LATIN))
 
 
 def name_tokens(name):

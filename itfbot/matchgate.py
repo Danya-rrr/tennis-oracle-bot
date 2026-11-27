@@ -32,7 +32,7 @@ def schedule_key(it_match_id, names, start_ts):
     """Стабільний ключ матчу з розкладу: (джерело, id). Flashscore matchId, якщо є; інакше хеш нормалізованих імен і доби старту."""
     if it_match_id:
         return "flashscore", str(it_match_id)
-    n = sorted(M._fold(x) for x in names[0])
+    n = sorted(M._fold_key(x) for x in names[0])          # стара згортка: ключ уже записаний у match_xref.jsonl
     raw = "|".join(n) + "|" + (str(int(start_ts // 86400)) if start_ts else "?")
     return "schedule", hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 

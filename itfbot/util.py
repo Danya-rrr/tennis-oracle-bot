@@ -146,6 +146,10 @@ def _truthy(x):
     return x is True or str(x).strip().lower() in ("true", "1", "yes")
 
 
+# літери, які NFKD не розкладає: без заміни вони випадають з імені ('Sørensen' -> 'srensen'). Ключі — малі літери, після lower()
+_LATIN = str.maketrans({"ø": "o", "đ": "d", "ð": "d", "æ": "ae", "œ": "oe", "ß": "ss", "þ": "th", "ı": "i", "ħ": "h", "ł": "l"})
+
+
 def _ascii(s):
     import unicodedata
     return "".join(c for c in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(c)).replace("ł", "l").replace("Ł", "L")
