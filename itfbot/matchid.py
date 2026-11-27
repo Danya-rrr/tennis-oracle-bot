@@ -49,7 +49,7 @@ def _fold_key(s):
 
 def _fold(s):
     """Малі латинські літери без діакритики; ø, đ, æ, ß, ł транслітеруються, а не випадають ('Sørensen' -> 'sorensen')."""
-    return _fold_key(str(s or "").lower().translate(_LATIN))
+    return _fold_key(unicodedata.normalize("NFKD", str(s or "").lower()).translate(_LATIN))   # NFKD спершу: 'ǿ' -> 'ø' + наголос
 
 
 def name_tokens(name):

@@ -146,7 +146,8 @@ def _truthy(x):
     return x is True or str(x).strip().lower() in ("true", "1", "yes")
 
 
-# літери, які NFKD не розкладає: без заміни вони випадають з імені ('Sørensen' -> 'srensen'). Ключі — малі літери, після lower()
+# літери, які NFKD не розкладає: без заміни вони випадають з імені ('Sørensen' -> 'srensen'). Ключі — малі літери, після lower().
+# Для matchid і predictions. _FOLD нижче (norm_name -> реєстр гравчинь identity) вужча й навмисно окрема: її вихід може бути в ключах.
 _LATIN = str.maketrans({"ø": "o", "đ": "d", "ð": "d", "æ": "ae", "œ": "oe", "ß": "ss", "þ": "th", "ı": "i", "ħ": "h", "ł": "l"})
 
 

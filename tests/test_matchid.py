@@ -70,6 +70,16 @@ class Letters(unittest.TestCase):
         self.assertEqual(rel("Łucja Michałowska", "Lucja Michalowska"), "equal")
         self.assertEqual(rel("Sørensen L.", "Louise Rensen"), "different")
         self.assertEqual(M.name_tokens("SØRENSEN Louise"), frozenset(("sorensen", "louise")))
+        self.assertEqual(rel("Işık", "Isik"), "equal")
+        self.assertEqual(rel("Þórsdóttir", "Thorsdottir"), "equal")
+        self.assertEqual(rel("Ǿstergaard L.", "Lea Ostergaard"), "partial")     # ǿ розкладається на ø + наголос
+
+    def test_new_fold_only_extends_the_old_one(self):
+        """Поза літерами, які стара згортка викидала цілком, результат той самий: зв'язки контуру A для звичайних імен не змінюються."""
+        for c in map(chr, range(0x20, 0x250)):
+            old = M._fold_key(c)
+            if old:
+                self.assertEqual(M._fold(c), old, ascii(c))
 
     def test_same_match_with_and_without_special_letters_is_exact(self):
         a = D("oddspapi", "1", p1="Louise Sørensen", p2="Ana Đorđević", tour="Sønderborg")

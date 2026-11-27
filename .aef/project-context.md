@@ -30,7 +30,10 @@ Main project rules live in CLAUDE.md above; this file adds only verified AEF fac
 - Chronological validation only; never tune on the evaluation segment.
 
 ## Gotchas
-- `predictions.same_player` misses surnames < 3 letters and ø/đ (verified) - see T-001.
+- Name folding: letters NFKD does not decompose (ø đ æ ß ł) are transliterated via `util._LATIN` in
+  `predictions._toks` (T-001) and `matchid._fold` (T-010); `matchgate.schedule_key` keeps the old lossy
+  `matchid._fold_key` on purpose (its hash is stored in match_xref.jsonl). `util._FOLD`/`norm_name` (identity) and
+  `auto._tkey` still drop æ/œ/þ and ø respectively.
 - Journals: read-modify-write without per-file lock; only cron is serialised by flock.
 - `auto`'s Apify run-sync has no `maxTotalChargeUsd`.
 - Tests are isolated by `tests/helpers.py`; `test_cli.NoSideEffectsInRepo` fails if a test leaves state in root.
