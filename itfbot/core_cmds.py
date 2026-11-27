@@ -13,7 +13,8 @@ from .integrations.oddspapi import (
     _op_report, _op_usage, _op_watch_item, _op_watch_save, oddspapi_prepare, oddspapi_quotes, _start_ts,
 )
 from . import matchgate as _gate
-from .integrations.telegram import _tg_messages, tg_send, tg_send_many
+from .integrations.telegram import _mark, _tg_messages, tg_send, tg_send_many
+from . import multis as _multis
 from .journals.core_log import core_log
 from .journals import predictions as _pred
 from . import calibration as _cal
@@ -274,6 +275,11 @@ def core_scan_cmd(a):
             print("        кефи: зараз не запитано (денний бюджет), recheck перевірить ближче до старту")
     if not top:
         print("  (немає: сьогодні пар «сильна проти слабкої» з потрібним розривом база не бачить)")
+    ds = _multis.doubles(top, tax, ok=lambda e: _mark(e, tax) != "⚪")
+    if ds:
+        print(f"\n=== ЕКСПРЕСИ: {len(ds)} (2 матчі; ноги лише з порад вище, мітка не ⚪) ===")
+        for ln in _multis.text(ds, tax, lambda e: f"{e['meta']['when']} {e['fav']} — {e['dog']}"):
+            print("  " + ln)
     if bankroll:
         byday = defaultdict(float)
         for e in top:

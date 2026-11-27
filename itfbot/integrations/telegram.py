@@ -3,6 +3,7 @@ import datetime, json, os, sys, time, urllib.request, urllib.error, urllib.parse
 
 from ..config import HERE, ODDS_HI, ODDS_LO
 from .. import calibration as _cal
+from .. import multis as _multis
 from ..core.match import _db_gaps
 from ..core.state import _dstr, _me
 
@@ -247,6 +248,9 @@ def _tg_messages(st, top, n_weak, n_out, ctx, tax, today):
         head += [f"{_mark(e, tax)} {_hhmm(e) or '—'}  {_short(e['fav'])} — {_short(e['dog'])}" for e in sel]
         if len(top) > len(sel):
             head.append(f"… и ещё {len(top) - len(sel)} (в консоли)")
+        ds = _multis.doubles(sel, tax, ok=lambda e: _mark(e, tax) != "⚪")
+        if ds:
+            head += [""] + _multis.text(ds, tax, lambda e: f"{_hhmm(e) or '—'} {_short(e['fav'])}")
         head += ["",
                  "🟢 можно ставить, данные надёжные · 🟡 можно, но достоверность низкая · ⚪ скорее пропустить: "
                  "нужен высокий кэф или у соперницы мало матчей в базе",
