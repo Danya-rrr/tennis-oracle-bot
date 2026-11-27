@@ -46,27 +46,56 @@ def _key(day, a, b):
     return (day, frozenset((a, b)))
 
 
+# буквы, которые NFKD не раскладывает: без замены они выпадали из имени ('Sørensen' -> 'rensen')
+_LATIN = str.maketrans({"ø": "o", "đ": "d", "ð": "d", "æ": "ae", "œ": "oe", "ß": "ss", "þ": "th", "ı": "i", "ħ": "h"})
+# частицы фамилий: общая частица — ещё не общая фамилия ('Noemy De Bessa' и 'Nina De Souza')
+_PARTICLES = frozenset("de da di do du dos das del della der den van von la le el".split())
+
+
 def _toks(name):
-    """Части имени без диакритики: (слова от 3 букв, инициалы). 'Dorofeeva-Rybas F.' -> ({'dorofeeva', 'rybas'}, {'f'})."""
-    t = re.sub(r"[^a-z ]+", " ", _ascii(name).lower()).split()
-    return {x for x in t if len(x) > 2}, {x for x in t if len(x) == 1}
+    """Части имени без диакритики: (слова от 2 букв, инициалы). 'Dorofeeva-Rybas F.' -> ({'dorofeeva', 'rybas'}, {'f'}).
+    Слова из 2 букв — тоже фамилии: Li, Ng, Ma; но короткое слово с точкой в конце — сокращённое имя ('Garcia Cid Ma.' — María;
+    'St.' в середине 'Anna St. John' не трогаем)."""
+    s = re.sub(r"\b([a-z])[a-z]{1,2}\.\s*$", r"\1", _ascii(name).lower().translate(_LATIN))
+    t = re.sub(r"[^a-z ]+", " ", s).split()
+    return {x for x in t if len(x) > 1}, {x for x in t if len(x) == 1}
 
 
 def same_player(a, b):
     """Одна ли это игрок под разными написаниями: OddsPapi даёт 'Felitsata Dorofeeva-Rybas', Apify — 'Dorofeeva-Rybas F.'.
-    Нужна общая фамилия (слово от 3 букв), а инициалы, если есть, должны совпасть с первой буквой какого-то слова другого имени."""
+    Нужна общая фамилия (слово от 2 букв; одна общая частица de/van/el не считается, если у обоих есть и другие слова),
+    а инициалы, если есть, должны совпасть с первой буквой какого-то слова другого имени."""
     if a == b:
         return True
     (wa, ia), (wb, ib) = _toks(a), _toks(b)
-    if not wa & wb:
+    common = wa & wb
+    if not common:
         return False
-    ra, rb = wa - wb, wb - wa                      # имена, кроме общей фамилии: Giorgia/Georgia — да, Mirra/Erika (сёстры) — нет
+    if common <= _PARTICLES and wa - _PARTICLES and wb - _PARTICLES:   # 'Le T.' и 'Thi Le' — да: кроме 'le' слов нет
+        return False
+    ra, rb = wa - wb - _PARTICLES, wb - wa - _PARTICLES   # имена, кроме общей фамилии: Giorgia/Georgia — да, Mirra/Erika (сёстры) — нет
     if ra and rb and not any(x[0] == y[0] for x in ra for y in rb):
         return False
+    if ra and rb and not ia and not ib and all(len(x) == 2 for x in common):
+        return False                               # два полных имени, общее лишь короткое слово: 'Yu Li' и 'Yu Liu' — разные
     for ini, words, inis in ((ia, wb, ib), (ib, wa, ia)):
         if ini and not any(any(w.startswith(c) for w in words) or c in inis for c in ini):
             return False
     return True
+
+
+def _fav_won(m, r):
+    """Выиграла ли фаворитка строки r матч базы m. Направление берётся из совпавшей пары, а не из одной фаворитки:
+    в матче двух Wang 'Wang Y.' нечётко похожа на обеих. Обе ориентации подходят и точного имени нет -> None (не угадываем)."""
+    o1 = same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"])
+    o2 = same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"])
+    if o1 and o2:
+        o1, o2 = m["w"] == r["p1"] or m["l"] == r["p2"], m["w"] == r["p2"] or m["l"] == r["p1"]
+        if o1 == o2:
+            return None
+    if r["fav"] in (r["p1"], r["p2"]):
+        return (r["fav"] == r["p1"]) == o1
+    return same_player(m["w"], r["fav"])
 
 
 def _same_pair(r, a, b):
@@ -180,7 +209,9 @@ def fill_results(rows=None, today=None):
         for m in sorted(cand, key=lambda m: (abs(_dord(m["date"]) - d0), m["w"] not in (r["p1"], r["p2"]))):
             if abs(_dord(m["date"]) - d0) > 3:
                 break
-            fav_w = same_player(m["w"], r["fav"])
+            fav_w = _fav_won(m, r)
+            if fav_w is None:
+                continue
             if m["total"] is None or m["ret"]:
                 r.update(total_games="RET", fav_won="", result="не доиграно")
             else:
