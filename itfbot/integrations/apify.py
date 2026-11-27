@@ -3,7 +3,7 @@ import argparse, csv, datetime, json, os, re, sys, urllib.request, urllib.error,
 from collections import defaultdict
 
 from .. import model
-from ..config import DATA_DIR, FILL_MIN_SHARE, HERE, MODEL_FILE
+from ..config import APIFY_CAP_MARGIN, APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, HERE, MODEL_FILE
 from ..core.match import _core_index, core_ctx, core_match, core_resolve_fs
 from ..core.state import NoCore, _dstr, _me
 from ..data import load_matches
@@ -566,8 +566,14 @@ TOKEN_FILE = os.path.join(HERE, ".apify_token")
 ITF_W = ["W15", "W25", "W35", "W50", "W75", "W100"]
 
 
-def _apify_run(inp, token):
-    url = f"{APIFY_BASE}/acts/{APIFY_ACTOR}/run-sync-get-dataset-items?clean=true&format=json"
+def apify_cap(max_results):
+    """Стеля витрат одного запиту run-sync (maxTotalChargeUsd), $: найдорожчий допустимий запит (max_results матчів) із запасом."""
+    return round((APIFY_START_USD + APIFY_MATCH_USD * max_results) * APIFY_CAP_MARGIN, 2)
+
+
+def _apify_run(inp, token, max_usd):
+    """Синхронний запуск актора результатів/розкладу. max_usd — стеля витрат запиту: на ній актор зупиняється (Apify, оплата за подію)."""
+    url = f"{APIFY_BASE}/acts/{APIFY_ACTOR}/run-sync-get-dataset-items?clean=true&format=json&maxTotalChargeUsd={max_usd:.2f}"
     req = urllib.request.Request(url, data=json.dumps(inp).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
     try:

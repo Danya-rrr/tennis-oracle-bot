@@ -1,11 +1,11 @@
 """Щоденний запуск auto: результати -> огляд учорашніх прогнозів -> розклад (Apify або OddsPapi) -> прогнози."""
 import argparse, csv, datetime, glob, json, os, re, unicodedata
 
-from .config import DATA_DIR, FILL_MIN_SHARE, HERE
+from .config import APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, HERE
 from .core.state import NoCore
 from .core_cmds import core_scan_cmd
 from .integrations.apify import (
-    ITF_W, _apify_run, _apify_token, _fill_pick,
+    ITF_W, _apify_run, _apify_token, _fill_pick, apify_cap,
     sol_fill,
 )
 from .integrations.flashscore import import_flashscore_cmd
@@ -37,19 +37,20 @@ def _auto_run(a):
     os.makedirs(DATA_DIR, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
     cost = 0.0
+    cap = apify_cap(a.max_results)              # стеля одного запиту результатів/розкладу (T-002)
     pending_build = False
     notes = []
     if not a.no_results:
         print(f"1/3 Результати ({', '.join(a.results_days)})...")
         try:
             res = _apify_run({"dates": a.results_days, "matchStatus": ["finished"], "tournaments": ITF_W, "includeStatistics": False,
-                              "maxResults": a.max_results}, token)
+                              "maxResults": a.max_results}, token, cap)
         except SystemExit as e:
             res = None
             notes.append(f"⚠ Результаты не получены ({str(e.code)[:200]}). База и разбор вчерашних прогнозов — без них.")
             print("   " + notes[-1])
         if res is not None:
-            cost += 0.002 + 0.004 * len(res)
+            cost += APIFY_START_USD + APIFY_MATCH_USD * len(res)
             fn = os.path.join(DATA_DIR, f"fs_raw_{stamp}.json")
             with open(fn, "w", encoding="utf-8") as f:
                 json.dump(res, f, ensure_ascii=False)
@@ -68,8 +69,8 @@ def _auto_run(a):
     if src == "apify":
         try:
             sch = _apify_run({"dates": a.days, "matchStatus": ["scheduled"], "tournaments": ITF_W, "includeStatistics": False,
-                              "maxResults": a.max_results}, token)
-            cost += 0.002 + 0.004 * len(sch)
+                              "maxResults": a.max_results}, token, cap)
+            cost += APIFY_START_USD + APIFY_MATCH_USD * len(sch)
         except SystemExit as e:
             print(f"   Apify: {str(e.code)[:300]}\n   Беру розклад з OddsPapi (неповний: лише матчі, які покриває провайдер).")
             notes.append("⚠ Расписание из OddsPapi (Apify недоступен): части турниров может не быть.")
@@ -115,7 +116,7 @@ def _auto_run(a):
         except ModelFrozen as e:
             raise SystemExit(f"{e}. Без Core Engine робота неможлива")
         core_scan_cmd(a)
-    print(f"\nВитрачено на Apify цього разу ≈ ${cost:.2f}")
+    print(f"\nВитрачено на Apify цього разу ≈ ${cost:.2f} (стеля запиту результатів/розкладу ${cap:.2f})")
 
 
 def _review_yesterday(a, notes):

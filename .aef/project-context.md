@@ -35,7 +35,7 @@ Main project rules live in CLAUDE.md above; this file adds only verified AEF fac
   `matchid._fold_key` on purpose (its hash is stored in match_xref.jsonl). `util._FOLD`/`norm_name` (identity) and
   `auto._tkey` still drop æ/œ/þ and ø respectively.
 - Journals: read-modify-write without per-file lock; only cron is serialised by flock.
-- `auto`'s Apify run-sync has no `maxTotalChargeUsd`.
+- `auto`'s Apify run-sync carries `maxTotalChargeUsd` = (start + match × max-results) × 1.10 (T-002, `apify_cap`).
 - Tests are isolated by `tests/helpers.py`; `test_cli.NoSideEffectsInRepo` fails if a test leaves state in root.
 - Full suite is slow (5-12 min): run per-file during work, full suite before done.
 
