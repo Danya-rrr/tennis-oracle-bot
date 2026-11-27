@@ -79,12 +79,17 @@ class Doubles(unittest.TestCase):
         self.assertEqual(len(M.doubles(evs, TAX)), 1)
         self.assertEqual(M.doubles(evs, TAX, ok=lambda e: e["D"]["n"] >= 10), [])
 
-    def test_sorted_by_probability_and_limited(self):
-        evs = [ev(f"Fav{i} X", f"Dog{i} Y", p16=0.72 + 0.03 * i) for i in range(6)]
-        ds = M.doubles(evs, TAX, k=4)
-        self.assertEqual(len(ds), 4)
+    def test_sorted_by_probability_limited_and_without_shared_legs(self):
+        """Рішення власника 27.11.2026: експреси не ділять ноги — матч щонайбільше в одному експресі."""
+        evs = [ev(f"Fav{i} X", f"Dog{i} Y", p16=0.72 + 0.03 * i) for i in range(7)]
+        ds = M.doubles(evs, TAX, k=100)
+        self.assertEqual(len(ds), 3)                                                                # 7 матчів -> 3 пари, один зайвий
+        favs = [x["e"]["fav"] for d in ds for x in d["legs"]]
+        self.assertEqual(len(favs), len(set(favs)))
         self.assertEqual([d["p"] for d in ds], sorted((d["p"] for d in ds), reverse=True))
-        self.assertEqual(len(M.doubles(evs, TAX, k=100)), 15)                                       # C(6, 2)
+        best = max(itertools.combinations([M.leg(e, TAX) for e in evs], 2), key=lambda t: t[0]["p"] * t[1]["p"])
+        self.assertAlmostEqual(ds[0]["p"], best[0]["p"] * best[1]["p"])                             # перший — найкраща пара
+        self.assertEqual(len(M.doubles(evs, TAX, k=2)), 2)
 
     def test_book_odds_give_combined_result_after_tax(self):
         a, b = ev("Anna Strong", "Bea Weak"), ev("Cleo Top", "Dana Low", p16=0.75)
@@ -119,9 +124,8 @@ class Doubles(unittest.TestCase):
         self.assertRegex(txt, r"• Anna Strong <\d+\.5 от \d\.\d\d \+ Cleo Top <\d+\.5 от \d\.\d\d → шанс \d+%, общий кэф от \d\.\d\d")
         self.assertIn("КАЖДЫЙ кэф не ниже своего порога", txt)
         self.assertIn("2280 zł", txt)
-        self.assertNotIn("пересекаются", txt)                                                   # один експрес
-        many = M.doubles([ev(f"Fav{i} X", f"Dog{i} Y") for i in range(3)], TAX)
-        self.assertIn("пересекаются по матчам", "\n".join(M.text(many, TAX, lambda e: e["fav"])))
+        self.assertIn("не больше чем в одном экспрессе", txt)
+        self.assertIn("В дневной лимит ставок экспрессы не входят", txt)
         self.assertEqual(M.text([], TAX, str), [])
 
 
