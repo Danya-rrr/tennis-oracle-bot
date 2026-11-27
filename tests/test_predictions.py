@@ -217,6 +217,56 @@ class NamesAndMarketTests(helpers.TmpCase):
         r, = P.read()
         self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("15", "0", "3-6 0-6"))
 
+    def _fill_wang_pair(self, *base):
+        """Рядок Yafan Wang — Yuxin Wang (фаворитка n2), база з матчів base -> (filled, left, рядок)."""
+        from unittest import mock
+        P.record([fake_ev(YDAY, 0.75, None, n1="Yafan Wang", n2="Yuxin Wang")])
+        with mock.patch.object(P, "load_matches", lambda: list(base)):
+            rows, filled, left = P.fill_results()
+        r, = P.read()
+        return filled, left, r
+
+    @staticmethod
+    def _base(w, l, total=15, sets=((6, 3), (6, 0)), ret=False, days_before=0):
+        day = YDAY - datetime.timedelta(days=days_before)
+        return {"tour": "W", "date": int(day.strftime("%Y%m%d")), "w": w, "l": l, "total": total, "ret": ret,
+                "sets": list(sets), "gw": 12, "gl": 3}
+
+    def test_fill_results_ambiguous_direction_keeps_total_and_nearest_match(self):
+        """Повторне рев'ю T-001: 'Wang Y.' проти 'Wang Y.' — хто виграв, не ясно, але тотал від напрямку не залежить.
+        Рядок заповнюється тоталом найближчого матчу; дальшу зустріч тієї ж пари (точні імена) не беремо."""
+        filled, left, r = self._fill_wang_pair(self._base("Wang Y.", "Wang Y."),
+                                               self._base("Yafan Wang", "Yuxin Wang", total=22, sets=((7, 5), (6, 4)), days_before=3))
+        self.assertEqual((filled, left), (1, 0))
+        self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("15", "", "6-3 6-0"))
+        txt = P.review_text(P.read(), YDAY.isoformat())
+        self.assertIn("кто выиграл, не ясно", txt)
+        self.assertNotIn("фаворитка проиграла", txt)
+
+    def test_fill_results_ambiguous_direction_retirement_is_marked(self):
+        filled, left, r = self._fill_wang_pair(self._base("Wang Y.", "Wang Y.", total=None, sets=(), ret=True))
+        self.assertEqual((filled, left), (1, 0))
+        self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("RET", "", "не доиграно"))
+
+    def test_fav_won_branches(self):
+        f = P._fav_won
+        row = {"p1": "Yafan Wang", "p2": "Yuxin Wang"}
+        fav1, fav2 = dict(row, fav="Yafan Wang"), dict(row, fav="Yuxin Wang")
+        # лише одна орієнтація пари (ініціали різні)
+        xrow = {"p1": "Yafan Wang", "p2": "Xinyu Wang"}
+        xfav1, xfav2 = dict(xrow, fav="Yafan Wang"), dict(xrow, fav="Xinyu Wang")
+        self.assertIs(f({"w": "Wang Y.", "l": "Wang X."}, xfav1), True)
+        self.assertIs(f({"w": "Wang Y.", "l": "Wang X."}, xfav2), False)
+        self.assertIs(f({"w": "Wang X.", "l": "Wang Y."}, xfav1), False)
+        self.assertIs(f({"w": "Wang X.", "l": "Wang Y."}, xfav2), True)
+        # обидві орієнтації: точне ім'я переможниці або переможеної вирішує, інакше None
+        self.assertIsNone(f({"w": "Wang Y.", "l": "Wang Y."}, fav1))
+        self.assertIs(f({"w": "Yafan Wang", "l": "Wang Y."}, fav1), True)
+        self.assertIs(f({"w": "Wang Y.", "l": "Yafan Wang"}, fav1), False)
+        self.assertIs(f({"w": "Yuxin Wang", "l": "Wang Y."}, fav1), False)
+        # фаворитка записана іншим написанням, ніж p1/p2 (старі рядки) — нечітко за переможницею
+        self.assertIs(f({"w": "Li Y.", "l": "Ng K."}, {"p1": "Kristie Ng", "p2": "Yu Li", "fav": "Li Yu"}), True)
+
     def test_same_player_letters_without_decomposition(self):
         """T-001: ø, đ, æ, ß не розкладаються NFKD і раніше просто випадали з імені ('Sørensen' -> 'rensen')."""
         s = P.same_player

@@ -209,14 +209,15 @@ def fill_results(rows=None, today=None):
         for m in sorted(cand, key=lambda m: (abs(_dord(m["date"]) - d0), m["w"] not in (r["p1"], r["p2"]))):
             if abs(_dord(m["date"]) - d0) > 3:
                 break
-            fav_w = _fav_won(m, r)
-            if fav_w is None:
-                continue
             if m["total"] is None or m["ret"]:
                 r.update(total_games="RET", fav_won="", result="не доиграно")
             else:
-                r.update(total_games=str(m["total"]), fav_won=str(int(fav_w)),
-                         result=" ".join(f"{x}-{y}" if fav_w else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
+                # кто выиграл, нужно лишь для текста разбора; тотал от направления не зависит и пишется всегда.
+                # Направление неясно (две однофамилицы) -> fav_won пустой, счёт со стороны победительницы
+                fav_w = _fav_won(m, r)
+                fav_first = fav_w is not False
+                r.update(total_games=str(m["total"]), fav_won="" if fav_w is None else str(int(fav_w)),
+                         result=" ".join(f"{x}-{y}" if fav_first else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
             r["checked_ts"] = ts
             filled += 1
             break
@@ -337,7 +338,7 @@ def review_text(rows, day=None, sel_only=True):
                 clvs.append(clv)
                 mkt += f" · Superbet утром @{tk:.2f} → к старту @{cl['Superbet.pl']:.2f} (CLV {clv:+.0%})"
         out.append(f"  {'✔' if ok else '✘'} {r['fav']} — {r['dog']}: {tg} геймов ({r['result']}) · прогноз <{L:g} {pc[L]:.0%}"
-                   + ("" if r.get("fav_won") == "1" else " · фаворитка проиграла") + mkt
+                   + {"1": "", "0": " · фаворитка проиграла"}.get(r.get("fav_won"), " · кто выиграл, не ясно (однофамилицы)") + mkt
                    + (" · прогноз записан после времени по расписанию" if r.get("late") == "1" else ""))
     if n:
         exp = sum(_probs(r)[cal.main_line(_probs(r))] for r in pick if _done(r) and _probs(r))
