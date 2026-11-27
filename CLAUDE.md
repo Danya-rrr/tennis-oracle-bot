@@ -35,6 +35,15 @@ itfbot/           пакет; залежності йдуть строго вн�
   books.py                       кефи кількох контор вручну (card/analyze --quote): Superbet, eFortuna, Betclic, найкраща ціна після податку
   dominance.py basic_cmds.py backtests.py backtest_core.py players.py   модель домінування, find, бектести, імена
   expguard.py provenance.py k4.py k4match.py qstats.py modelreg.py tracka.py quality.py offline.py   контур A (docs/TRACK_A_IMPLEMENTATION_PLAN.md)
+  analysis.py risk.py            заключення analyze (перевага, достовірність, відмова); контроль ризику ставки
+  multis.py                      експреси з 2 матчів (лише показ, без журналу; T-011)
+  identity.py identity_cmds.py matchid.py matchgate.py ledger.py anchor.py   ідентичність гравчинь і матчів (match_xref.jsonl),
+                                 журнали лише для дописування з ланцюгом SHA-256 і зовнішній якір хеша
+  oddsbook.py oddshist.py clv.py fairprice.py apify_meta.py   книга кефів, кефи закриття OddsPapi, CLV з де-вігом, ціна Pinnacle, метадані Apify
+  competition.py paper.py scope.py b5.py report.py   Competition Mode / Paper Trading (лише ITF Women Main Draw), B5 на живих матчах, єдиний звіт
+  dataaudit.py dataquality.py backfill_guard.py dq_walkforward.py recovery.py gapresearch.py   якість і повнота бази, захист імпорту, дослідження
+  walkforward.py preflight.py asof.py   walk-forward Core Engine; готовність без мережі; asof — захист від витоку майбутнього
+                                 (контур A, у робочий потік ще не підключено; рішення власника 28.11.2026: лишити)
   cli.py                         argparse і диспетчер
 docs/             CHANGELOG, DEPLOY (VPS, cron), DAILY (щоденний розклад), BOOKMAKERS_AND_DATA.md, AUDIT.md (стан якості прогнозів), TESTING.md
 tools/            oddspapi_probe.py (разова перевірка OddsPapi); audit_calibration.py (Brier/калібровка за ринками й розрізами на історії)
