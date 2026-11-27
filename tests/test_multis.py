@@ -101,12 +101,27 @@ class Doubles(unittest.TestCase):
         self.assertFalse(d["ok"])
         self.assertIn("не ставить", "\n".join(M.text([d], TAX, lambda e: e["fav"])))
 
+    def test_odds_of_different_books_are_not_combined(self):
+        """Рев'ю T-011: кефи ніг з різних контор в один купон не скласти — загальний кеф і результат не рахуються."""
+        a, b = ev("Anna Strong", "Bea Weak"), ev("Cleo Top", "Dana Low", p16=0.75)
+        a["bets"] = [{"kind": "U", "key": M.leg(a, TAX)["line"], "odds": 2.0}]
+        b["bets"] = [{"kind": "U", "key": M.leg(b, TAX)["line"], "odds": 2.0}]
+        b["meta"]["src"] = "Betclic"
+        d, = M.doubles([a, b], TAX)
+        self.assertEqual((d["odds"], d["ev"], d["ok"], d["mixed"]), (None, None, False, True))
+        self.assertIn("из разных контор", "\n".join(M.text([d], TAX, lambda e: e["fav"])))
+        b["meta"]["src"] = "Superbet"
+        self.assertAlmostEqual(M.doubles([a, b], TAX)[0]["odds"], 4.0)
+
     def test_text_lists_legs_thresholds_and_warnings(self):
         ds = M.doubles([ev("Anna Strong", "Bea Weak", hhmm="11:30"), ev("Cleo Top", "Dana Low")], TAX)
         txt = "\n".join(M.text(ds, TAX, lambda e: e["fav"]))
         self.assertRegex(txt, r"• Anna Strong <\d+\.5 от \d\.\d\d \+ Cleo Top <\d+\.5 от \d\.\d\d → шанс \d+%, общий кэф от \d\.\d\d")
         self.assertIn("КАЖДЫЙ кэф не ниже своего порога", txt)
         self.assertIn("2280 zł", txt)
+        self.assertNotIn("пересекаются", txt)                                                   # один експрес
+        many = M.doubles([ev(f"Fav{i} X", f"Dog{i} Y") for i in range(3)], TAX)
+        self.assertIn("пересекаются по матчам", "\n".join(M.text(many, TAX, lambda e: e["fav"])))
         self.assertEqual(M.text([], TAX, str), [])
 
 
@@ -132,6 +147,11 @@ class Output(CoreBase):
     def test_core_console_prints_doubles_section(self):
         def fake(evs, tax, ok=None, k=5):
             self.assertTrue(evs)
+            from itfbot.core.match import _is_sel
+            self.assertTrue(all(_is_sel(x["verdict"]) for x in evs))                             # лише відібрані матчі (top)
+            self.assertIsNotNone(ok)                                                             # консоль фільтрує ⚪ так само, як Telegram
+            self.assertFalse(ok(ev("Eva Fine", "Fay Few", n_dog=3)))
+            self.assertTrue(ok(ev("Anna Strong", "Bea Weak")))
             e = evs[0]
             lg = {"e": e, "line": 16.5, "need": 1.70}
             return [{"legs": (lg, lg), "p": 0.5, "need": 2.89, "odds": None, "ev": None, "ok": False}]

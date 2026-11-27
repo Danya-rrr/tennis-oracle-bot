@@ -46,10 +46,12 @@ def doubles(evs, tax, ok=None, k=MULTI_SHOW):
         if a["e"].get("day") != b["e"].get("day") or _players(a["e"]) & _players(b["e"]):
             continue
         p, need = a["p"] * b["p"], a["need"] * b["need"]
-        if not passes(p, a["pl"] * b["pl"], need, tax):
+        if not passes(p, a["pl"] * b["pl"], need, tax):   # защитная проверка: при порогах ног из entries выполняется всегда
             continue
-        odds = a["odds"] * b["odds"] if a["odds"] and b["odds"] else None
-        out.append({"legs": (a, b), "p": p, "need": need, "odds": odds,
+        src_a, src_b = (a["e"].get("meta") or {}).get("src"), (b["e"].get("meta") or {}).get("src")
+        mixed = bool(a["odds"] and b["odds"]) and not (src_a and src_a == src_b)   # кэфы разных контор в один купон не сложить
+        odds = a["odds"] * b["odds"] if a["odds"] and b["odds"] and not mixed else None
+        out.append({"legs": (a, b), "p": p, "need": need, "odds": odds, "mixed": mixed,
                     "ev": p * odds * (1.0 - tax) - 1.0 if odds else None,
                     "ok": bool(odds) and a["odds"] >= a["need"] and b["odds"] >= b["need"]})
     out.sort(key=lambda d: (-d["p"], d["need"]))
@@ -67,8 +69,13 @@ def text(ds, tax, label):
         if d["odds"]:
             s += f" · у конторы @{d['odds']:.2f} → {100 * d['ev']:+.0f}%"
             if not d["ok"]:
-                s += " (одна нога ниже своего кэфа — не ставить)"
+                s += " (одна нога ниже своего кэфа — по правилу не ставить)"
+        elif d.get("mixed"):
+            s += " · кэфы ног из разных контор — общий кэф смотри в одном купоне"
         out.append("• " + s)
     out.append(f"Ставить экспресс, только если КАЖДЫЙ кэф не ниже своего порога. Заходит, только если зайдут обе ноги: "
                f"проигрывает чаще одиночных. Выплата больше {WIN_TAX_FROM:.0f} zł — ещё {WIN_TAX:.0%} налога.")
+    if len(ds) > 1:
+        out.append("Экспрессы пересекаются по матчам: если нога не зайдёт, проиграют все экспрессы с ней. "
+                   "В дневной лимит ставок экспрессы не входят.")
     return out
