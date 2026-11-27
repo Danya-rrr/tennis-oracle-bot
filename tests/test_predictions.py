@@ -169,6 +169,75 @@ class NamesAndMarketTests(helpers.TmpCase):
         self.assertFalse(s("Mirra Andreeva", "Erika Andreeva"))                  # сестри
         self.assertFalse(s("Anna Smith", "Anna Jones"))
 
+    def test_same_player_short_surnames(self):
+        """T-001: прізвища з 2 літер (Li, Ng, Ma) раніше відкидались як не-прізвища, і пара не збігалась."""
+        s = P.same_player
+        self.assertTrue(s("Li Y.", "Yu Li"))
+        self.assertTrue(s("Ng K.", "Kristie Ng"))
+        self.assertTrue(s("Ma C.", "Connie Ma"))
+        self.assertTrue(s("Lin F.", "Fang An Lin"))
+        self.assertTrue(s("Le T.", "Thi Le"))                                     # в'єтнамське прізвище, що збігається з часткою
+        self.assertFalse(s("Li Y.", "Kristie Ng"))
+        self.assertFalse(s("Yu Li", "Yu Wang"))
+        self.assertFalse(s("Ma C.", "Ma A."))
+        self.assertFalse(s("Yu Li", "Yu Liu"))                                    # повні імена: спільне лише 2-літерне слово
+        self.assertFalse(s("Ai Yamaguchi", "Ai Yamamoto"))
+        self.assertTrue(s("Yu Li", "Li Yu"))                                      # той самий порядок слів навпаки
+        self.assertTrue(s("Hsieh Y.", "Yu-Chieh Hsieh"))
+        self.assertFalse(s("Connie Ma", "Garcia Cid Ma."))                       # 'Ma.' — скорочення імені María (Apify)
+        self.assertTrue(s("Garcia Cid Ma.", "Maria Garcia Cid"))
+
+    def test_same_player_particles_alone_do_not_match(self):
+        """Спільна лише частка (de, el, van) — це не спільне прізвище."""
+        s = P.same_player
+        self.assertFalse(s("Noemy De Bessa", "Nina De Souza"))
+        self.assertFalse(s("Aya El Sayed", "Amira El Masry"))
+        self.assertFalse(s("Anna van Dijk", "Anouk van Berg"))
+        self.assertTrue(s("Noemy De Bessa", "De Bessa N."))
+        self.assertTrue(s("Samira De Stefano", "De Stefano S."))
+        self.assertFalse(s("Ana Clara Duarte", "Ana Paula De La Pena"))          # частка не дає «спільної першої літери»
+        self.assertTrue(s("Anna St. John", "St John A."))                         # 'St.' посеред імені — не скорочення імені
+
+    def test_merge_dups_keeps_two_matches_with_confusable_names(self):
+        a = dict(match_day="2026-01-01", p1="Yu Li", p2="Ai Yamaguchi", late="", last_ts="1", total_games="")
+        b = dict(match_day="2026-01-01", p1="Yu Liu", p2="Ai Yamamoto", late="", last_ts="2", total_games="")
+        c = dict(match_day="2026-01-01", p1="Li Y.", p2="Yamaguchi A.", late="", last_ts="3", total_games="")
+        self.assertEqual(P.merge_dups([dict(a), dict(b)])[1], 0)                  # b — інший матч
+        self.assertEqual(P.merge_dups([dict(a), dict(c)])[1], 1)                  # c — той самий матч, що a
+
+    def test_fill_results_same_surname_opponents_take_direction_from_pair(self):
+        """Рев'ю T-001: 'Wang Y.' нечітко схожа на обох Wang — переможця визначає пара, що збіглась, а не лише фаворитка."""
+        from unittest import mock
+        P.record([fake_ev(YDAY, 0.75, None, n1="Yafan Wang", n2="Xin Yu Wang")])     # фаворитка — n2
+        base = [{"tour": "W", "date": int(YDAY.strftime("%Y%m%d")), "w": "Wang Y.", "l": "Wang X.", "total": 15,
+                 "ret": False, "sets": [(6, 3), (6, 0)], "gw": 12, "gl": 3}]
+        with mock.patch.object(P, "load_matches", lambda: base):
+            rows, filled, left = P.fill_results()
+        self.assertEqual((filled, left), (1, 0))
+        r, = P.read()
+        self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("15", "0", "3-6 0-6"))
+
+    def test_same_player_letters_without_decomposition(self):
+        """T-001: ø, đ, æ, ß не розкладаються NFKD і раніше просто випадали з імені ('Sørensen' -> 'rensen')."""
+        s = P.same_player
+        self.assertTrue(s("Sørensen L.", "Louise Sorensen"))
+        self.assertTrue(s("Đorđević A.", "Ana Dordevic"))
+        self.assertTrue(s("Ærøe M.", "Maja Aeroe"))
+        self.assertTrue(s("Weiß J.", "Julia Weiss"))
+        self.assertFalse(s("Sørensen L.", "Louise Rensen"))
+
+    def test_fill_results_finds_short_surname_pair(self):
+        """T-001: у fill_results кандидати шукаються за словами прізвища — 2-літерні прізвища там теж мають бути."""
+        from unittest import mock
+        P.record([fake_ev(YDAY, 0.75, None, n1="Kristie Ng", n2="Yu Li")])
+        base = [{"tour": "W", "date": int(YDAY.strftime("%Y%m%d")), "w": "Li Y.", "l": "Ng K.", "total": 14,
+                 "ret": False, "sets": [(6, 2), (6, 4)], "gw": 12, "gl": 6}]
+        with mock.patch.object(P, "load_matches", lambda: base):
+            rows, filled, left = P.fill_results()
+        self.assertEqual((filled, left), (1, 0))
+        r, = P.read()
+        self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("14", "1", "6-2 6-4"))
+
     def test_duplicate_names_merge_into_one_row_and_result_is_found(self):
         from unittest import mock
         P.record([fake_ev(YDAY, 0.75, None, n1="Elina Nepliy", n2="Felitsata Dorofeeva-Rybas")], now=datetime.datetime(2026, 1, 1, 0, 12))
