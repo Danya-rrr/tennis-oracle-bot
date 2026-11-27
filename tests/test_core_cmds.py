@@ -261,8 +261,11 @@ class AutoTests(CoreBase):
         """T-002: кожен run-sync результатів і розкладу має стелю maxTotalChargeUsd = (старт + матч × max-results) × запас."""
         from urllib.parse import parse_qs, urlparse
         from itfbot.integrations.apify import apify_cap
-        self.assertEqual(apify_cap(400), 1.76)                                    # (0.002 + 0.004 × 400) × 1.10
-        self.assertEqual(apify_cap(100), 0.44)
+        self.assertEqual(apify_cap(400), 1.77)                                    # (0.002 + 0.004 × 400) × 1.10 = 1.762, вгору
+        self.assertEqual(apify_cap(100), 0.45)
+        for n in range(0, 1001):                                                  # рев'ю T-002: стеля не нижча за ціну запиту
+            self.assertGreaterEqual(apify_cap(n), 0.002 + 0.004 * n, n)
+        self.assertEqual(apify_cap(0), 0.01)
         open(self.path(".apify_token"), "w").write("tok")
         from unittest import mock
         with FakeNet(self.handler) as net, mock.patch("itfbot.auto.import_flashscore_cmd", lambda a: 0):   # базу класу не міняємо
@@ -271,8 +274,8 @@ class AutoTests(CoreBase):
         self.assertEqual(len(net.calls), 2)                                       # результати + розклад
         for url, _data, _h in net.calls:
             self.assertIn("run-sync-get-dataset-items", url)
-            self.assertEqual(parse_qs(urlparse(url).query)["maxTotalChargeUsd"], ["0.44"])
-        self.assertIn("(стеля запиту результатів/розкладу $0.44)", out)
+            self.assertEqual(parse_qs(urlparse(url).query)["maxTotalChargeUsd"], ["0.45"])
+        self.assertIn("(стеля запиту результатів/розкладу $0.45)", out)
 
     def test_auto_imports_results_rebuilds_model_once(self):
         open(self.path(".apify_token"), "w").write("tok")

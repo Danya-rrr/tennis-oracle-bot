@@ -1,5 +1,5 @@
 """Apify: results/schedule (tagadanar), backfill (crawlplant), fill (sports-odds-lab)."""
-import argparse, csv, datetime, json, os, re, sys, urllib.request, urllib.error, urllib.parse
+import argparse, csv, datetime, json, math, os, re, sys, urllib.request, urllib.error, urllib.parse
 from collections import defaultdict
 
 from .. import model
@@ -567,8 +567,10 @@ ITF_W = ["W15", "W25", "W35", "W50", "W75", "W100"]
 
 
 def apify_cap(max_results):
-    """Стеля витрат одного запиту run-sync (maxTotalChargeUsd), $: найдорожчий допустимий запит (max_results матчів) із запасом."""
-    return round((APIFY_START_USD + APIFY_MATCH_USD * max_results) * APIFY_CAP_MARGIN, 2)
+    """Стеля витрат одного запиту run-sync (maxTotalChargeUsd), $: найдорожчий допустимий запит (max_results матчів) із запасом.
+    Округлення вгору до цента і щонайменше $0.01: інакше при малих max_results стеля була б нижча за ціну запиту."""
+    usd = (APIFY_START_USD + APIFY_MATCH_USD * max(0, max_results)) * APIFY_CAP_MARGIN
+    return max(0.01, math.ceil(usd * 100 - 1e-9) / 100)
 
 
 def _apify_run(inp, token, max_usd):

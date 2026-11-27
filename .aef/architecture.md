@@ -70,7 +70,8 @@ Track A builds versioned models into `models/` (`model-build`), never touching m
 2. **[major]** Production availability coupled to Track A (`data.py`, `model.py` -> `expguard`, 832 LOC). Reported to Telegram, not silent.
 3. **[medium]** Journals do whole-file read-modify-write without their own lock; only cron jobs share `flock`. Manual `core`/`card`/`pos`/`pred-review` and the weekly `tar` are unserialised.
 4. **[medium]** `predictions._save` writes fixed `COLS` with `extrasaction="ignore"`: schema change silently drops columns. Excel holding the file breaks `os.replace` on Windows.
-5. **[medium, verified]** `auto`'s `_apify_run` (`integrations/apify.py:569`) has no `maxTotalChargeUsd`; spend bounded only by `--max-results` (400).
+5. **[resolved, T-002]** `auto`'s `_apify_run` (`integrations/apify.py`) now sends `maxTotalChargeUsd` = `apify_cap(--max-results)`
+   ($1.77 at 400). A cap or `maxResults` hit still imports a partial list silently (pre-existing, not addressed).
 6. **[medium]** Error text of any exception is sent to Telegram (`auto.py:28`); `_apify_run` does not mask its HTTP error body; OddsPapi key travels in the query string (masked in known paths).
 7. **[minor]** Large modules/functions: b5.py 946, oddspapi.py 869, expguard.py 832; `cli.main` 294 lines, `backtest_core_cmd` 211, `core_scan_cmd` 149.
 8. **[minor]** Silent `except OSError: pass` in oddspapi.py (118, 489, 798); non-atomic writes of schedule.json and caches; model.json and dq.json not replaced as a pair.

@@ -55,7 +55,7 @@ ODDS_LO, ODDS_HI = 1.43, 2.00             # пріоритетний кеф СА
 # $0.004 за матч. Стеля запиту maxTotalChargeUsd = (старт + матч × --max-results) × запас: ловить збій чи зміну ціни, нічого
 # не обрізає (рішення власника 28.11.2026, T-002).
 APIFY_START_USD, APIFY_MATCH_USD, APIFY_CAP_MARGIN = 0.002, 0.004, 1.10
-MULTI_SHOW = 5                           # експреси з 2 матчів (multis.py): скільки показати в консолі й у зведенні Telegram
+MULTI_SHOW = 5                            # експреси з 2 матчів (multis.py): скільки показати в консолі й у зведенні Telegram
 CORE_MIN_SHARE, CORE_MIN_SCORE, CORE_MIN_EDGE = 0.64, 60.0, 0.10
 FILL_MIN_SHARE = 0.75                     # fill (Apify, платно): лише пари, де фаворитці очікувано ≥ 75% геймів — топ-кандидати (рішення власника 25.11.2026); на відбір не впливає
 FAV_MIN_N, STALE_DAYS, DEAD_DAYS = 10, 180, 365
