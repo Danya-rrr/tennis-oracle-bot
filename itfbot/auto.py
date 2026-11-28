@@ -12,6 +12,7 @@ from .integrations.flashscore import import_flashscore_cmd
 from .integrations.telegram import tg_send
 from .journals import predictions as _pred
 from .model import ModelFrozen, build, build_or_skip
+from .util import journal_lock
 
 
 # ---------- автопошук кандидатів у розкладі ----------
@@ -121,10 +122,11 @@ def _auto_run(a):
 
 def _review_yesterday(a, notes):
     """Дописує факт у predictions.csv і друкує (з --telegram ще й надсилає) огляд учорашніх прогнозів."""
-    rows = _pred.read()
-    if not rows:
-        return
-    rows, filled, left = _pred.fill_results(rows)
+    with journal_lock(_pred.PRED_LOG):              # прочитане тут fill_results переписує: один цикл під блокуванням (T-003)
+        rows = _pred.read()
+        if not rows:
+            return
+        rows, filled, left = _pred.fill_results(rows)
     txt = _pred.review_text(rows)
     print(f"   Прогнози минулих днів: дописано результатів {filled}, ще чекають {left}.\n" + txt)
     if getattr(a, "telegram", False):

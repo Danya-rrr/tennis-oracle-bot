@@ -15,7 +15,7 @@ from ..config import CORE_LINES, HERE, MODEL_FILE
 from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord
 from ..data import load_matches
-from ..util import _LATIN, _ascii, atomic_write   # _LATIN: ø, đ, æ, ß — NFKD их не раскладывает
+from ..util import _LATIN, _ascii, atomic_write, journal_locked   # _LATIN: ø, đ, æ, ß — NFKD их не раскладывает
 
 PRED_LOG = os.path.join(HERE, "predictions.csv")
 ODDS_HIST = os.path.join(HERE, "odds_history.csv")       # кэфы открытия/закрытия всех контор (пишет fill, Apify sports-odds-lab)
@@ -148,6 +148,7 @@ def _model_id():
         return ""
 
 
+@journal_locked("PRED_LOG")
 def record(evs, now=None):
     """Дописывает или обновляет прогнозы. Прогноз фиксируется до старта: начавшийся матч (по времени расписания) не записывается
     и не обновляется; строка с результатом тоже не меняется. -> (новых, обновлённых)."""
@@ -195,6 +196,7 @@ def record(evs, now=None):
     return new, upd
 
 
+@journal_locked("PRED_LOG")
 def fill_results(rows=None, today=None):
     """Дописывает факт из базы для матчей, которые уже должны были пройти. -> (строки, сколько дописано, сколько ещё ждут)."""
     rows = read() if rows is None else rows
@@ -452,6 +454,7 @@ def metrics(done):
     return out
 
 
+@journal_locked("PRED_LOG")
 def pred_review_cmd(a):
     """pred-review: дописать факт и показать разбор за день (по умолчанию вчера)."""
     from ..integrations.telegram import tg_send

@@ -42,6 +42,7 @@ ROUND_ORDER = {"Q1": 1, "Q2": 2, "Q": 2, "Q3": 3, "Q4": 4, "ER": 5, "RR": 6, "R1
 CORE_LINES = (13.5, 14.5, 15.5, 16.5, 17.5, 18.5)
 CORE_HCP = (6.5, 7.5, 8.5, 9.5)
 CORE_LOG = os.path.join(HERE, "core_log.csv")
+JOURNAL_LOCK_TIMEOUT_S = 120.0       # скільки чекати блокування журналу (core_log/positions/predictions), поки його переписує інший процес
 CORE_RUNS = os.path.join(HERE, "core_runs.csv")      # кожен запуск по розкладу: скільки матчів знайдено / проаналізовано / відібрано
 STALE_START_S = 12 * 3600                  # розклад: матч, що мав початись понад 12 год тому, вважається застарілим (час старту ITF оцінковий, тому запас великий)
 # ---- Ролі контор (B1, 15.11.2026). Одне місце, на яке спираються oddspapi, clv, oddsbook, paper, competition ----

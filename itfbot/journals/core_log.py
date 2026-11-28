@@ -8,7 +8,7 @@ from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord, _me
 from ..data import load_matches
 from .positions import _read_pos
-from ..util import atomic_write
+from ..util import atomic_write, journal_locked
 
 
 # ---------- журнал і перевірка після матчів ----------
@@ -43,6 +43,7 @@ def _write_core_log(rows, mode="w"):
         w.writerows(rows)
 
 
+@journal_locked("CORE_LOG")
 def core_log(evs):
     """Дописує всі оцінені матчі в журнал. Якщо матч уже був у журналі з іншим кефом, рахує рух кефа від першого запису."""
     old = _read_core_log()
@@ -144,6 +145,7 @@ def _review_positions(last):
               f"результат {prof:+.2f} zł на {stake:.0f} zł ставок ({prof / stake:+.1%})" if st_ and stake else ""))
 
 
+@journal_locked("CORE_LOG")
 def core_review_cmd(a):
     """Після матчів: сам знаходить результати в базі, дописує їх у журнал і порівнює прогноз із фактом
     окремо для відібраних і відхилених матчів."""

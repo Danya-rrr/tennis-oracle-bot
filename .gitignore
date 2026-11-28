@@ -50,6 +50,9 @@ __pycache__/
 /b5_log.jsonl.lock
 /b5_raw/
 /oddspapi_usage.lock
+/predictions.csv.lock
+/positions.csv.lock
+/core_log.csv.lock
 /oddspapi_usage.json.tmp
 # контур A (стан експерименту, реєстр, імпорти; ревізія 5)
 /b5a_log.jsonl

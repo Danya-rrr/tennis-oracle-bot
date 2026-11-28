@@ -9,7 +9,7 @@ from ..core.match import _conf_txt, _core_ctx_or_exit, _core_index, _is_sel, cor
 from ..core.scoring import _ftxt
 from ..core.state import _date_shift, _dord, _me
 from ..data import load_matches
-from ..util import _ll, _surf_norm, atomic_write
+from ..util import _ll, _surf_norm, atomic_write, journal_locked
 
 
 # =====================================================================================
@@ -101,6 +101,7 @@ def _pos_name(r):
     return _mkt_name(k, r["key"] if k == "S" else float(r["key"]))
 
 
+@journal_locked("POS_FILE")
 def pos_cmd(a):
     """Записати реальну позицію: прогноз моделі фіксується зараз, результат дописується потім."""
     ctx = _core_ctx_or_exit()
@@ -178,6 +179,7 @@ def pos_cmd(a):
         print(f"   Після матчу: {_me()} pos-result {nid} --total <геймів> --margin <різниця геймів фаворитки> --set1 6-1   (або --auto, якщо результат уже в базі)")
 
 
+@journal_locked("POS_FILE")
 def pos_result_cmd(a):
     rows = _read_pos()
     if not rows:

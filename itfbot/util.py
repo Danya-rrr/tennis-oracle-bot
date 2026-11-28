@@ -1,5 +1,5 @@
 """Дрібні спільні допоміжні функції (розбір назв і дат, лінійна алгебра, log loss)."""
-import contextlib, datetime, json, math, os, re, sys, unicodedata
+import contextlib, datetime, functools, json, math, os, re, sys, unicodedata
 
 from . import config as _config
 from .config import DAY_UA
@@ -43,6 +43,41 @@ def file_lock(path, timeout=120.0):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     finally:
         fh.close()
+
+
+_JOURNAL_HELD = {}                       # абсолютний шлях журналу -> глибина вкладення в цьому процесі
+
+
+@contextlib.contextmanager
+def journal_lock(path, timeout=None):
+    """Блокування журналу (файл path + '.lock') на весь цикл «прочитати -> змінити -> переписати»: два процеси (cron і ручна
+    команда) інакше перезаписують зміни один одного. Вкладений вхід у тому ж процесі не блокує (T-003)."""
+    key = os.path.abspath(path)
+    if _JOURNAL_HELD.get(key):
+        _JOURNAL_HELD[key] += 1
+        try:
+            yield
+        finally:
+            _JOURNAL_HELD[key] -= 1
+        return
+    with file_lock(path + ".lock", _config.JOURNAL_LOCK_TIMEOUT_S if timeout is None else timeout):
+        _JOURNAL_HELD[key] = 1
+        try:
+            yield
+        finally:
+            del _JOURNAL_HELD[key]
+
+
+def journal_locked(path_name):
+    """Декоратор: уся функція під journal_lock(глобальна змінна path_name її модуля). Шлях береться під час виклику, а не імпорту:
+    тести й налаштування підміняють його після імпорту."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*a, **k):
+            with journal_lock(fn.__globals__[path_name]):
+                return fn(*a, **k)
+        return wrapper
+    return deco
 
 
 @contextlib.contextmanager
