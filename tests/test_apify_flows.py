@@ -165,6 +165,21 @@ class Fill(ApifyBase):
         r, = list(csv.DictReader(open(fs[0], encoding="utf-8")))
         self.assertEqual((r["winner_name"], r["loser_name"], r["score"]), (FAV_B, FAV_A, "6-1 6-2"))
 
+    def test_failed_run_does_not_mark_players_fresh(self):
+        """T-013: невдалий запуск не записує гравчинь у «свіжі» (інакше _fill_pick пропустив би їх на 21 день)."""
+        open(self.path(".apify_token"), "w").write("tok")
+
+        def h(url, data, headers):
+            if "/runs" in url and data is not None:
+                return {"data": {"id": "r1", "status": "FAILED", "defaultDatasetId": "d1", "usageTotalUsd": 0.01}}
+            if "datasets/d1/items" in url:
+                return []
+            raise AssertionError(url)
+        with FakeNet(h):
+            code, out, err = run_cli("fill", "Heddar H.", "--yes", "--no-build")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(self.path("data", ".sol_players.json")))
+
     def test_fill_pick_orders_by_gap_and_skips_recent(self):
         items = [{"tour": "ITF Women", "tournament": "W15 X", "status": "scheduled", "homePlayer": "Blinkova A.", "awayPlayer": "Heddar H.", "startTime": "2026-11-14T09:00:00"},
                  {"tour": "ITF Men", "tournament": "M15 X", "status": "scheduled", "homePlayer": "Blinkova A.", "awayPlayer": "Heddar H."},

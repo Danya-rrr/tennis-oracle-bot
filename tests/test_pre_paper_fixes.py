@@ -589,6 +589,12 @@ class ScanBlocksFalseMatches(TC.CoreBase):
         self.assertEqual(self.odds_calls(net), [])
         self.assertIn("без часу старту", out)
 
+    def test_card_without_start_time_makes_no_paid_request(self):
+        """T-013: без часу старту матч не зіставити — і список матчів (платний запит) не запитується зовсім."""
+        self.fixtures = [self.fx("F1", "Hind Heddar", "Anna Blinkova")]
+        out, net = self.card(self.start_iso[:10])
+        self.assertEqual([c for c in net.calls if "/fixtures" in str(c[0])], [])
+
     def test_card_with_start_time_in_date_matches_exactly(self):
         self.fixtures = [self.fx("F1", "Hind Heddar", "Anna Blinkova")]
         out, net = self.card(self.start_iso)                                                        # `--date 2026-11-14T09:00:00`

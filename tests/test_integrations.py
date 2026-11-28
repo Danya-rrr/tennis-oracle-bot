@@ -599,6 +599,21 @@ class OddsPapiFlow(OddsPapiBase):
             oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None))
         self.assertEqual(net2.calls, [])
 
+    def test_empty_fixtures_list_is_not_cached(self):
+        """T-013: порожній список матчів (збій постачальника) не закріплюється в кеші на 3 години."""
+        day = datetime.date(2026, 11, 14).toordinal()
+
+        def empty(url, *a):
+            return {"fixtures": []} if "/fixtures" in url else self.handler(url, *a)
+        args = Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None)
+        with FakeNet(empty):
+            oddspapi_prepare(day, day, args)
+        self.assertFalse(os.path.exists(oddspapi.OP_FIX_FILE))
+        with FakeNet(self.handler) as net:
+            op = oddspapi_prepare(day, day, args)
+        self.assertEqual(len([c for c in net.calls if "/fixtures" in c[0]]), 1)
+        self.assertEqual([f["id"] for f in op["fx"]], ["F1"])
+
     def test_unknown_pair_counts_nofix(self):
         from itfbot.util import _tokset
         day = datetime.date(2026, 11, 14).toordinal()

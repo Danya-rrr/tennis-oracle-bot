@@ -5,7 +5,7 @@ TZ=Europe/Warsaw сам; на Windows змінити пояс процесу н�
 """
 import contextlib, datetime, os, time, unittest
 
-from helpers import TmpCase
+from helpers import FAV_A, FAV_B, ModelCase, TmpCase, run_cli
 from netfake import FakeNet
 from itfbot import auto
 from itfbot.journals import predictions as P
@@ -122,6 +122,29 @@ class ReviewDay(TmpCase):
         txt = P.review_text(rows, day="2026-07-14", sel_only=False)
         self.assertIn("Alpha", txt)
         self.assertNotIn("Gamma", txt)
+
+
+class CardDateDay(ModelCase):
+    """card --date з часом (UTC): день матчу — за Варшавою, як у розкладі (T-013, знахідка рев'ю T-006)."""
+
+    def day_of(self, date):
+        from unittest import mock
+        from itfbot import core_cmds
+        real, seen = core_cmds.core_match, []
+
+        def spy(ctx, n1, n2, surf, day, *a, **k):
+            seen.append(day)
+            return real(ctx, n1, n2, surf, day, *a, **k)
+        with mock.patch.object(core_cmds, "core_match", spy):
+            code, out, err = run_cli("card", FAV_A, FAV_B, "--surface", "Hard", "--date", date, "--no-log")
+        self.assertEqual(code, 0, err)
+        return datetime.date.fromordinal(seen[0])
+
+    def test_late_utc_time_is_next_local_day(self):
+        with warsaw():
+            self.assertEqual(self.day_of("2026-07-14T22:30:00"), datetime.date(2026, 7, 15))
+            self.assertEqual(self.day_of("2026-07-14T21:30:00"), datetime.date(2026, 7, 14))
+            self.assertEqual(self.day_of("2026-07-14"), datetime.date(2026, 7, 14))
 
 
 class OddsPapiFallbackDay(TmpCase):

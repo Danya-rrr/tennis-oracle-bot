@@ -86,6 +86,9 @@ def card_cmd(a):
             day = datetime.date(int(a.date[:4]), int(a.date[5:7]), int(a.date[8:10])).toordinal()
         except ValueError:
             sys.exit("Дата у форматі РРРР-ММ-ДД, напр. 2026-11-13")
+        ts_d = _utc_start(a.date)
+        if ts_d is not None:                           # час у --date — UTC; день матчу — за місцевим часом, як у розкладі (T-008)
+            day = datetime.datetime.fromtimestamp(ts_d).date().toordinal()
     else:
         day = datetime.date.today().toordinal()
     surf = _surf_norm(a.surface)
@@ -108,9 +111,9 @@ def card_cmd(a):
         sys.exit(f"Обидва імені дали ту саму гравчиню в базі: {got[0][0]}. Уточни імена.")
     o12, qd = ((a.odds1, a.odds2) if (a.odds1 or a.odds2) else None), _quoted(a.lines, a.hcp, a.s1)
     if getattr(a, "oddspapi", False) and not any(k == "U" for k, _k, _o in qd):
-        op = oddspapi_prepare(day, day, a)
         ts_c = _utc_start(a.date)                      # час старту (UTC) передається в --date: 2026-11-14T09:00:00 (лише дата теж працює, але без OddsPapi)
-        if op and ts_c is None:
+        op = oddspapi_prepare(day, day, a) if ts_c is not None else None     # без часу матч не зіставити: платний запит марний
+        if ts_c is None:
             print("OddsPapi: без часу старту матч не можна однозначно зіставити; кефи не взято. Дай --date 2026-11-14T09:00:00 (UTC) і --tournament.")
         g = (oddspapi_quotes(op, _tokset(a.p1) | _tokset(got[0][0]), _tokset(a.p2) | _tokset(got[1][0]), day, ts_c,
                              match=_match_info([(got[0][0], got[1][0]), (a.p1, a.p2)], a.tournament, bool(a.qual), ts=ts_c)) if op and ts_c is not None else None)

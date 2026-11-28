@@ -36,7 +36,7 @@ def _apify_token():
 
 
 _AMBIGUOUS_RUN = ("\nЗапуск міг уже початись (і платитись): перевір console.apify.com -> Runs, перш ніж запускати знову; "
-                  "дочитати готовий запуск: backfill --run <id>")
+                  "запуск backfill дочитує backfill --run <id>")
 
 
 def _apify_call(method, path, token, body=None, params=None, timeout=120, idempotent=True):
@@ -81,7 +81,9 @@ def _cp_run(inp, token, max_usd, wait_min=240, quiet=False, actor=None):
     except OSError:
         pass
     if not quiet:
-        print(f"Запуск Apify {rid} (стеля витрат ${max_usd:.2f}). Якщо обірветься, дочитати: {_me()} backfill --run {rid}")
+        how = (f"дочитати: {_me()} backfill --run {rid}" if (actor or CP_ACTOR) == CP_ACTOR
+               else "дані запуску — у console.apify.com -> Runs (backfill --run їх не імпортує)")
+        print(f"Запуск Apify {rid} (стеля витрат ${max_usd:.2f}). Якщо обірветься, {how}")
     t0, last = _t.time(), 0
     while True:
         st = run.get("status")
@@ -489,12 +491,13 @@ def sol_fill(names, token, max_usd, years=None, quiet=False):
     print(f"   отримано матчів {len(items)}, витрачено ≈ ${usd:.2f}; кефів на тотал записано {n_odds} (odds_history.csv)"
           + (f"; статус запуску {run.get('status')}" if run.get("status") != "SUCCEEDED" else ""))
     added = (import_flashscore_cmd(argparse.Namespace(file=fn)) or 0) if conv else 0
-    c = _sol_cache()
-    today = datetime.date.today().isoformat()
-    for nm in names:
-        c[nm] = today
-    with open(SOL_CACHE, "w", encoding="utf-8") as f:
-        json.dump(c, f, ensure_ascii=False)
+    if run.get("status") == "SUCCEEDED":     # збій/обрив запуску: гравчині не «свіжі», інакше _fill_pick пропустить їх на 21 день
+        c = _sol_cache()
+        today = datetime.date.today().isoformat()
+        for nm in names:
+            c[nm] = today
+        with open(SOL_CACHE, "w", encoding="utf-8") as f:
+            json.dump(c, f, ensure_ascii=False)
     return added, usd
 
 

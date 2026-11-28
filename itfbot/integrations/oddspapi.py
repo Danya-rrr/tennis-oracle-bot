@@ -463,7 +463,7 @@ def oddspapi_prepare(day_from, day_to, a):
         with open(OP_FIX_FILE, encoding="utf-8") as f:
             c = json.load(f)
         import time as _t
-        if c.get("span") == list(span) and _t.time() - c.get("ts", 0) < 3 * 3600:
+        if c.get("span") == list(span) and _t.time() - c.get("ts", 0) < 3 * 3600 and c["fx"]:   # порожній список — не кеш
             fixtures = c["fx"]
     except (OSError, ValueError, KeyError, TypeError):
         fixtures = None
@@ -476,8 +476,9 @@ def oddspapi_prepare(day_from, day_to, a):
             fixtures = _op_list(_op_get("fixtures", sportId=OP_TENNIS, **{"from": span[0], "to": span[1]}), "fixtures")
             try:
                 import time as _t
-                with atomic_write(OP_FIX_FILE, "w", encoding="utf-8") as f:
-                    json.dump({"span": list(span), "ts": _t.time(), "fx": fixtures}, f)
+                if fixtures:                      # порожній список (збій постачальника) не закріплюємо на 3 години
+                    with atomic_write(OP_FIX_FILE, "w", encoding="utf-8") as f:
+                        json.dump({"span": list(span), "ts": _t.time(), "fx": fixtures}, f)
             except OSError as e:              # кеш: без нього наступний запуск лише повторить запит
                 print(f"⚠ Кеш матчів OddsPapi не збережено ({e})", file=sys.stderr)
     except OddsApiError as e:
