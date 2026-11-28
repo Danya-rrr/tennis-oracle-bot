@@ -50,7 +50,7 @@ def _apify_call(method, path, token, body=None, params=None, timeout=120, idempo
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            txt = redact(e.read().decode("utf-8", "ignore")[:300], token)
+            txt = redact(e.read().decode("utf-8", "ignore"), token)[:300]
             if e.code in ((429, 500, 502, 503, 504) if idempotent else (429,)) and attempt < 3:
                 import time as _t
                 _t.sleep(5 * (attempt + 1))
@@ -74,7 +74,7 @@ def _cp_run(inp, token, max_usd, wait_min=240, quiet=False, actor=None):
     run = r.get("data") or {}
     rid = run.get("id")
     if not rid:
-        sys.exit(f"Apify не повернув номер запуску: {str(r)[:200]}")
+        sys.exit(redact(f"Apify не повернув номер запуску: {r}", token)[:240])
     try:
         with open(CP_LAST_RUN, "w") as f:
             f.write(rid)
@@ -594,7 +594,7 @@ def _apify_run(inp, token, max_usd):
         with urllib.request.urlopen(req, timeout=280) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        sys.exit(redact(f"Apify відповів помилкою {e.code}: {e.read().decode('utf-8', 'ignore')[:300]}", token))
+        sys.exit(redact(f"Apify відповів помилкою {e.code}: {e.read().decode('utf-8', 'ignore')}", token)[:330])
     except urllib.error.URLError as e:
         sys.exit(redact(f"Немає зв'язку з Apify: {e.reason}", token))
     except (OSError, http.client.HTTPException, ValueError) as e:    # тайм-аут/обрив відповіді, битий JSON: SystemExit, щоб

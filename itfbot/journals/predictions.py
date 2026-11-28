@@ -15,7 +15,7 @@ from ..config import CORE_LINES, HERE, MODEL_FILE
 from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord
 from ..data import load_matches
-from ..util import _LATIN, _ascii, atomic_write, journal_locked   # _LATIN: ø, đ, æ, ß — NFKD их не раскладывает
+from ..util import _LATIN, _ascii, atomic_write, journal_lock, journal_locked   # _LATIN: ø, đ, æ, ß — NFKD их не раскладывает
 
 PRED_LOG = os.path.join(HERE, "predictions.csv")
 ODDS_HIST = os.path.join(HERE, "odds_history.csv")       # кэфы открытия/закрытия всех контор (пишет fill, Apify sports-odds-lab)
@@ -463,15 +463,15 @@ def metrics(done):
     return out
 
 
-@journal_locked("PRED_LOG")
 def pred_review_cmd(a):
     """pred-review: дописать факт и показать разбор за день (по умолчанию вчера)."""
     from ..integrations.telegram import tg_send
-    rows = read()
-    if not rows:
-        print(f"Журнал {os.path.basename(PRED_LOG)} пуст: его ведёт auto (и core) при каждом запуске.")
-        return
-    rows, filled, left = fill_results(rows)
+    with journal_lock(PRED_LOG):                # только чтение + дописывание; Telegram (может ждать минутами) — без блокировки
+        rows = read()
+        if not rows:
+            print(f"Журнал {os.path.basename(PRED_LOG)} пуст: его ведёт auto (и core) при каждом запуске.")
+            return
+        rows, filled, left = fill_results(rows)
     print(f"Результатов дописано: {filled}; ещё ждут: {left} (результаты попадают в базу через auto).")
     txt = review_text(rows, getattr(a, "day", None), sel_only=not getattr(a, "all", False))
     print(txt)

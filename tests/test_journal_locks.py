@@ -1,6 +1,6 @@
 """T-003: журнали (predictions.csv, positions.csv, core_log.csv) переписуються під блокуванням файлу: cron і ручна команда
 не затирають зміни одне одного."""
-import os, subprocess, sys, textwrap, time, unittest
+import argparse, os, subprocess, sys, textwrap, time, unittest
 from unittest import mock
 
 from helpers import TmpCase
@@ -28,6 +28,22 @@ class LockWiring(TmpCase):
         self.blocked(core_log.CORE_LOG, lambda: core_log.core_log([]))
         self.blocked(core_log.CORE_LOG, lambda: core_log.core_review_cmd(None))
 
+    def test_pred_review_sends_telegram_without_holding_the_lock(self):
+        from itfbot.integrations import telegram
+        seen = []
+
+        def fake_send(txt):
+            with util.file_lock(P.PRED_LOG + ".lock", 0.2):                   # інший процес міг би взяти журнал
+                seen.append(txt)
+            return True, "ok"
+        with open(P.PRED_LOG, "w", encoding="utf-8") as f:
+            f.write(",".join(P.COLS) + "\n" + ",".join(["2030-01-01", "", "", "", "", "Anna Alpha", "Bella Beta"]
+                                                     + [""] * (len(P.COLS) - 7)) + "\n")
+        from unittest import mock
+        with mock.patch.object(telegram, "tg_send", fake_send):
+            P.pred_review_cmd(argparse.Namespace(telegram=True, day="2029-12-31", all=True))
+        self.assertEqual(len(seen), 1)
+
     def test_nested_use_in_one_process_does_not_deadlock(self):
         with mock.patch.object(config, "JOURNAL_LOCK_TIMEOUT_S", 0.2):
             with util.journal_lock(P.PRED_LOG):
@@ -49,6 +65,7 @@ WRITER = textwrap.dedent('''
     sys.path.insert(0, sys.argv[1])
     from itfbot.journals import predictions as P
     P.PRED_LOG, base, n, go = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+    open(go + str(base), "w").close()          # готовий: пакет імпортовано
     while not os.path.exists(go):
         time.sleep(0.01)
     d0 = datetime.date(2030, 1, 1).toordinal()
@@ -68,7 +85,9 @@ class ConcurrentWriters(TmpCase):
             f.write(WRITER)
         procs = [subprocess.Popen([sys.executable, script, ROOT, P.PRED_LOG, str(base), str(n), go],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) for base in (0, 1000)]
-        time.sleep(1.0)                                   # обидва процеси імпортували пакет і чекають сигналу
+        t0 = time.time()                                  # чекаємо, поки обидва процеси імпортують пакет, і стартуємо разом
+        while not all(os.path.exists(go + str(b)) for b in (0, 1000)) and time.time() - t0 < 120:
+            time.sleep(0.05)
         open(go, "w").close()
         for p in procs:
             out, err = p.communicate(timeout=180)

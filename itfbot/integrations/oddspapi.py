@@ -307,7 +307,7 @@ def _op_get(path, **params):
                     raw = r.read().decode("utf-8", "replace")
                 outcome = "ok"
             except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", "replace")[:200].replace(key, "***")
+                body = e.read().decode("utf-8", "replace").replace(key, "***")[:200]
                 limit_hit = "REQUEST_LIMIT_EXCEEDED" in body
                 outcome = "limit" if limit_hit else "error"
                 if limit_hit:

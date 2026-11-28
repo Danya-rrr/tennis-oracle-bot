@@ -132,6 +132,25 @@ class CoreScanTests(CoreBase):
         p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
         self.assertNotEqual(run_cli("core", p, "--odds", self.path("nope.csv"))[0], 0)
 
+    def test_busy_journals_do_not_stop_the_telegram_report(self):
+        """Журнали довго тримає інша команда (LockTimeout): прогнози все одно йдуть у Telegram, попередження в консолі."""
+        from unittest import mock
+        from itfbot import config
+        from itfbot.journals import core_log as core_log_mod
+        from itfbot.journals import predictions as P
+        from itfbot.util import file_lock
+        p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        with mock.patch.object(config, "JOURNAL_LOCK_TIMEOUT_S", 0.2), file_lock(P.PRED_LOG + ".lock"), \
+                file_lock(core_log_mod.CORE_LOG + ".lock"), FakeNet(lambda *a: {"ok": True}) as net:
+            code, out, err = run_cli("core", p, "--min-share", "0.5", "--min-score", "0", "--telegram")
+        self.assertEqual(code, 0, err)
+        self.assertIn("predictions.csv не записано", out)
+        self.assertIn("core_log.csv не записано", out)
+        self.assertEqual(len(net.calls), 2)
+        self.assertFalse(os.path.exists(P.PRED_LOG))
+
     def test_telegram_flag_sends_summary_and_survives_failure(self):
         p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
         open(self.path(".telegram_token"), "w").write("1:T")

@@ -12,7 +12,7 @@ from .integrations.flashscore import import_flashscore_cmd
 from .integrations.telegram import tg_send
 from .journals import predictions as _pred
 from .model import ModelFrozen, build, build_or_skip
-from .util import atomic_write, journal_lock
+from .util import atomic_write, journal_lock, redact
 
 
 # ---------- автопошук кандидатів у розкладі ----------
@@ -22,11 +22,11 @@ def auto_cmd(a):
         _auto_run(a)
     except SystemExit as e:
         if getattr(a, "telegram", False) and e.code not in (0, None):
-            tg_send("ITF bot: ежедневный запуск остановился.\n" + str(e.code)[:600])        # тексты для чата — на русском (24.11.2026)
-        raise
+            tg_send("ITF bot: ежедневный запуск остановился.\n" + redact(e.code)[:600])     # тексты для чата — на русском (24.11.2026)
+        raise                                                                            # redact до обрезки: обрезанный ключ не узнать
     except Exception as e:
         if getattr(a, "telegram", False):
-            tg_send(f"ITF bot: ежедневный запуск упал с ошибкой {type(e).__name__}: {str(e)[:400]}")
+            tg_send(f"ITF bot: ежедневный запуск упал с ошибкой {type(e).__name__}: {redact(e)[:400]}")
         raise
 
 
@@ -197,7 +197,10 @@ def oddspapi_schedule(days):
             continue
         p1, p2 = str(O._op_fx(f, "participant1Name") or ""), str(O._op_fx(f, "participant2Name") or "")
         ts = O._op_ts(f)              # день — за місцевим часом (Варшава), як у _item_when; _op_day дає день за UTC (T-008)
-        day = datetime.datetime.fromtimestamp(ts).date().toordinal() if ts is not None else None
+        try:
+            day = datetime.datetime.fromtimestamp(ts).date().toordinal() if ts is not None else None
+        except (OverflowError, OSError, ValueError):     # битий startTime: пропустити матч, а не весь розклад
+            day = None
         if not p1 or not p2 or "/" in p1 or "/" in p2 or day is None or ts is None or not d0 <= day <= d1:
             continue
         tn = str(O._op_fx(f, "tournamentName") or "")

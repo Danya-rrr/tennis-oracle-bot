@@ -19,7 +19,7 @@ from .journals.core_log import core_log
 from .journals import predictions as _pred
 from . import calibration as _cal
 from .journals.positions import DAY_CAP_PCT
-from .util import _fnum, _item_when, _surf_norm, _tokset, _truthy, load_items
+from .util import LockTimeout, _fnum, _item_when, _surf_norm, _tokset, _truthy, load_items
 from . import books as _books
 
 
@@ -310,14 +310,21 @@ def core_scan_cmd(a):
         for e in out[:getattr(a, "show_unknown", 10)]:
             print(f"  {e['meta']['when']} | {e['n1']} — {e['n2']} | " + "; ".join(_ftxt(fl) for fl in e["excl"]))
     if not getattr(a, "no_log", False) and evs:
-        core_log(evs)
+        try:
+            core_log(evs)
+        except LockTimeout as e:                   # журнал довго тримає інша команда: прогнози все одно мають дійти в Telegram
+            print(f"⚠ {os.path.basename(CORE_LOG)} не записано: {e}")
         new = not os.path.exists(CORE_RUNS)
         with open(CORE_RUNS, "a", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             if new:
                 w.writerow(["run_ts", "found", "analyzed", "selected"])
             w.writerow([datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), st["усього"], len(evs), sum(1 for e in evs if _is_sel(e["verdict"]))])
-        n_new, n_upd = _pred.record(evs)
+        try:
+            n_new, n_upd = _pred.record(evs)
+        except LockTimeout as e:
+            n_new = n_upd = 0
+            print(f"⚠ {os.path.basename(_pred.PRED_LOG)} не записано: {e}")
         print(f"\nУ журнал {os.path.basename(CORE_LOG)} записано {len(evs)} матчів (відібрані й відхилені); прогнози в "
               f"{os.path.basename(_pred.PRED_LOG)}: нових {n_new}, оновлено {n_upd}. Після матчів: {_me()} pred-review")
     print("Оцінка 0–100 показує відповідність гіпотезі, а не ймовірність. Ставка має сенс, лише коли кеф контори після податку вищий за чесний.")

@@ -162,9 +162,11 @@ class OddsPapiFallbackDay(TmpCase):
                         "categoryName": "ITF Women", "tournamentName": "Cancun", "startTime": when.strftime("%Y-%m-%dT%H:%M:%S.000Z")}
             calls = []
 
+            bad = dict(fx("Broken", late), startTime=1e20)                                 # битий час: пропустити лише його
+
             def h(url, *a):
                 calls.append(url)
-                return {"fixtures": [fx("Night", late), fx("Later", after)]}
+                return {"fixtures": [fx("Night", late), fx("Later", after), bad]}
             with FakeNet(h):
                 items = auto.oddspapi_schedule(["tomorrow"])
             self.assertEqual([(i["homePlayer"], i["date"]) for i in items], [("Night A", tomorrow.isoformat())])

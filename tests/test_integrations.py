@@ -161,6 +161,23 @@ class SecretRedaction(TmpCase):
         self.assertNotIn(self.OP, out)
         self.assertNotIn(self.APIFY, out)
 
+    def test_secret_cut_by_truncation_is_still_masked(self):
+        """Обрізання до маскування лишило б у тексті початок ключа: спершу redact, потім обрізка."""
+        from unittest import mock
+        from itfbot import auto
+        long_err = "x" * 393 + self.OP                                   # ключ перетинає межу 400 символів
+        with FakeNet(lambda *a: {"ok": True}) as net, \
+                mock.patch.object(auto, "_auto_run", side_effect=RuntimeError(long_err)):
+            with self.assertRaises(RuntimeError):
+                auto.auto_cmd(Args(telegram=True))
+        self.assertNotIn("op-key", self.sent(net))                        # без фрагмента ключа
+
+        def h(url, *a):
+            raise http_error(url, 400, "y" * 292 + self.APIFY)           # обрізка на 300 — посеред ключа
+        with FakeNet(h), self.assertRaises(SystemExit) as cm:
+            apify._apify_run({}, self.APIFY, 1.0)
+        self.assertNotIn("apify_ap", str(cm.exception))
+
     def test_apify_run_http_error_body_is_masked(self):
         def h(url, *a):
             raise http_error(url, 400, f'{{"error": "invalid token {self.APIFY}"}}')
