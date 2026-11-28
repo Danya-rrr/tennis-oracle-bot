@@ -9,7 +9,7 @@ from ..core.state import NoCore, _dstr, _me
 from ..data import load_matches
 from .flashscore import _FS_LAST, _fs_index, _fs_resolve, import_flashscore_cmd
 from ..model import build, build_or_skip, load_model
-from ..util import _ascii, _days, _item_when, _surf_norm, _truthy, load_items
+from ..util import _ascii, _days, _item_when, _surf_norm, _truthy, load_items, redact
 
 
 # ---------- поповнення бази: результати в колонках Sackmann (Apify crawlplant/tennis-match-dataset) ----------
@@ -44,7 +44,7 @@ def _apify_call(method, path, token, body=None, params=None, timeout=120):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            txt = e.read().decode("utf-8", "ignore")[:300].replace(token, "***")
+            txt = redact(e.read().decode("utf-8", "ignore")[:300], token)
             if e.code in (429, 500, 502, 503, 504) and attempt < 3:
                 import time as _t
                 _t.sleep(5 * (attempt + 1))
@@ -582,6 +582,6 @@ def _apify_run(inp, token, max_usd):
         with urllib.request.urlopen(req, timeout=280) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        sys.exit(f"Apify відповів помилкою {e.code}: {e.read().decode('utf-8', 'ignore')[:300]}")
+        sys.exit(redact(f"Apify відповів помилкою {e.code}: {e.read().decode('utf-8', 'ignore')[:300]}", token))
     except urllib.error.URLError as e:
-        sys.exit(f"Немає зв'язку з Apify: {e.reason}")
+        sys.exit(redact(f"Немає зв'язку з Apify: {e.reason}", token))

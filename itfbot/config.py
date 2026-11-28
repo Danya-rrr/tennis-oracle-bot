@@ -6,6 +6,8 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(HERE, "data")
 MODEL_FILE = os.path.join(HERE, "model.json")
 DQ_FILE = os.path.join(HERE, "dq.json")                # покриття бази й історії гравчинь (Data-Aware Engine); будує build
+# Секрети, які маскуються в тексті для Telegram і в повідомленнях про помилки (util.redact): змінна оточення та файл у HERE.
+SECRET_SOURCES = (("APIFY_TOKEN", ".apify_token"), ("ODDSPAPI_KEY", ".oddspapi_key"), ("TELEGRAM_TOKEN", ".telegram_token"))
 ALIASES_FILE = os.path.join(HERE, "aliases.csv")
 
 SOURCES = {

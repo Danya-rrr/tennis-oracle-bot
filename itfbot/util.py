@@ -1,6 +1,7 @@
 """Дрібні спільні допоміжні функції (розбір назв і дат, лінійна алгебра, log loss)."""
 import contextlib, datetime, json, math, os, re, sys, unicodedata
 
+from . import config as _config
 from .config import DAY_UA
 
 
@@ -139,6 +140,51 @@ def _solve(A, y):
                     for k in range(c, n + 1):
                         M[r][k] -= f * M[c][k]
     return [M[i][n] / M[i][i] for i in range(n)]
+
+
+# ---------- маскування секретів у тексті (T-005) ----------
+_SECRET_RES = (
+    (re.compile(r"(?i)\b(api_?key|access_token|token|key)=[^&\s'\"]+"), r"\1=***"),    # ключ у рядку запиту URL
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer ***"),
+    (re.compile(r"\bbot\d{5,}:[A-Za-z0-9_-]{20,}"), "bot***"),                           # токен бота Telegram в URL
+    (re.compile(r"\bapify_api_[A-Za-z0-9]{10,}"), "apify_api_***"),
+)
+
+
+def decode_secret(raw):
+    """Вміст файлу ключа (bytes) -> рядок. Файл, створений у Windows, буває UTF-16 (PowerShell `>`) або UTF-8 з BOM: службові байти
+    псують ключ. Пробіли, переноси й лапки прибираються."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        t = raw.decode("utf-16", "replace")
+    else:
+        t = raw.decode("utf-8-sig", "replace")
+    return "".join(t.split()).strip("\"'")
+
+
+def _known_secrets():
+    """Значення секретів з SECRET_SOURCES (змінна оточення або файл у HERE); короткі (< 8 символів) не беремо: замаскують звичайний текст."""
+    out = set()
+    for env, fname in _config.SECRET_SOURCES:
+        vals = [os.environ.get(env, "").strip()]
+        try:
+            with open(os.path.join(_config.HERE, fname), "rb") as f:
+                vals.append(decode_secret(f.read()))
+        except OSError:
+            pass                                     # файлу немає: секрет не налаштований, маскувати нічого
+        out.update(v for v in vals if len(v) >= 8)
+    return out
+
+
+def redact(text, *extra):
+    """Текст без секретів: відомі значення токенів (SECRET_SOURCES і extra) -> '***', плюс типові форми ключів у URL і заголовках.
+    Для всього, що йде в Telegram або в повідомлення про помилку з тілом відповіді сервісу."""
+    s = str(text)
+    secrets = _known_secrets() | {str(v).strip() for v in extra if v and str(v).strip()}     # extra: явно передані, будь-якої довжини
+    for v in sorted(secrets, key=len, reverse=True):
+        s = s.replace(v, "***")
+    for rx, rep in _SECRET_RES:
+        s = rx.sub(rep, s)
+    return s
 
 
 # ---------- імпорт результатів зі скрапера Flashscore (Apify) ----------

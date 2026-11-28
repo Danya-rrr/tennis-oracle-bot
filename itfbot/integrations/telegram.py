@@ -6,6 +6,7 @@ from .. import calibration as _cal
 from .. import multis as _multis
 from ..core.match import _db_gaps
 from ..core.state import _dstr, _me
+from ..util import redact
 
 
 # ---------- Telegram: отчёт ежедневного отбора и сообщение о сбое ----------
@@ -39,6 +40,7 @@ def tg_send(text):
     if not tok or not chat:
         return False, (f"Telegram не настроен: положи токен бота в {TG_TOKEN_FILE}, а номер чата в {TG_CHAT_FILE} "
                        f"(проверка: {_me()} tg-test)")
+    text = redact(text, tok)                     # текст ошибок может нести токены и ключи из URL (T-005)
     parts, cur = [], ""
     for ln in text.split("\n"):
         while len(ln) > 3800:
@@ -69,9 +71,9 @@ def tg_send(text):
                 time.sleep(min(max(wait, 1), 60))
                 _tg_call(tok, "sendMessage", prm)
     except urllib.error.HTTPError as e:
-        return False, f"Telegram ответил ошибкой {e.code}: {e.read().decode('utf-8', 'ignore')[:200]}"
+        return False, redact(f"Telegram ответил ошибкой {e.code}: {e.read().decode('utf-8', 'ignore')[:200]}", tok)
     except Exception as e:                       # сеть, тайм-аут: отчёт в консоли уже есть, запуск не должен падать из-за Telegram
-        return False, f"Нет связи с Telegram: {e}"
+        return False, redact(f"Нет связи с Telegram: {e}", tok)
     return True, f"отправлено в Telegram (сообщений: {len(parts)})"
 
 

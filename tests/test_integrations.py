@@ -108,6 +108,69 @@ class TelegramTests(TmpCase):
         self.assertIn("✘", out)
 
 
+class SecretRedaction(TmpCase):
+    """T-005: токени й ключі не потрапляють у Telegram і в повідомлення про помилки, навіть коли їх містить текст винятку."""
+    TG, APIFY, OP = "111:TGSECRETTOKEN", "apify_api_FILESECRET01", "op-key-0123456789"
+
+    def setUp(self):
+        super().setUp()
+        for k in ("TELEGRAM_TOKEN", "TELEGRAM_CHAT", "APIFY_TOKEN", "ODDSPAPI_KEY"):
+            os.environ.pop(k, None)
+        open(telegram.TG_TOKEN_FILE, "w").write(self.TG + "\n")
+        open(telegram.TG_CHAT_FILE, "w").write("42\n")
+        open(apify.TOKEN_FILE, "w").write(self.APIFY + "\n")
+        with open(oddspapi.OP_KEY_FILE, "wb") as f:                 # як із PowerShell `>`: UTF-16 з BOM
+            f.write((self.OP + "\r\n").encode("utf-16"))
+
+    def sent(self, net):
+        import urllib.parse
+        return "\n".join(urllib.parse.parse_qs(d.decode())["text"][0] for _, d, _ in net.calls)
+
+    def test_redact_masks_known_values_and_url_forms(self):
+        from itfbot.util import redact
+        s = redact(f"a {self.APIFY} b {self.OP} c https://api.telegram.org/bot{self.TG}/x "
+                   "GET /v4/odds?apiKey=zz9&fixtureId=1 Authorization: Bearer abc.def x NEWVALUE", "NEWVALUE")
+        for secret in (self.APIFY, self.OP, "TGSECRET", "zz9", "abc.def", "NEWVALUE"):
+            self.assertNotIn(secret, s)
+        self.assertIn("fixtureId=1", s)
+
+    def test_redact_keeps_ordinary_text(self):
+        from itfbot.util import redact
+        text = "Менше 16.5 — кеф 1.95, P 61 %; monkey=3, key point, бот W25 Bucha"
+        self.assertEqual(redact(text), text)
+
+    def test_tg_send_masks_secrets_in_message(self):
+        with FakeNet(lambda *a: {"ok": True}) as net:
+            ok, _ = tg_send(f"Ошибка: GET https://x/v4/odds?apiKey={self.OP} токен {self.APIFY}")
+        self.assertTrue(ok)
+        out = self.sent(net)
+        self.assertNotIn(self.OP, out)
+        self.assertNotIn(self.APIFY, out)
+        self.assertIn("Ошибка", out)
+
+    def test_auto_crash_message_is_masked(self):
+        from unittest import mock
+        from itfbot import auto
+        a = Args(telegram=True)
+        with FakeNet(lambda *a: {"ok": True}) as net, \
+                mock.patch.object(auto, "_auto_run", side_effect=RuntimeError(f"bad url ?apiKey={self.OP}&x=1 {self.APIFY}")):
+            with self.assertRaises(RuntimeError):
+                auto.auto_cmd(a)
+        out = self.sent(net)
+        self.assertIn("RuntimeError", out)
+        self.assertNotIn(self.OP, out)
+        self.assertNotIn(self.APIFY, out)
+
+    def test_apify_run_http_error_body_is_masked(self):
+        def h(url, *a):
+            raise http_error(url, 400, f'{{"error": "invalid token {self.APIFY}"}}')
+        with FakeNet(h):
+            with self.assertRaises(SystemExit) as cm:
+                apify._apify_run({}, self.APIFY, 1.0)
+        self.assertIn("400", str(cm.exception))
+        self.assertNotIn(self.APIFY, str(cm.exception))
+
+
 class ApifyTests(TmpCase):
     def setUp(self):
         super().setUp()

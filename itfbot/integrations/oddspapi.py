@@ -11,6 +11,7 @@ from ..core.state import _dstr
 from ..scope import classify_draw
 from .telegram import tg_send
 from ..util import _surf_norm, _tokset
+from ..util import decode_secret as _op_decode_key
 
 
 # ---------- OddsPapi: кефи букмекера для кандидатів ----------
@@ -57,15 +58,6 @@ def decision_books(raw):
         elif b != DECISION_BOOK:
             notes.append(f"{b}: не є книгою рішення ({DECISION_BOOK}); запасних контор немає")
     return ([DECISION_BOOK] if DECISION_BOOK in want else []), notes
-
-
-def _op_decode_key(raw):
-    """Файл ключа, створений у Windows, буває UTF-16 (PowerShell `>`) або UTF-8 з BOM: службові байти псують ключ. Пробіли, переноси й лапки прибираються."""
-    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        t = raw.decode("utf-16", "replace")
-    else:
-        t = raw.decode("utf-8-sig", "replace")
-    return "".join(t.split()).strip("\"'")
 
 
 def _op_key():
