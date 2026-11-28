@@ -10,7 +10,7 @@ from ..core.match import _core_index, core_ctx, core_match
 from ..core.state import _dstr
 from ..scope import classify_draw
 from .telegram import tg_send
-from ..util import _surf_norm, _tokset
+from ..util import _surf_norm, _tokset, atomic_write
 from ..util import decode_secret as _op_decode_key
 
 
@@ -107,8 +107,8 @@ def _op_usage(add=0, day=False):
         d = {k: v for k, v in d.items() if not k.startswith("d:") or k[2:9] == mon}
         try:
             _usage_save(d)
-        except OSError:
-            pass
+        except OSError as e:                  # запит уже зроблено; без запису лічильник занижений — про це треба знати
+            print(f"⚠ Лічильник запитів OddsPapi не збережено ({e}): квота за місяць може бути занижена", file=sys.stderr)
     return d.get(dk if day else mon, 0)
 
 
@@ -414,7 +414,7 @@ def _op_markets():
     if not cat:
         cat = _op_list(_op_get("markets", sportId=OP_TENNIS), "markets")
         if cat:
-            with open(OP_MARKETS_FILE, "w", encoding="utf-8") as f:
+            with atomic_write(OP_MARKETS_FILE, "w", encoding="utf-8") as f:
                 json.dump(cat, f)
     return _op_market_map(cat)
 
@@ -476,10 +476,10 @@ def oddspapi_prepare(day_from, day_to, a):
             fixtures = _op_list(_op_get("fixtures", sportId=OP_TENNIS, **{"from": span[0], "to": span[1]}), "fixtures")
             try:
                 import time as _t
-                with open(OP_FIX_FILE, "w", encoding="utf-8") as f:
+                with atomic_write(OP_FIX_FILE, "w", encoding="utf-8") as f:
                     json.dump({"span": list(span), "ts": _t.time(), "fx": fixtures}, f)
-            except OSError:
-                pass
+            except OSError as e:              # кеш: без нього наступний запуск лише повторить запит
+                print(f"⚠ Кеш матчів OddsPapi не збережено ({e})", file=sys.stderr)
     except OddsApiError as e:
         print(f"⚠ OddsPapi: {e}. Продовжую без кефів.")
         return None
@@ -785,10 +785,10 @@ def _op_watch_save(new=None, d=None):
     today = datetime.date.today().toordinal()
     d = {k: v for k, v in d.items() if v.get("day", today) >= today - 1}
     try:
-        with open(OP_WATCH_FILE, "w", encoding="utf-8") as f:
+        with atomic_write(OP_WATCH_FILE, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
-    except OSError:
-        pass
+    except OSError as e:                      # без списку recheck не перевірить ці сигнали
+        print(f"⚠ Список матчів для recheck не збережено ({e})", file=sys.stderr)
 
 
 def recheck_cmd(a):

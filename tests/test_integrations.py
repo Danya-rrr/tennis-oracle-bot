@@ -284,6 +284,30 @@ class OddsPapiBase(TmpCase):
         open(oddspapi.OP_KEY_FILE, "w").write("SECRETKEY\n")
 
 
+class OddsPapiStateFiles(OddsPapiBase):
+    """Стан OddsPapi (лічильник, кеш, список recheck): збій запису видно в stderr, а файл не лишається обрізаним."""
+
+    def test_usage_save_failure_is_reported(self):
+        import contextlib, io
+        from unittest import mock
+        err = io.StringIO()
+        with mock.patch.object(oddspapi, "_usage_save", side_effect=PermissionError("locked")), contextlib.redirect_stderr(err):
+            self.assertEqual(oddspapi._op_usage(add=1), 1)
+        self.assertIn("Лічильник запитів OddsPapi не збережено", err.getvalue())
+
+    def test_watch_save_failure_is_reported_and_old_file_kept(self):
+        import contextlib, io
+        from unittest import mock
+        oddspapi._op_watch_save(d={"1": {"fid": "1", "day": datetime.date.today().toordinal()}})
+        before = open(oddspapi.OP_WATCH_FILE, encoding="utf-8").read()
+        err = io.StringIO()
+        with mock.patch("json.dump", side_effect=OSError("disk full")), contextlib.redirect_stderr(err):
+            oddspapi._op_watch_save(d={"2": {"fid": "2", "day": datetime.date.today().toordinal()}})
+        self.assertIn("recheck не збережено", err.getvalue())
+        self.assertEqual(open(oddspapi.OP_WATCH_FILE, encoding="utf-8").read(), before)
+        self.assertFalse(os.path.exists(oddspapi.OP_WATCH_FILE + ".tmp"))
+
+
 class OddsPapiClient(OddsPapiBase):
     def test_no_key(self):
         os.remove(oddspapi.OP_KEY_FILE)

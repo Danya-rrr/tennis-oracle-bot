@@ -12,7 +12,7 @@ from .integrations.flashscore import import_flashscore_cmd
 from .integrations.telegram import tg_send
 from .journals import predictions as _pred
 from .model import ModelFrozen, build, build_or_skip
-from .util import journal_lock
+from .util import atomic_write, journal_lock
 
 
 # ---------- автопошук кандидатів у розкладі ----------
@@ -81,7 +81,7 @@ def _auto_run(a):
                 raise SystemExit(f"Розкладу немає. Apify: {str(e.code)[:300]}\nOddsPapi: {e2.code}")
     else:
         sch = oddspapi_schedule(a.days)
-    with open(os.path.join(HERE, "schedule.json"), "w", encoding="utf-8") as f:
+    with atomic_write(os.path.join(HERE, "schedule.json"), "w", encoding="utf-8") as f:     # обірваний запис не лишає битого розкладу
         json.dump(sch, f, ensure_ascii=False)
     a.items = sch
     if getattr(a, "fill_usd", 0) and a.fill_usd > 0 and not token:      # вечір: розклад з OddsPapi, а Apify потрібен лише для fill
