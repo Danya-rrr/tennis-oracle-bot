@@ -1,5 +1,5 @@
 """Apify: results/schedule (tagadanar), backfill (crawlplant), fill (sports-odds-lab)."""
-import argparse, csv, datetime, json, math, os, re, sys, urllib.request, urllib.error, urllib.parse
+import argparse, csv, datetime, http.client, json, math, os, re, sys, urllib.request, urllib.error, urllib.parse
 from collections import defaultdict
 
 from .. import model
@@ -35,7 +35,13 @@ def _apify_token():
     return token
 
 
-def _apify_call(method, path, token, body=None, params=None, timeout=120):
+_AMBIGUOUS_RUN = ("\nЗапуск міг уже початись (і платитись): перевір console.apify.com -> Runs, перш ніж запускати знову; "
+                  "дочитати готовий запуск: backfill --run <id>")
+
+
+def _apify_call(method, path, token, body=None, params=None, timeout=120, idempotent=True):
+    """idempotent=False (запуск платного актора): повтор лише тоді, коли запит точно не виконано (429, немає з'єднання).
+    Після 5xx чи обриву відповіді запуск міг уже початись: повтор запустив би ще один платний запуск."""
     url = APIFY_BASE + "/" + path + ("?" + urllib.parse.urlencode(params) if params else "")
     req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, method=method,
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
@@ -45,12 +51,15 @@ def _apify_call(method, path, token, body=None, params=None, timeout=120):
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             txt = redact(e.read().decode("utf-8", "ignore")[:300], token)
-            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+            if e.code in ((429, 500, 502, 503, 504) if idempotent else (429,)) and attempt < 3:
                 import time as _t
                 _t.sleep(5 * (attempt + 1))
                 continue
-            sys.exit(f"Apify відповів помилкою {e.code}: {txt}")
-        except (urllib.error.URLError, OSError) as e:
+            sys.exit(f"Apify відповів помилкою {e.code}: {txt}" + (_AMBIGUOUS_RUN if not idempotent and e.code >= 500 else ""))
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
+            sent = not isinstance(e, urllib.error.URLError)      # URLError — збій до відповіді (з'єднання, надсилання запиту)
+            if not idempotent and sent:
+                sys.exit(redact(f"Немає відповіді від Apify: {e}", token) + _AMBIGUOUS_RUN)
             if attempt < 3:
                 import time as _t
                 _t.sleep(5 * (attempt + 1))
@@ -61,7 +70,7 @@ def _apify_call(method, path, token, body=None, params=None, timeout=120):
 def _cp_run(inp, token, max_usd, wait_min=240, quiet=False, actor=None):
     """Запускає актор асинхронно зі стелею витрат і чекає завершення. -> дані запуску (status, defaultDatasetId, usageTotalUsd)."""
     import time as _t
-    r = _apify_call("POST", f"acts/{actor or CP_ACTOR}/runs", token, inp, {"maxTotalChargeUsd": f"{max_usd:.2f}"})
+    r = _apify_call("POST", f"acts/{actor or CP_ACTOR}/runs", token, inp, {"maxTotalChargeUsd": f"{max_usd:.2f}"}, idempotent=False)
     run = r.get("data") or {}
     rid = run.get("id")
     if not rid:
@@ -585,3 +594,5 @@ def _apify_run(inp, token, max_usd):
         sys.exit(redact(f"Apify відповів помилкою {e.code}: {e.read().decode('utf-8', 'ignore')[:300]}", token))
     except urllib.error.URLError as e:
         sys.exit(redact(f"Немає зв'язку з Apify: {e.reason}", token))
+    except (OSError, http.client.HTTPException, ValueError) as e:    # тайм-аут/обрив відповіді, битий JSON: SystemExit, щоб
+        sys.exit(redact(f"Apify не дав відповіді: {type(e).__name__}: {e}", token))   # auto перейшов на запасний шлях

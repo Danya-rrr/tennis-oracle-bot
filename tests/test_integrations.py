@@ -171,6 +171,56 @@ class SecretRedaction(TmpCase):
         self.assertNotIn(self.APIFY, str(cm.exception))
 
 
+class ApifyFailureModes(TmpCase):
+    """T-013: обрив відповіді не валить auto (SystemExit -> запасний шлях); платний запуск актора не повторюється наосліп."""
+
+    def test_run_sync_response_timeout_becomes_system_exit(self):
+        import http.client
+        for exc in (TimeoutError("timed out"), ConnectionResetError("reset"), http.client.IncompleteRead(b"x")):
+            def h(url, *a, exc=exc):
+                raise exc
+            with FakeNet(h), self.assertRaises(SystemExit) as cm:
+                apify._apify_run({}, "TOK", 1.0)
+            self.assertIn("Apify не дав відповіді", str(cm.exception))
+        with FakeNet(lambda *a: b"not json"), self.assertRaises(SystemExit):
+            apify._apify_run({}, "TOK", 1.0)
+
+    def test_run_start_not_retried_after_ambiguous_failure(self):
+        for err in (lambda url: http_error(url, 502, "bad gateway"), lambda url: TimeoutError("timed out")):
+            def h(url, *a, err=err):
+                raise err(url)
+            with FakeNet(h) as net, self.assertRaises(SystemExit) as cm:
+                apify._cp_run({}, "TOK", 1.0, quiet=True)
+            self.assertEqual(len(net.calls), 1)
+            self.assertIn("Запуск міг уже початись", str(cm.exception))
+
+    def test_run_start_retried_when_request_surely_not_executed(self):
+        n = {"i": 0}
+
+        def h(url, *a):
+            n["i"] += 1
+            if n["i"] == 1:
+                raise http_error(url, 429, "slow down")
+            if n["i"] == 2:
+                raise urllib.error.URLError("connection refused")
+            return {"data": {"id": "r1"}}
+        with FakeNet(h) as net:
+            r = apify._apify_call("POST", "acts/x/runs", "TOK", {}, idempotent=False)
+        self.assertEqual((r["data"]["id"], len(net.calls)), ("r1", 3))
+
+    def test_reads_still_retried_on_5xx_and_timeouts(self):
+        n = {"i": 0}
+
+        def h(url, *a):
+            n["i"] += 1
+            if n["i"] == 1:
+                raise TimeoutError("timed out")
+            return {"ok": 1}
+        with FakeNet(h) as net:
+            self.assertEqual(_apify_call("GET", "x", "TOK"), {"ok": 1})
+        self.assertEqual(len(net.calls), 2)
+
+
 class ApifyTests(TmpCase):
     def setUp(self):
         super().setUp()

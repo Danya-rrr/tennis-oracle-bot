@@ -156,6 +156,18 @@ class JournalTests(helpers.TmpCase):
         self.assertIn("Накоплено с", txt)
         self.assertIn("Пока мало", txt)
 
+    def test_postponed_match_result_goes_to_one_row_only(self):
+        """T-013: матч перенесли на день — у журналі два рядки (D і D+1), у базі один матч (D+1). Результат — лише рядку D+1."""
+        d0 = YDAY - datetime.timedelta(days=1)
+        self.db_with_result(YDAY, FAV_B, FAV_A, "6-1 6-2")
+        P.record([fake_ev(d0, 0.75, None)])
+        P.record([fake_ev(YDAY, 0.70, None)])
+        self.assertEqual(len(P.read()), 2)
+        rows, filled, left = P.fill_results()
+        self.assertEqual((filled, left), (1, 1))
+        got = {r["match_day"]: r["total_games"] for r in P.read()}
+        self.assertEqual(got, {d0.isoformat(): "", YDAY.isoformat(): "15"})
+
     def test_favourite_lost_and_missing_result(self):
         self.db_with_result(YDAY, FAV_A, FAV_B, "6-4 3-6 7-5")
         P.record([fake_ev(YDAY, 0.75, None), fake_ev(YDAY, 0.75, None, n1="Nobody One", n2="Nobody Two")])

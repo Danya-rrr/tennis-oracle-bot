@@ -214,27 +214,36 @@ def fill_results(rows=None, today=None):
             for t in _toks(m["w"])[0] | _toks(m["l"])[0]:
                 res[t].append(m)
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    filled = 0
-    for r in need:
+    # Пары (строка, матч базы) в пределах 3 дней, ближайшие первыми. Матч базы достаётся одной строке: перенесённый матч
+    # (строка D и строка D+1 той же пары) иначе получил бы один результат дважды и дважды попал бы в разбор (T-013).
+    pairs = []
+    for i, r in enumerate(need):
         d0 = _dord(int(r["match_day"].replace("-", "")))
         cand = {id(m): m for t in _toks(r["p1"])[0] | _toks(r["p2"])[0] for m in res.get(t, ())}.values()
-        cand = [m for m in cand if (same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"]))
-                or (same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"]))]
-        for m in sorted(cand, key=lambda m: (abs(_dord(m["date"]) - d0), m["w"] not in (r["p1"], r["p2"]))):
-            if abs(_dord(m["date"]) - d0) > 3:
-                break
-            if m["total"] is None or m["ret"]:
-                r.update(total_games="RET", fav_won="", result="не доиграно")
-            else:
-                # кто выиграл, нужно лишь для текста разбора; тотал от направления не зависит и пишется всегда.
-                # Направление неясно (две однофамилицы) -> fav_won пустой, счёт со стороны победительницы
-                fav_w = _fav_won(m, r)
-                fav_first = fav_w is not False
-                r.update(total_games=str(m["total"]), fav_won="" if fav_w is None else str(int(fav_w)),
-                         result=" ".join(f"{x}-{y}" if fav_first else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
-            r["checked_ts"] = ts
-            filled += 1
-            break
+        for m in cand:
+            dist = abs(_dord(m["date"]) - d0)
+            if dist <= 3 and ((same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"]))
+                              or (same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"]))):
+                pairs.append((dist, m["w"] not in (r["p1"], r["p2"]), i, id(m), m))
+    pairs.sort(key=lambda x: x[:4])
+    filled, used_r, used_m = 0, set(), set()
+    for _dist, _inexact, i, mid, m in pairs:
+        if i in used_r or mid in used_m:
+            continue
+        used_r.add(i)
+        used_m.add(mid)
+        r = need[i]
+        if m["total"] is None or m["ret"]:
+            r.update(total_games="RET", fav_won="", result="не доиграно")
+        else:
+            # кто выиграл, нужно лишь для текста разбора; тотал от направления не зависит и пишется всегда.
+            # Направление неясно (две однофамилицы) -> fav_won пустой, счёт со стороны победительницы
+            fav_w = _fav_won(m, r)
+            fav_first = fav_w is not False
+            r.update(total_games=str(m["total"]), fav_won="" if fav_w is None else str(int(fav_w)),
+                     result=" ".join(f"{x}-{y}" if fav_first else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
+        r["checked_ts"] = ts
+        filled += 1
     closed = fill_close(rows)
     if filled or gone or closed:
         _save(rows)
