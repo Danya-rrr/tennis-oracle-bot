@@ -616,6 +616,29 @@ class OddsPapiFlow(OddsPapiBase):
             oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None))
         self.assertEqual(net2.calls, [])
 
+    def test_broken_read_after_paid_request_is_an_oddspapi_error(self):
+        """T-016: обрив під час читання відповіді (IncompleteRead) — звичайна OddsApiError, а не виняток, що валить auto."""
+        import http.client
+
+        def h(url, *a):
+            raise http.client.IncompleteRead(b"{")
+        with FakeNet(h), self.assertRaises(OddsApiError):
+            _op_get("odds", fixtureId="F1")
+
+    def test_odds_kept_when_odds_journal_cannot_be_written(self):
+        """T-016: odds_oddspapi.csv відкритий в Excel: кефи вже оплачено й отримано — використовуємо, попередження в stderr."""
+        import contextlib, io
+        from unittest import mock
+        from itfbot.util import _tokset
+        day = datetime.date(2026, 11, 14).toordinal()
+        err = io.StringIO()
+        with FakeNet(self.handler), contextlib.redirect_stderr(err), \
+                mock.patch.object(oddspapi, "_op_log", side_effect=PermissionError("used by another process")):
+            op = oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None))
+            g = oddspapi_quotes(op, _tokset("Anna Blinkova"), _tokset("Hind Heddar"), day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
+        self.assertEqual(g["quoted"], [("U", 16.5, 2.1)])
+        self.assertIn("Кефи OddsPapi не записано", err.getvalue())
+
     def test_empty_fixtures_list_is_not_cached(self):
         """T-013: порожній список матчів (збій постачальника) не закріплюється в кеші на 3 години."""
         day = datetime.date(2026, 11, 14).toordinal()

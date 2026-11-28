@@ -1,5 +1,5 @@
 """OddsPapi: кефи букмекерів для кандидатів, recheck."""
-import csv, datetime, json, os, re, sys, urllib.request, urllib.error, urllib.parse
+import csv, datetime, http.client, json, os, re, sys, urllib.request, urllib.error, urllib.parse
 
 from .. import clv as _clv
 from .. import matchgate as _gate
@@ -318,7 +318,7 @@ def _op_get(path, **params):
                 if e.code in (401, 403):
                     raise OddsApiError(f"ключ не прийнято або план не дає цього запиту (HTTP {e.code})")
                 raise OddsApiError(f"HTTP {e.code} {body}")
-            except (urllib.error.URLError, OSError) as e:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:   # HTTPException: обрив під час читання (IncompleteRead)
                 outcome = "uncertain"
                 raise OddsApiError("немає зв'язку: " + str(getattr(e, "reason", e)).replace(key, "***"))
         finally:
@@ -663,7 +663,10 @@ def _op_board(op, f, swap):
          "book": slug, "all": under, "fix": f, "swap": swap, "ml_raw": ml,
          "others": {},
          "over": full[slug][2], "rows": {s_: v_ for s_, v_ in full.items()}, "refs": refs, "fair": fair}
-    _op_log(g)
+    try:
+        _op_log(g)
+    except OSError as e:                      # журнал кефів зайнятий (Excel) чи диск повний: кефи вже отримано, працюємо далі
+        print(f"⚠ Кефи OddsPapi не записано в {os.path.basename(OP_LOG)} ({e})", file=sys.stderr)
     return g
 
 
