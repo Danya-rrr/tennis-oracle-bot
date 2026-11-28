@@ -10,20 +10,6 @@ def kelly_stake(p, odds, bankroll, tax):
     return f, f * bankroll
 
 
-def _report_side(label, prob, odds, bankroll, tax):
-    if not odds:
-        return
-    eff = odds * (1 - tax)
-    edge = prob * eff - 1.0
-    be = 1.0 / eff
-    tag = "VALUE?" if edge > 0.05 else ("межа" if edge > 0 else "немає value")
-    line = f"  {label}: кеф {odds} (після податку {eff:.2f}, беззбитковість {be:.1%}) -> очік. ROI {edge:+.1%} [{tag}]"
-    if bankroll and edge > 0:
-        f, stake = kelly_stake(prob, odds, bankroll, tax)
-        line += f" | ставка {stake:.0f} zł ({f:.2%} банку)"
-    print(line)
-
-
 # ---------- оцінка одного матчу ----------
 def eff_odds(odds, tax, stake=None):
     """Кеф після податку: 12% зі ставки (виплата = ставка × 0.88 × кеф) і ще 10%, якщо виплата з купона понад 2 280 zł."""
