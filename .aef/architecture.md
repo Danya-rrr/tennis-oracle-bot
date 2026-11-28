@@ -68,13 +68,13 @@ Track A builds versioned models into `models/` (`model-build`), never touching m
    `"Li Y."`/`"Yu Li"`, `"Ng K."`/`"Kristie Ng"`, `"Sørensen L."`/`"Louise Sorensen"`, `"Đurić A."`/`"Andjela Djuric"` -> no match.
    Such rows never get results or get duplicated -> biased pred-review/calibration. Several diverging normalisers exist (`util.norm_name`, `matchid._fold`, `b5.norm_fx_name`).
 2. **[major]** Production availability coupled to Track A (`data.py`, `model.py` -> `expguard`, 832 LOC). Reported to Telegram, not silent.
-3. **[medium]** Journals do whole-file read-modify-write without their own lock; only cron jobs share `flock`. Manual `core`/`card`/`pos`/`pred-review` and the weekly `tar` are unserialised.
-4. **[medium]** `predictions._save` writes fixed `COLS` with `extrasaction="ignore"`: schema change silently drops columns. Excel holding the file breaks `os.replace` on Windows.
+3. **[resolved, T-003]** `util.journal_lock` (<journal>.lock, re-entrant) wraps every journal read-modify-write. Before: journals did whole-file read-modify-write without their own lock; only cron jobs share `flock`. Manual `core`/`card`/`pos`/`pred-review` and the weekly `tar` are unserialised.
+4. **[resolved, T-004; Excel part open]** `_save` now keeps unknown columns. Before: `predictions._save` wrote fixed `COLS` with `extrasaction="ignore"`: schema change silently drops columns. Excel holding the file breaks `os.replace` on Windows.
 5. **[resolved, T-002]** `auto`'s `_apify_run` (`integrations/apify.py`) now sends `maxTotalChargeUsd` = `apify_cap(--max-results)`
    ($1.77 at 400). A cap or `maxResults` hit still imports a partial list silently (pre-existing, not addressed).
-6. **[medium]** Error text of any exception is sent to Telegram (`auto.py:28`); `_apify_run` does not mask its HTTP error body; OddsPapi key travels in the query string (masked in known paths).
+6. **[resolved, T-005]** `util.redact` in `tg_send` and Apify error paths. Before: error text of any exception is sent to Telegram (`auto.py:28`); `_apify_run` does not mask its HTTP error body; OddsPapi key travels in the query string (masked in known paths).
 7. **[minor]** Large modules/functions: b5.py 946, oddspapi.py 869, expguard.py 832; `cli.main` 294 lines, `backtest_core_cmd` 211, `core_scan_cmd` 149.
-8. **[minor]** Silent `except OSError: pass` in oddspapi.py (118, 489, 798); non-atomic writes of schedule.json and caches; model.json and dq.json not replaced as a pair.
+8. **[mostly resolved, 92b5653; model.json/dq.json pair open]** Silent `except OSError: pass` in oddspapi.py (118, 489, 798); non-atomic writes of schedule.json and caches; model.json and dq.json not replaced as a pair.
 9. **[minor]** Duplicates: `_ll` log-loss x5; 4+ name normalisers. Dead: `asof.py` (no importers); `apify_meta.py` tools/tests only.
 10. **[info]** CLAUDE.md Structure omits ~25 modules.
 
