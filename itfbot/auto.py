@@ -186,7 +186,7 @@ def oddspapi_schedule(days):
     d0, d1 = min(ds), max(ds)
     iso = lambda d: datetime.date.fromordinal(d).isoformat()
     try:
-        fx = O._op_list(O._op_get("fixtures", sportId=O.OP_TENNIS, **{"from": iso(d0), "to": iso(d1 + 1)}), "fixtures")
+        fx = O._op_list(O._op_get("fixtures", sportId=O.OP_TENNIS, **{"from": iso(d0 - 1), "to": iso(d1 + 1)}), "fixtures")   # з запасом: 00:30 за Варшавою — ще вчора за UTC
     except O.OddsApiError as e:
         raise SystemExit(str(e))
     idx = _tour_index()
@@ -196,7 +196,8 @@ def oddspapi_schedule(days):
         if str(O._op_fx(f, "categoryName") or "").strip().lower() != "itf women" or O._op_fx(f, "statusId") not in (0, None):
             continue
         p1, p2 = str(O._op_fx(f, "participant1Name") or ""), str(O._op_fx(f, "participant2Name") or "")
-        day, ts = O._op_day(f), O._op_ts(f)
+        ts = O._op_ts(f)              # день — за місцевим часом (Варшава), як у _item_when; _op_day дає день за UTC (T-008)
+        day = datetime.datetime.fromtimestamp(ts).date().toordinal() if ts is not None else None
         if not p1 or not p2 or "/" in p1 or "/" in p2 or day is None or ts is None or not d0 <= day <= d1:
             continue
         tn = str(O._op_fx(f, "tournamentName") or "")
