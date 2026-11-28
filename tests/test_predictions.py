@@ -122,6 +122,26 @@ class JournalTests(helpers.TmpCase):
         self.assertEqual(late["late"], "1")
         self.assertEqual(P.record([fake_ev(TODAY, 0.90, past, n1="Xena Yellow", n2="Zoe Wills")]), (0, 0))   # і далі не оновлюється
 
+    def test_save_keeps_columns_unknown_to_this_version(self):
+        """T-004: журнал з колонкою, якої немає в COLS (інша версія бота, змінені CORE_LINES), не втрачає її при перезапису."""
+        future = (datetime.datetime.now() + datetime.timedelta(hours=5)).timestamp()
+        P.record([fake_ev(TODAY, 0.75, future), fake_ev(TODAY, 0.70, future, n1="Xena Yellow", n2="Zoe Wills")],
+                 now=datetime.datetime(2026, 1, 1, 8, 0))
+        rows = P.read()
+        for r, v in zip(rows, ("0.611", "0.502")):
+            r["u19.5"], r["note"] = v, "ручна"
+        with open(P.PRED_LOG, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=P.COLS + ["u19.5", "note"])
+            w.writeheader()
+            w.writerows(rows)
+        self.assertEqual(P.record([fake_ev(TODAY, 0.65, future)], now=datetime.datetime(2026, 1, 1, 9, 0)), (0, 1))   # оновлення рядка
+        got = {r["p1"]: r for r in P.read()}
+        self.assertEqual(list(got[FAV_A]), P.COLS + ["u19.5", "note"])
+        self.assertEqual((got[FAV_A]["m16.5"], got[FAV_A]["u19.5"], got[FAV_A]["note"]), ("0.650", "0.611", "ручна"))
+        self.assertEqual((got["Xena Yellow"]["u19.5"], got["Xena Yellow"]["note"]), ("0.502", "ручна"))
+        P.fill_results()                                                                                    # інший шлях запису
+        self.assertEqual([r["note"] for r in P.read()], ["ручна", "ручна"])
+
     def test_fill_results_oriented_to_favourite_and_frozen_after(self):
         self.db_with_result(YDAY, FAV_B, FAV_A, "6-1 6-2")
         P.record([fake_ev(YDAY, 0.75, None)])

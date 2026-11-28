@@ -34,10 +34,21 @@ def read():
         return list(csv.DictReader(f))
 
 
+def _cols(rows):
+    """COLS плюс колонки, которых в COLS нет, но они есть в строках (журнал другой версии бота, сменились CORE_LINES): в конце,
+    в порядке появления. Иначе перезапись молча стёрла бы их (T-004)."""
+    known, extra = set(COLS), {}
+    for r in rows:
+        for k in r:
+            if k is not None and k not in known:
+                extra.setdefault(k, None)
+    return COLS + list(extra)
+
+
 def _save(rows):
-    """Переписывает журнал целиком (атомарно). BOM — чтобы Excel показывал кириллицу."""
+    """Переписывает журнал целиком (атомарно), не теряя чужих колонок (_cols). BOM — чтобы Excel показывал кириллицу."""
     with atomic_write(PRED_LOG, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=COLS, extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=_cols(rows), extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
 
@@ -169,6 +180,9 @@ def record(evs, now=None):
             if (old.get("total_games") or "").strip():
                 continue
             r["first_ts"] = old.get("first_ts") or ts
+            for k, v in old.items():                # колонки не из COLS (другая версия бота) остаются в строке
+                if k is not None and k not in r and k not in COLS:
+                    r[k] = v
             rows[i] = r
             upd += 1
         else:
