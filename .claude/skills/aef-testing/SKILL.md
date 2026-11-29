@@ -33,6 +33,7 @@ Requirements/acceptance criteria, the diff or module under test, test commands f
 6. **Run.** New tests, then the full relevant suite, then lint on test files.
 7. **Report.** Exact commands, pass/fail counts, failing ids with short error excerpts,
    coverage gaps that remain.
+8. **Never** weaken, skip or delete an existing test to get a green run.
 
 ## ML-specific tests
 - Data: schema, dtypes, value ranges, no duplicates across splits, no future information in
@@ -50,7 +51,7 @@ Deterministic, isolated, fast by default, test behavior rather than implementati
 each acceptance criterion maps to at least one check.
 
 ## Output
-Test files, the command log with results, list of uncovered risks; JSON contract as a subagent.
+Test files, the command log with results, list of uncovered risks.
 
 ## Typical mistakes
 - Tests that mirror the implementation and cannot fail.

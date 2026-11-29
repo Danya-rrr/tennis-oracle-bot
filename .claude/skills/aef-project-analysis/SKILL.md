@@ -37,7 +37,7 @@ Repository root. Optional: the user's goals for the project, known pain points.
 
 ## Tools
 Glob/Grep/Read for code; Bash for `git log --oneline -20`, `git ls-files | wc -l`, running the
-test/lint commands. `Explore` subagent for very large repositories.
+test/lint commands. For very large repositories, script the inventory (AST, grep) first.
 
 ## Quality criteria
 - Every non-obvious claim has a file reference.

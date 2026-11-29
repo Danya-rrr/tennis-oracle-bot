@@ -42,11 +42,11 @@ testing:
   full_suite_seconds: 301        # measured 2026-11-27 (1095 OK, 2 skipped); expect up to ~720 under load
 
 agents:
-  enabled: [aef-researcher, aef-architect, aef-qa-engineer, aef-code-reviewer]
+  enabled: []                    # single main agent; see docs/FUTURE_MULTI_AGENT.md
 
 quality:
   require_tests: true
-  require_review: true           # independent aef-code-reviewer for M/L tasks
+  require_review: true           # self-review with the aef-review skill for M/L tasks
   lint_must_pass: false          # no linter configured
   forbidden_in_checks:
     - "network or paid calls (auto, fill --yes, backfill --yes, recheck, --oddspapi, --telegram, download)"

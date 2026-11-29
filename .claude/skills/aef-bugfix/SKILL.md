@@ -16,8 +16,7 @@ Follow the aef-debugging procedure. Steps:
    from the main branch.
    If the bug affects stored data or metrics, measure the impact first (how many records,
    which ones) so the fix has a before/after number.
-2. **Reproduce.** Write a failing test that captures the bug (delegate to `aef-qa-engineer` if
-   the reproduction is non-trivial). Run it and show it fails for the right reason.
+2. **Reproduce.** Write a failing test that captures the bug. Run it and show it fails for the right reason.
    If you cannot reproduce, stop and report what you tried and what data you need.
 3. **Root cause.** Localize and test hypotheses one at a time. Use `git log`/`git bisect` for
    regressions. Write down the cause and why existing tests missed it.
@@ -25,8 +24,8 @@ Follow the aef-debugging procedure. Steps:
 5. **Verify.** Regression test passes (`commands.test_fast`), then the full suite
    (`commands.test`) and lint pass. If the bug corrupted stored data, report how to repair it
    (or write a repair command) - do not rewrite user data without confirmation.
-6. **Side effects.** For non-trivial fixes or sensitive code, delegate to `aef-code-reviewer`
-   with the bug description, root cause and diff.
+6. **Side effects.** For non-trivial fixes or sensitive code, run the `aef-review`
+   checklist over the diff.
 7. **Document.** `progress.md` entry; add a lesson to `.aef/knowledge/lessons.md` if the cause
    was non-obvious; commit `fix: <what> (<task-id>)` with the cause in the body.
 8. **Report.** Symptom -> root cause -> fix -> evidence (commands and results) -> similar risks

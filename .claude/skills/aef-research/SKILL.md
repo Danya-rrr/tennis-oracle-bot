@@ -40,8 +40,7 @@ Context7 MCP, when configured, for library docs.
 - The recommendation fits the project's constraints, not a generic setup.
 
 ## Output
-Answer (5-15 lines), comparison table if applicable, sources, `unverified` list, JSON contract
-when running as a subagent.
+Answer (5-15 lines), comparison table if applicable, sources, `unverified` list.
 
 ## Typical mistakes
 - Reading docs for the latest version when the project pins an older one.

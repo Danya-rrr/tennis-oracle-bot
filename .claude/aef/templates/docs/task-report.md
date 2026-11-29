@@ -12,10 +12,6 @@ What was delivered, in 2-5 lines.
 | Criterion | Result | Evidence |
 |---|---|---|
 
-## Agents
-| Agent | Status | Key output |
-|---|---|---|
-
 ## Changes
 - Files created: N, modified: N
 - Dependencies added: none | <name> (why)
@@ -25,7 +21,7 @@ What was delivered, in 2-5 lines.
 |---|---|---|
 | Tests | | pass/fail (N passed, N failed) |
 | Lint | | |
-| Review | aef-code-reviewer | APPROVE / REQUEST_CHANGES |
+| Self-review | `aef-review` checklist | findings fixed / open |
 
 ## Issues
 - Critical: 0 / Major: 0 / Minor: 0 (list open ones)

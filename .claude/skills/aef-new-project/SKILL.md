@@ -1,6 +1,6 @@
 ---
 name: aef-new-project
-description: Connect a repository to AEF - create the .aef/ project layer, run a full technical audit with specialist agents, and fill the project profile, architecture, context and initial state.
+description: Connect a repository to AEF - create the .aef/ project layer, run a full technical audit, and fill the project profile, architecture, context and initial state.
 disable-model-invocation: true
 argument-hint: "[notes about the project or goals]"
 ---
@@ -21,16 +21,10 @@ risks are, and has state files to continue work in future sessions.
    It creates `.aef/` from templates, pre-fills detected stack and commands, and adds the
    `@.aef/project-context.md` import to the project `CLAUDE.md`. If `.aef/` exists, read it
    and only update what is missing or outdated.
-3. **Parallel audit.** In one message launch:
-   - `aef-architect`: architecture audit using the aef-project-analysis procedure - structure,
-     module responsibilities, data flow, dependency direction, design risks.
-   - `aef-qa-engineer`: test infrastructure assessment - how tests are run, run the suite and
-     lint once if cheap, coverage shape, missing test categories. No new tests in this step.
-   Then, only if useful:
-   - `aef-researcher`: if dependencies look outdated, unusual or conflicting - check installed
-     versions against current releases and known breaking changes.
-   - `aef-code-reviewer`: review the 3-5 riskiest files found by the architect (not the whole repo).
-4. **Consolidate.** Merge results yourself. Resolve contradictions by reading the code.
+3. **Audit.** Yourself: architecture (`aef-project-analysis`), then test infrastructure (how
+   tests run, coverage shape, missing categories; run the suite and lint once if cheap). Check
+   dependencies only if they look outdated; review the 3-5 riskiest files (`aef-review`).
+4. **Consolidate.** Resolve contradictions by reading the code.
    Mark every command as `verified` (ran) or `found` (not run). Record the measured full-suite
    duration in `testing.full_suite_seconds` and set a working `commands.test_fast` (verify it on
    one test module). If no linter is configured, recommend a dev-only one that does not change

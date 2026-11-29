@@ -5,28 +5,18 @@ These instructions apply in every project. Project specifics live in the project
 
 ## Operating model
 
-- The main session is the **Orchestrator and the Developer**. It owns the plan, writes the
-  production code, runs checks and is accountable for the final result.
-- Specialists are subagents with a fresh context. Use them for work that benefits from
-  isolation or independence:
-  - `aef-researcher` — external docs, library/version questions, comparing approaches.
-  - `aef-architect` — design of non-trivial changes, module boundaries, interfaces, risks.
-  - `aef-qa-engineer` — test design, writing tests, running the suite, regression hunting.
-  - `aef-code-reviewer` — independent review of a finished diff. Never reviews its own work.
-  - Built-in `Explore` — locating code in a large repo when only the conclusion is needed.
-- Delegate only when it saves main context or buys independence. Do not delegate trivial work:
-  every subagent re-reads the project and costs tokens.
-- A brief to a subagent must be self-contained: goal, relevant paths, constraints, exact
-  commands from `.aef/project-profile.yaml`, and the expected output.
-- Run independent subagents in parallel (one message, several Agent calls).
+- **One agent.** The main session does everything itself: plan, research, design, code, tests,
+  self-review. Do not spawn subagents. Background: `docs/FUTURE_MULTI_AGENT.md`.
+- Keep context small: read only what the task needs, search before reading whole files, and
+  persist conclusions in `.aef/` instead of re-deriving them.
 
 ## Task sizing
 
 | Size | Examples | Process |
 |---|---|---|
 | S | question, typo, one-line fix, config tweak | Just do it. No state, no report. |
-| M | one feature or bug, up to ~5 files | Plan briefly, implement, run checks, independent review if logic changed, short report in chat. |
-| L | several modules, unclear requirements, architecture change, ML experiment | Full workflow skill, state in `.aef/state/`, architect + reviewer, report in `.aef/reports/`. |
+| M | one feature or bug, up to ~5 files | Plan briefly, implement, run checks, self-review (`aef-review`) if logic changed, short report in chat. |
+| L | several modules, unclear requirements, architecture change, ML experiment | Full workflow skill, state in `.aef/state/`, written design, self-review, report in `.aef/reports/`. |
 
 State the size you chose in one line before starting M/L work.
 
@@ -41,13 +31,13 @@ When the user asks for this kind of work in plain words, follow the matching wor
 
 ## Autonomous cycle
 
-Understand → Plan → Delegate → Execute → Validate → Improve → Persist → Report.
+Understand → Plan → Execute → Validate → Improve → Persist → Report.
 Stop the loop and escalate after 3 failed fix attempts on the same problem.
 
 ## Definition of Done
 
 A task is done only when the checks selected for it have actually run and passed:
-requirements met, tests added or updated, existing tests pass, lint passes, review done
+requirements met, tests added or updated, existing tests pass, lint passes, self-review done
 (M/L), state and docs updated, changes committed on a local branch.
 
 - Writing code is not done. Run the checks.
@@ -55,15 +45,6 @@ requirements met, tests added or updated, existing tests pass, lint passes, revi
   once before review and once at the end. Never skip the final full run.
 - If a check cannot run (no tests, missing env, no GPU), say so and report the status as
   `done-unverified` with the reason. Never present unverified work as verified.
-
-## Subagent results
-
-Every specialist ends with a JSON block (see the contract in its definition). Read `status`:
-
-- `completed` — use the result, but spot-check claims that drive decisions.
-- `partial` / `blocked` / `failed` — do not ignore. Fix the brief and retry once, do it
-  yourself, or escalate to the user.
-- Treat items in `unverified` as hypotheses.
 
 ## Project state (`.aef/` present)
 

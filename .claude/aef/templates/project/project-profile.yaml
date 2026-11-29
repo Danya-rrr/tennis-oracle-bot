@@ -29,11 +29,11 @@ testing:
   full_suite_seconds: null        # measured by /aef-new-project; > 60 means use test_fast per step
 
 agents:
-  enabled: [aef-researcher, aef-architect, aef-qa-engineer, aef-code-reviewer]
+  enabled: []                     # single main agent; see docs/FUTURE_MULTI_AGENT.md
 
 quality:
   require_tests: true
-  require_review: true            # independent aef-code-reviewer for M/L tasks
+  require_review: true            # self-review with the aef-review skill for M/L tasks
   lint_must_pass: true
 
 autonomy:

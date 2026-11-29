@@ -5,7 +5,17 @@
       "Read(./.env)",
       "Read(./.apify_token)",
       "Read(./.telegram_token)",
-      "Read(./.oddspapi_key)"
+      "Read(./.oddspapi_key)",
+      "Agent(Explore)",
+      "Agent(Plan)",
+      "Agent(general-purpose)",
+      "Agent(claude)",
+      "Agent(fork)",
+      "Agent(claude-code-guide)",
+      "Agent(statusline-setup)"
     ]
+  },
+  "enabledPlugins": {
+    "pr-review-toolkit@claude-plugins-official": false
   }
 }

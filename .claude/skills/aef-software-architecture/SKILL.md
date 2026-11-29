@@ -36,7 +36,7 @@ the relevant existing code, project profile.
    `.claude/aef/templates/docs/decision.md`.
 
 ## Tools
-Read/Grep/Glob for code. Bash read-only. `aef-researcher` for external facts.
+Read/Grep/Glob for code. Bash read-only. `aef-research` for external facts.
 
 ## Quality criteria
 - Every abstraction answers a concrete requirement.
@@ -45,7 +45,7 @@ Read/Grep/Glob for code. Bash read-only. `aef-researcher` for external facts.
 - ML designs state the split strategy, metric, baseline and reproducibility approach.
 
 ## Output
-Sections 1-7 in Markdown; optional decision record draft; JSON contract as a subagent.
+Sections 1-7 in Markdown; optional decision record draft.
 
 ## Typical mistakes
 - Designing for hypothetical future needs (plugin systems, generic frameworks).

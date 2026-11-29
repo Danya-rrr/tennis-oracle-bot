@@ -1,6 +1,6 @@
 ---
 name: aef-feature
-description: Feature development workflow for M/L tasks - requirements, design, plan, implementation, tests, independent review, fixes, final verification, state and report. Use when the user asks to implement new functionality that touches more than a couple of files or needs design decisions.
+description: Feature development workflow for M/L tasks - requirements, design, plan, implementation, tests, self-review, fixes, final verification, state and report. Use when the user asks to implement new functionality that touches more than a couple of files or needs design decisions.
 argument-hint: "<feature description>"
 ---
 
@@ -23,9 +23,9 @@ Request: $ARGUMENTS
 
 ## 3. Explore and design
 - M: read the affected code yourself.
-- L: delegate to `aef-architect` with requirements, constraints and relevant paths. Use
-  `aef-researcher` in parallel if a decision depends on external facts.
-- Review the design critically before accepting it. Record costly-to-reverse decisions in
+- L: write the design with the `aef-software-architecture` procedure; use `aef-research` if a
+  decision depends on external facts.
+- Re-read the design critically before implementing it. Record costly-to-reverse decisions in
   `.aef/decisions/`.
 
 ## 4. Plan
@@ -38,18 +38,17 @@ the code you touched) and lint on changed files. Commit each working step.
 Update `progress.md` at milestones.
 
 ## 6. Test
-- Write tests for the new behavior yourself for M tasks.
-- For L tasks delegate to `aef-qa-engineer` (acceptance criteria, changed files, commands)
-  for an independent test pass and edge cases.
+- Write tests for the new behavior following `aef-testing`.
+- For L tasks make a separate edge-case pass from the acceptance criteria, not from the code.
 
 ## 7. Review
 Run the full suite (`commands.test`) first; review a green build.
-For M/L: delegate to `aef-code-reviewer` with the acceptance criteria, base branch and check
-results. Do not review your own work as a substitute.
+For M/L: run the `aef-review` checklist against the base branch. Say in the report that the
+review was a self-review.
 
 ## 8. Fix
-Address every critical/major finding. For minor ones, fix or justify. Re-run checks. If the
-reviewer requested changes on logic, request a second review of the changed parts only.
+Address every critical/major finding. For minor ones, fix or justify. Re-run checks and review
+the changed parts again.
 
 ## 9. Final verification
 Full relevant test suite, lint, type check (if configured), each acceptance criterion checked

@@ -9,7 +9,7 @@ Pick gates by the nature of the change; record which ran in the report.
 | Unit tests | Any change in logic |
 | Regression test | Every bug fix: a test that fails before the fix and passes after |
 | Integration tests | Changes across module boundaries, I/O, external APIs |
-| Independent review | M/L tasks and any change to security-, money- or data-sensitive code |
+| Self-review (`aef-review` skill) | M/L tasks and any change to security-, money- or data-sensitive code |
 | Acceptance check | Every task: verify each acceptance criterion explicitly |
 
 - Inner loop: targeted tests via `commands.test_fast` for the modules you touched.
