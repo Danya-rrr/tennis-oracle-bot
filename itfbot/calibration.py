@@ -61,6 +61,35 @@ def need(p, pl, tax, edge=None):
     return max((1.0 + e) / (pc * (1.0 - tax)), 1.0 / (plc * (1.0 - tax)))
 
 
+def over(p):
+    """Сырая P(меньше L) -> P(больше L) с поправкой: то же событие с другой стороны (линии .5, возврата нет). None -> None."""
+    return None if p is None else 1.0 - under(p)
+
+
+def need_over(p, pl, tax):
+    """Минимальный кэф для «больше» по тому же правилу, что need. p, pl — сырые P(меньше L) модели и песимистичная.
+    Песимистичной оценки «больше» модель не считает: берётся тот же запас неопределённости в другую сторону (p + (p − pl)).
+    ЭКСПЕРИМЕНТАЛЬНО: на реальных кэфах 01–11.2026 правило набрало лишь 7 ставок (выиграли 2) — не подтверждено."""
+    from .config import CORE_MIN_EDGE
+    pc, plc = over(p), over(min(1.0, p + (p - min(pl, p))))
+    if not pc or not plc or plc <= 0.02:
+        return None
+    return max((1.0 + CORE_MIN_EDGE) / (pc * (1.0 - tax)), 1.0 / (plc * (1.0 - tax)))
+
+
+def entries_over(ev, tax, max_odds=5.0):
+    """[(линия, минимальный кэф)] для «больше» (экспериментально), самый низкий первым. Только показ: на отбор, метки,
+    экспрессы и лайв не влияет."""
+    out = []
+    for L, p, pl, _need in ev["lines"]:
+        if p is None or pl is None:
+            continue
+        k = need_over(p, pl, tax)
+        if k and k <= max_odds and over(p) >= 0.20:
+            out.append((L, k))
+    return sorted(out, key=lambda t: t[1])
+
+
 def entries(ev, tax, max_odds=5.0):
     """[(линия, минимальный кэф)] для строки «СТАВИТЬ»: только линии, где такой кэф реально бывает (≤ max_odds), самый низкий первым.
     Линии NO_ADVICE_LINES не советуются."""
@@ -130,6 +159,11 @@ def brief(ev, tax):
                                                                      for L, k in en[:4]))
     else:
         out.append("ставить: нет линии, где выгодный кэф реально бывает (нужен кэф > 5)")
+    out.append("больше: " + " · ".join(f"{L:g} {over(p):.0%} ({fair(over(p)):.2f})" for L, p, _pc in ls))
+    eo = entries_over(ev, tax)
+    if eo:
+        out.append("СТАВИТЬ «больше» (экспериментально), если кэф не ниже: "
+                   + " · ".join(f"{L:g} от {k:.2f}{'★' if ODDS_LO <= k <= ODDS_HI else ''}" for L, k in eo[:4]))
     L = live_line(ev, tax)
     lv = [(s, k) for s, k in live_needs(ev, tax, L) if k and k <= 5.0] if L is not None and "share" in ev else []
     if len(lv) > 1:

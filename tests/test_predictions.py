@@ -80,6 +80,29 @@ class CalibrationTests(unittest.TestCase):
         self.assertIn("ЛАЙВ <", "\n".join(cal.brief(ev, 0.12)))
         self.assertEqual(cal.live_needs(ev, 0.12, 99.5), [])
 
+    def test_over_is_complement_and_min_odds_use_mirrored_margin(self):
+        p, pl = 0.60, 0.52
+        self.assertAlmostEqual(cal.over(p), 1 - cal.under(p))
+        self.assertIsNone(cal.over(None))
+        po, plo = cal.over(p), cal.over(p + (p - pl))                       # песимістично для «больше»: «меньше» вище на той самий запас
+        self.assertLess(plo, po)
+        self.assertAlmostEqual(cal.need_over(p, pl, 0.12), max(1.10 / (po * 0.88), 1 / (plo * 0.88)))
+        self.assertAlmostEqual(cal.need_over(p, 0.70, 0.12), cal.need_over(p, p, 0.12))    # pl вища за p не робить оцінку оптимістичнішою
+        self.assertIsNone(cal.need_over(0.99, 0.5, 0.12))
+
+    def test_brief_adds_over_probabilities_and_marked_experimental_advice(self):
+        ev = fake_ev(TODAY)
+        out = cal.brief(ev, 0.12)
+        txt = "\n".join(out)
+        po = cal.over(0.75)
+        more = next(ln for ln in out if ln.startswith("больше: "))
+        self.assertIn(f"16.5 {po:.0%} ({1 / po:.2f})", more)
+        self.assertIn("СТАВИТЬ «больше» (экспериментально), если кэф не ниже:", txt)
+        en = cal.entries_over(ev, 0.12)
+        self.assertTrue(en)
+        self.assertEqual([k for _L, k in en], sorted(k for _L, k in en))
+        self.assertTrue(all(k <= 5.0 for _L, k in en))
+
     def test_main_line_closest_to_65(self):
         self.assertEqual(cal.main_line({15.5: 0.52, 16.5: 0.63, 17.5: 0.74}), 16.5)
         self.assertIsNone(cal.main_line({}))
@@ -529,6 +552,11 @@ class TelegramLayoutTests(helpers.TmpCase):
         self.assertRegex(one[0], r"• \d+\.5 — шанс \d+% — от \d\.\d\d")
         self.assertLessEqual(sum(1 for ln in one[0].splitlines() if ln.startswith("• ")), 3)
         self.assertNotIn("0:1", one[0])                                         # лайв лише для рахунків, де фаворитка не позаду
+
+    def test_match_message_shows_over_side_as_experimental(self):
+        head, one = self.msgs([tg_ev("12:00", 0.80)])
+        self.assertRegex(one, r"«Больше» \(экспериментально[^\n]*\n\d+\.5 — шанс \d+% — от \d\.\d\d")
+        self.assertIn("«Больше»", head)
 
     def test_weak_match_is_marked_skip(self):
         head, one = self.msgs([tg_ev("10:00", 0.45)])
