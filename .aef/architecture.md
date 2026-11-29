@@ -1,5 +1,7 @@
 # itf_bot_v064 - architecture
 
+_Superseded on 2026-11-29 by `docs/knowledge/` (start at `INDEX.md`). Kept as the 2026-11-27 audit snapshot._
+
 _Last updated: 2026-11-27. Filled by /aef-new-project (aef-architect audit, spot-checked by the orchestrator)._
 
 ## Overview

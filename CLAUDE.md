@@ -96,6 +96,7 @@ OddsPapi (кефи), Telegram (сповіщення). Нові залежнос�
 ## Агент
 Один основний агент виконує всі задачі сам; субагентів не запускати (рішення власника 29.11.2026, docs/FUTURE_MULTI_AGENT.md).
 Перевірка власних змін: навичка `aef-review`.
+База знань: `docs/knowledge/INDEX.md` — читай за таблицею лише потрібне; після змін `python tools/kb_check.py`.
 
 ## AEF project context
 @.aef/project-context.md

@@ -4,7 +4,7 @@
   python tools/make_vps_bundle.py ВИХІДНА_ТЕКА [--code-only]
 
 Створює:
-  itf_bot_code.tar        itf_bot.py, itfbot/, tools/, tests/, docs/, examples/, CLAUDE.md, .gitignore, pytest.ini (без __pycache__)
+  itf_bot_code.tar        itf_bot.py, itfbot/, tools/, tests/, docs/, examples/, CLAUDE.md, AGENTS.md, .gitignore, pytest.ini (без __pycache__)
   itf_bot_state.tar.gz    data/ (*.csv і .sol_players.json), model.json, dq.json, журнали й кеші з кореня (без --code-only)
   vps_bot.sh              копія tools/vps_bot.sh (setup / update / cron / check / status)
   README_VPS.md           копія docs/DEPLOY.md
@@ -15,7 +15,7 @@
 import argparse, glob, hashlib, os, shutil, sys, tarfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CODE = ["itf_bot.py", "itfbot", "tools", "tests", "docs", "examples", "CLAUDE.md", ".gitignore", "pytest.ini"]
+CODE = ["itf_bot.py", "itfbot", "tools", "tests", "docs", "examples", "CLAUDE.md", "AGENTS.md", ".gitignore", "pytest.ini"]
 STATE_FILES = ["model.json", "dq.json", "odds_history.csv", "predictions.csv", "core_log.csv", "core_runs.csv", "positions.csv",
                "aliases.csv", "identity_log.jsonl", "imports_log.jsonl", "data_provenance.jsonl", "oddspapi_markets.json",
                "oddspapi_usage.json", "b5_log.jsonl", "schedule.json"]
