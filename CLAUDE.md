@@ -95,3 +95,5 @@ OddsPapi (кефи), Telegram (сповіщення). Нові залежнос�
 
 ## AEF project context
 @.aef/project-context.md
+
+@.claude/aef/core.md
