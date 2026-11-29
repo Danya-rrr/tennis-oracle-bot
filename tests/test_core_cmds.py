@@ -165,7 +165,7 @@ class CoreScanTests(CoreBase):
         head, one = msgs
         self.assertIn("ITF · прогнозы", head)                              # текст для чату — російською (рішення власника 24.11.2026)
         self.assertIn("Ставки делаешь только ты", head)
-        self.assertIn("— шанс ", one + head)                               # імовірності з поправкою
+        self.assertIn(": меньше ", one)                               # імовірності з поправкою
         self.assertNotIn("без поправки", one + head)                       # сиру модель у чат не надсилаємо
         code, out, _ = run_cli("core", p, "--no-log", "--telegram")           # без мережі
         self.assertEqual(code, 0)

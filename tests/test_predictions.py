@@ -40,8 +40,7 @@ class CalibrationTests(unittest.TestCase):
         ev = fake_ev(TODAY, bets=[{"kind": "U", "key": 16.5, "odds": 1.9}])
         txt = "\n".join(cal.brief(ev, 0.12))
         pc = cal.under(0.75)
-        self.assertIn(f"меньше: ", txt)
-        self.assertIn(f"16.5 {pc:.0%} ({1 / pc:.2f})", txt)
+        self.assertIn(f"16.5: меньше {pc:.0%}", txt)
         self.assertNotIn("без поправки", txt)                                      # сиру модель не показуємо (рішення власника)
         self.assertIn(f"<16.5 @1.90 → {100 * (pc * 1.9 * 0.88 - 1):+.0f}%", txt)
         self.assertIn("кэфы Superbet", txt)
@@ -63,7 +62,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual([k for _L, k in en], sorted(k for _L, k in en))
         self.assertTrue(all(k <= 5.0 for _L, k in en))
         txt = "\n".join(cal.brief(ev, 0.12))
-        self.assertIn("СТАВИТЬ «меньше», если кэф не ниже:", txt)
+        self.assertIn("с какого кэфа ставить", txt)
         self.assertNotIn("zł", txt)                                               # суму ставки не показуємо (рішення власника)
 
     def test_live_table_starts_at_prematch_and_moves_with_score(self):
@@ -90,18 +89,25 @@ class CalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(cal.need_over(p, 0.70, 0.12), cal.need_over(p, p, 0.12))    # pl вища за p не робить оцінку оптимістичнішою
         self.assertIsNone(cal.need_over(0.99, 0.5, 0.12))
 
-    def test_brief_adds_over_probabilities_and_marked_experimental_advice(self):
-        ev = fake_ev(TODAY)
-        out = cal.brief(ev, 0.12)
-        txt = "\n".join(out)
-        po = cal.over(0.75)
-        more = next(ln for ln in out if ln.startswith("больше: "))
-        self.assertIn(f"16.5 {po:.0%} ({1 / po:.2f})", more)
-        self.assertIn("СТАВИТЬ «больше» (экспериментально), если кэф не ниже:", txt)
-        en = cal.entries_over(ev, 0.12)
-        self.assertTrue(en)
-        self.assertEqual([k for _L, k in en], sorted(k for _L, k in en))
-        self.assertTrue(all(k <= 5.0 for _L, k in en))
+    def test_table_gives_both_sides_for_every_line_and_flags_18_5(self):
+        ev = fake_ev(TODAY, 0.80)
+        ev["lines"] = [(L, p, p - 0.03, n) for L, p, _pl, n in ev["lines"]]
+        rows = cal.table(ev, 0.12)
+        self.assertEqual([r[0] for r in rows], [14.5, 15.5, 16.5, 17.5, 18.5])               # 13.5 не показываем
+        raw = {L: (p, pl) for L, p, pl, _n in ev["lines"]}
+        for L, pu, ku, po, ko in rows:
+            p, pl = raw[L]
+            self.assertAlmostEqual(pu + po, 1.0)
+            self.assertEqual((ku, ko), (cal.need(p, pl, 0.12), cal.need_over(p, pl, 0.12)))
+        txt = cal.table_text(ev, 0.12)
+        self.assertTrue(all("меньше " in ln and "больше " in ln for ln in txt))
+        self.assertTrue(txt[-1].startswith("18.5 (ненадёжна): "), txt)
+        self.assertNotIn("★", txt[-1])
+        for (_L, _pu, ku, _po, ko), ln in zip(rows, txt):                                     # кэф > 5 не предлагается
+            under_part, over_part = ln.split(" · ")
+            self.assertEqual(under_part.endswith("—"), not ku or ku > cal.TABLE_MAX_ODDS, ln)
+            self.assertEqual(over_part.endswith("—"), not ko or ko > cal.TABLE_MAX_ODDS, ln)
+        self.assertIn("кэф ниже порога — не ставить", "\n".join(cal.brief(ev, 0.12)))
 
     def test_main_line_closest_to_65(self):
         self.assertEqual(cal.main_line({15.5: 0.52, 16.5: 0.63, 17.5: 0.74}), 16.5)
@@ -548,15 +554,15 @@ class TelegramLayoutTests(helpers.TmpCase):
         self.assertIn("всего 7 матчей в базе", few)
         low, = self.msgs([tg_ev("12:00", 0.80, conf="низька")])[1:]
         self.assertTrue(low.startswith("🟡"))
-        self.assertIn("Ставить «меньше», если кэф не ниже:", one[0])
-        self.assertRegex(one[0], r"• \d+\.5 — шанс \d+% — от \d\.\d\d")
-        self.assertLessEqual(sum(1 for ln in one[0].splitlines() if ln.startswith("• ")), 3)
+        self.assertIn("Ставить, только если кэф не ниже:", one[0])
+        self.assertRegex(one[0], r"\n16\.5: меньше \d+% (от \d\.\d\d★?|—) · больше \d+% (от \d\.\d\d★?|—)")
         self.assertNotIn("0:1", one[0])                                         # лайв лише для рахунків, де фаворитка не позаду
 
-    def test_match_message_shows_over_side_as_experimental(self):
+    def test_match_message_and_summary_explain_both_sides(self):
         head, one = self.msgs([tg_ev("12:00", 0.80)])
-        self.assertRegex(one, r"«Больше» \(экспериментально[^\n]*\n\d+\.5 — шанс \d+% — от \d\.\d\d")
+        self.assertEqual([ln.split(":")[0] for ln in one.splitlines() if ": меньше " in ln][:4], ["14.5", "15.5", "16.5", "17.5"])
         self.assertIn("«Больше»", head)
+        self.assertIn("не подтверждено", head)
 
     def test_weak_match_is_marked_skip(self):
         head, one = self.msgs([tg_ev("10:00", 0.45)])
