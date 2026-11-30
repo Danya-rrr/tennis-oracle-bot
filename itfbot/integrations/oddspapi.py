@@ -9,7 +9,7 @@ from ..core.distributions import _mkt_name
 from ..core.match import _core_index, core_ctx, core_match
 from ..core.state import _dstr
 from ..scope import classify_draw
-from .telegram import tg_send
+from .telegram import _mark, tg_send
 from ..util import _surf_norm, _tokset, atomic_write
 from ..util import decode_secret as _op_decode_key
 
@@ -847,16 +847,19 @@ def recheck_cmd(a):
         w["lines"], w["book"] = now_l, g["book"]
         was_best = bool(w.get("best"))
         w["best"] = bool(ev["best"])
+        chat = _mark(ev, a.tax) == "🟢"          # в чат только зелёные (решение владельца 30.11.2026); консоль показывает все
         if was_best and not ev["best"]:
             txt = f"✘ СИГНАЛ СКАСОВАНО: вранішня ставка більше не проходить перевірку ({ev['verdict']})"
             print("      " + txt)
-            msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{txt}")
+            if chat:
+                msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{txt}")
         if ev["best"]:
             b = ev["best"]
             txt = (f"✔ СТАВКА: {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f} ({g['book']}), очікуваний результат {100 * b['e']:+.0f}% "
                    f"(песимістично {100 * b['el']:+.0f}%)" + (f", ставка {ev['stake']:.0f} zł" if ev.get("stake") else ""))
             print("      " + txt)
-            msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{txt}")
+            if chat:
+                msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{txt}")
     _op_watch_save(d=d)
     _op_report(op)
     if msgs and getattr(a, "telegram", False):

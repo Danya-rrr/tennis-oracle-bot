@@ -538,36 +538,47 @@ class TelegramLayoutTests(helpers.TmpCase):
         with mock.patch.object(T, "_db_gaps", lambda ctx: ""):
             return T._tg_messages({"усього": 40}, evs, 3, 1, {"day": TODAY.toordinal()}, 0.12, TODAY.toordinal())
 
-    def test_summary_then_one_message_per_match_in_start_order(self):
-        evs = [tg_ev("13:00", 0.80), tg_ev("11:30", 0.80, fav="Cleo Early", dog="Dana Low"), tg_ev("12:00", 0.80, n_dog=0)]
+    def test_only_green_matches_go_to_chat_in_start_order(self):
+        evs = [tg_ev("13:00", 0.80), tg_ev("11:30", 0.80, fav="Cleo Early", dog="Dana Low"), tg_ev("12:00", 0.80, n_dog=0),
+               tg_ev("12:30", 0.80, conf="низька"), tg_ev("14:00", 0.45)]
         head, *one = self.msgs(evs)
-        self.assertEqual(len(one), 3)
+        self.assertEqual(len(one), 2)                                           # ⚪ (нет соперницы, высокий кэф) и 🟡 не шлём
         self.assertIn("ITF · прогнозы", head)
-        self.assertLess(head.index("11:30  Early — Low"), head.index("12:00"))
+        self.assertIn("зелёных 2; остальные кандидаты (3)", head)
+        self.assertLess(head.index("11:30  Early — Low"), head.index("13:00"))
         self.assertTrue(one[0].startswith("🟢 11:30"), one[0])
-        self.assertIn("Cleo Early — Dana Low", one[0])
-        self.assertTrue(one[1].startswith("⚪ 12:00"))                          # соперницы нет в базе -> скорее пропустить (26.11.2026)
-        self.assertIn("Соперницы нет в базе", one[1])
-        self.assertIn("мало данных о сопернице", one[1])
-        few, = self.msgs([tg_ev("12:00", 0.80, n_dog=7)])[1:]
-        self.assertTrue(few.startswith("⚪"))
-        self.assertIn("всего 7 матчей в базе", few)
-        low, = self.msgs([tg_ev("12:00", 0.80, conf="низька")])[1:]
-        self.assertTrue(low.startswith("🟡"))
-        self.assertIn("Ставить, только если кэф не ниже:", one[0])
-        self.assertRegex(one[0], r"\n16\.5: меньше \d+% (от \d\.\d\d★?|—) · больше \d+% (от \d\.\d\d★?|—)")
-        self.assertNotIn("0:1", one[0])                                         # лайв лише для рахунків, де фаворитка не позаду
+        self.assertNotIn("12:00", head)
 
-    def test_match_message_and_summary_explain_both_sides(self):
-        head, one = self.msgs([tg_ev("12:00", 0.80)])
-        self.assertEqual([ln.split(":")[0] for ln in one.splitlines() if ": меньше " in ln][:4], ["14.5", "15.5", "16.5", "17.5"])
-        self.assertIn("«Больше»", head)
-        self.assertIn("не подтверждено", head)
+    def test_no_green_matches_is_said_plainly(self):
+        msgs = self.msgs([tg_ev("10:00", 0.45)])
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("Зелёных матчей нет", msgs[0])
 
-    def test_weak_match_is_marked_skip(self):
-        head, one = self.msgs([tg_ev("10:00", 0.45)])
-        self.assertTrue(one.startswith("⚪"), one)
-        self.assertIn("Скорее пропустить", one)
+    def test_message_names_players_and_separates_under_over_and_live(self):
+        _head, one = self.msgs([tg_ev("12:00", 0.80)])
+        lines = one.splitlines()
+        self.assertEqual(lines[1], "STRONG (сильная) — Weak (слабая)")
+        under = [ln for ln in lines if "Меньше " in ln]
+        self.assertEqual([ln.split("Меньше ")[1].split(" ")[0] for ln in under], ["17.5", "16.5", "15.5", "14.5"])
+        self.assertEqual(sum(ln.startswith("👉") for ln in under), 1)
+        self.assertEqual(min(under, key=lambda ln: float(ln.split("→ ")[1])), next(ln for ln in under if ln.startswith("👉")))
+        self.assertIn("БОЛЬШЕ (на истории не проверено):", lines)
+        self.assertRegex(one, r"\nStrong 1 : 0 Weak → \d\.\d\d")
+        self.assertNotRegex(one, r"Strong 0 : \d Weak")                         # счёта, где сильная позади, в списке нет
+        self.assertIn("Weak впереди, другой счёт или сет окончен → НЕ СТАВИТЬ", lines)
+        self.assertNotIn("18.5", one)
+        self.assertNotIn("%", one)
+
+    def test_bookmaker_quote_is_judged_against_the_threshold(self):
+        e = tg_ev("12:00", 0.80)
+        e["bets"] = [{"kind": "U", "key": 16.5, "odds": 5.0}, {"kind": "U", "key": 15.5, "odds": 1.01}]
+        _head, one = self.msgs([e])
+        self.assertIn("меньше 16.5 @5.00 — ✅ подходит", one)
+        self.assertIn("меньше 15.5 @1.01 — ✘ ниже порога", one)
+
+    def test_same_surname_keeps_full_names(self):
+        _head, one = self.msgs([tg_ev("12:00", 0.80, fav="Mirra Andreeva", dog="Erika Andreeva")])
+        self.assertIn("MIRRA ANDREEVA (сильная) — Erika Andreeva (слабая)", one)
 
     def test_warnings_retirement_fatigue_and_suspicious_odds(self):
         from itfbot.integrations.telegram import _warns

@@ -139,7 +139,7 @@ class Output(CoreBase):
         evs = [ev("Anna Strong", "Bea Weak", hhmm="11:30"), ev("Cleo Top", "Dana Low", hhmm="13:00"),
                ev("Eva Fine", "Fay Few", hhmm="14:00", n_dog=3)]                                  # ⚪: у експрес не йде
         head, *one = self.tg(evs)
-        self.assertEqual(len(one), 3)
+        self.assertEqual(len(one), 2)                                                            # ⚪ в чат не идёт (30.11.2026)
         self.assertIn("Экспрессы из 2 матчей", head)
         lines = [ln for ln in head.splitlines() if ln.startswith("• ")]
         self.assertEqual(len(lines), 1)

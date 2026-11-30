@@ -14,8 +14,6 @@ TG_TOKEN_FILE = os.path.join(HERE, ".telegram_token")
 TG_CHAT_FILE = os.path.join(HERE, ".telegram_chat")
 DAY_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 TG_PAUSE = 3.2                       # секунд между сообщениями: в группе Telegram ограничивает ≈ 20 сообщений в минуту
-CONF_RU = {"висока": "достоверность высокая", "середня": "достоверность средняя", "низька": "достоверность низкая",
-           "даних недостатньо": "данных недостаточно"}
 
 
 def _tg_conf():
@@ -182,41 +180,47 @@ def _warns(e, tax):
     return out
 
 
+LIVE_ROWS = ("1:0", "2:0", "3:0", "2:1", "1:1")    # порядок строк лайва: впереди сильная, затем равный счёт
+
+
+def _names(e):
+    """(сильная, слабая) для чтения в моменте: фамилии; если совпали — полные имена."""
+    f, d = _short(e["fav"]), _short(e["dog"])
+    return (f, d) if f.lower() != d.lower() else (e["fav"], e["dog"])
+
+
 def _match_msg(e, tax):
+    """Сообщение матча (решение владельца 30.11.2026): фамилии вместо «фаворитка», только пороги, «меньше», «больше» и лайв
+    разными блоками. Проценты, оценка и линия 18.5 остаются в консоли и журнале."""
     m = e["meta"]
+    fav, dog = _names(e)
     out = [f"{_mark(e, tax)} {_hhmm(e) or _when_ru(m.get('when', ''))} · {str(m.get('t', ''))[:30]}{' · квалификация' if e['qual'] else ''}",
-           f"{e['fav']} — {e['dog']}",
-           f"Оценка {e['score']:.0f}/100 · {CONF_RU.get(e['conf'], e['conf'])}",
-           f"Фаворитка выиграет ≈{min(e['mk']['pw'], 0.99):.0%} · в среднем {e['mk']['mean']:.1f} гейма"]
-    if e["D"]["n"] == 0:
-        out.append("⚠ Соперницы нет в базе — проверь её на Flashscore (часто это сильная юниорка). Скорее пропустить")
-    elif e["D"]["n"] < DOG_MIN_N:
-        out.append(f"⚠ У соперницы всего {e['D']['n']} матчей в базе: на истории такие пары заходили заметно реже прогноза. Скорее пропустить")
+           f"{fav.upper()} (сильная) — {dog} (слабая)"]
     out += _warns(e, tax)
-    rows = _cal.table_text(e, tax)
-    out.append("")
-    if rows:
-        if _mark(e, tax) != "⚪":
-            out.append("Ставить, только если кэф не ниже:")
-        elif e["D"]["n"] < DOG_MIN_N:
-            out.append("Скорее пропустить (мало данных о сопернице). Если всё же ставить — только если кэф не ниже:")
-        else:
-            out.append("Скорее пропустить. Если всё же ставить — только если кэф не ниже:")
-        out += rows
+    rows = [r for r in _cal.table(e, tax) if r[0] not in _cal.NO_ADVICE_LINES]
+    under = sorted([(L, ku) for L, _pu, ku, _po, _ko in rows if ku and ku <= _cal.TABLE_MAX_ODDS], reverse=True)
+    over = [(L, ko) for L, _pu, _ku, _po, ko in rows if ko and ko <= _cal.TABLE_MAX_ODDS]
+    out += ["", "ДО МАТЧА: брать, если кэф не ниже"]
+    if under:
+        main = min(under, key=lambda t: t[1])[0]
+        out += [f"{'👉' if L == main else '▫️'} Меньше {L:g} → {k:.2f}" for L, k in under]
     else:
-        out.append("Пропустить: прогноза на тотал нет")
+        out.append("«Меньше»: нужного кэфа не бывает — не ставить")
+    if over:
+        out += ["", "БОЛЬШЕ (на истории не проверено):", " · ".join(f"{L:g} → {k:.2f}" for L, k in over)]
     L = _cal.live_line(e, tax)
     if L is not None and "share" in e:
-        lv = [(s, kk) for s, kk in _cal.live_needs(e, tax, L) if kk and kk <= 2.5 and s != "0:0" and int(s[0]) >= int(s[-1])]
+        need = dict(_cal.live_needs(e, tax, L))
+        lv = [(s, need[s]) for s in LIVE_ROWS if need.get(s) and need[s] <= 2.5]
         if lv:
-            out += ["", f"Лайв «меньше {L:g}» (экспериментально; счёт 1-го сета, фаворитка первая):",
-                    " · ".join(f"{s} от {kk:.2f}" for s, kk in lv)]
-    pc_by = {L_: _cal.under(p) for L_, p, _pl, _n in e["lines"] if p is not None}
-    qs = [b for b in e.get("bets", []) if b["kind"] == "U" and b["key"] in pc_by]
+            out += ["", f"ЛАЙВ: меньше {L:g}, счёт 1-го сета"]
+            out += [f"{fav} {s[0]} : {s[-1]} {dog} → {k:.2f}" for s, k in lv]
+            out.append(f"{dog} впереди, другой счёт или сет окончен → НЕ СТАВИТЬ")
+    limits = dict(under)
+    qs = [b for b in e.get("bets", []) if b["kind"] == "U" and b["key"] in limits]
     if qs:
-        src = m.get("src") or "контора"
-        out += ["", f"Кэфы {src} сейчас: " + " · ".join(
-            f"{b['key']:g} @{b['odds']:.2f} ({100 * (pc_by[b['key']] * b['odds'] * (1 - tax) - 1):+.0f}%)" for b in qs)]
+        out += ["", f"Сейчас в {m.get('src') or 'конторе'}:"]
+        out += [f"меньше {b['key']:g} @{b['odds']:.2f} — {'✅ подходит' if b['odds'] >= limits[b['key']] else '✘ ниже порога'}" for b in qs]
     return "\n".join(out)
 
 
@@ -224,12 +228,15 @@ TG_MAX_MATCHES = 15
 
 
 def _tg_messages(st, top, n_weak, n_out, ctx, tax, today):
-    """Сводка дня (первое сообщение) + по сообщению на матч в порядке начала. -> [текст, ...]."""
+    """Сводка дня (первое сообщение) + по сообщению на матч в порядке начала. В чат идут ТОЛЬКО 🟢 (решение владельца
+    30.11.2026); остальные кандидаты — в консоли и журнале. -> [текст, ...]."""
     late = today - ctx["day"]
-    sel = top[:TG_MAX_MATCHES]
+    green = [e for e in top if _mark(e, tax) == "🟢"]
+    sel = green[:TG_MAX_MATCHES]
     sel = sorted(sel, key=lambda e: (e["meta"].get("ts") or float("inf"), _hhmm(e)))
     head = [f"🎾 ITF · прогнозы на {DAY_RU[datetime.date.fromordinal(today).weekday()]} {_dstr(today)[:5]}",
-            f"В расписании {st.get('усього', 0)} матчей, в прогнозе {len(top)}"]
+            f"В расписании {st.get('усього', 0)} матчей, зелёных {len(green)}"
+            + (f"; остальные кандидаты ({len(top) - len(green)}) — в консоли и журнале" if len(top) > len(green) else "")]
     if late > 10:
         head.append(f"⚠ База заканчивается {_dstr(ctx['day'])} ({late} дн. назад): свежую форму модель не видит")
     gaps = _db_gaps(ctx)
@@ -237,24 +244,17 @@ def _tg_messages(st, top, n_weak, n_out, ctx, tax, today):
         head.append(f"⚠ В базе почти нет матчей за {gaps}")
     if sel:
         head.append("")
-        head += [f"{_mark(e, tax)} {_hhmm(e) or '—'}  {_short(e['fav'])} — {_short(e['dog'])}" for e in sel]
-        if len(top) > len(sel):
-            head.append(f"… и ещё {len(top) - len(sel)} (в консоли)")
-        ds = _multis.doubles(sel, tax, ok=lambda e: _mark(e, tax) != "⚪")
+        head += [f"🟢 {_hhmm(e) or '—'}  {_short(e['fav'])} — {_short(e['dog'])}" for e in sel]
+        if len(green) > len(sel):
+            head.append(f"… и ещё {len(green) - len(sel)} (в консоли)")
+        ds = _multis.doubles(sel, tax, ok=lambda e: _mark(e, tax) == "🟢")
         if ds:
             head += [""] + _multis.text(ds, tax, lambda e: f"{_hhmm(e) or '—'} {_short(e['fav'])}")
         head += ["",
-                 "🟢 можно ставить, данные надёжные · 🟡 можно, но достоверность низкая · ⚪ скорее пропустить: "
-                 "нужен высокий кэф или у соперницы мало матчей в базе",
-                 f"«16.5: меньше 76% от 1.71»: тотал меньше 16.5 гейма заходит примерно в 76% случаев; ставить, только если "
-                 f"кэф в конторе 1.71 или выше (налог {tax:.0%} учтён). ★ — кэф 1.43–2.00, «—» — такого кэфа не бывает. "
-                 f"Кэф ниже порога — не ставить.",
-                 "Лайв: тот же минимальный кэф, если первый сет идёт с таким счётом. Это экспериментальная оценка: "
-                 "на реальных данных по ходу сета ещё не проверена — ставь в лайве осторожнее.",
-                 "«Больше» — вторая сторона того же тотала: правило ставки на неё на истории не подтверждено. "
-                 "Линия 18.5 ненадёжна (на истории расходилась с прогнозом). Метки 🟢🟡⚪ относятся к «меньше».",
-                 "⚠ — проверь перед ставкой: снятия, усталость, подозрительно высокий кэф.",
+                 f"Тотал — все геймы матча, кто выиграет — не важно. Ставить, только если кэф в конторе не ниже числа после «→» "
+                 f"(налог {tax:.0%} учтён). 👉 — основная линия.",
+                 "Лайв и «Больше» на истории не проверены. ⚠ — проверь перед ставкой.",
                  "Ставки делаешь только ты."]
     else:
-        head.append("Пар «сильная против слабой» с нужным разрывом сегодня нет.")
+        head.append("Зелёных матчей нет — по этому расписанию в чат ничего не советую.")
     return ["\n".join(head)] + [_match_msg(e, tax) for e in sel]

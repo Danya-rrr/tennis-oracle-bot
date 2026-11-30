@@ -88,6 +88,21 @@ class Recheck(ModelCase):
             code, out2, _ = run_cli("recheck")
         self.assertIn("Немає кандидатів", out2)
 
+    def test_recheck_does_not_send_matches_that_are_not_green(self):
+        from unittest import mock
+        self.watch()
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+
+        def h(url, *a):
+            if "telegram" in url:
+                self.fail("у чат ідуть лише зелені")
+            return self.handler(under=3.2)(url)
+        with mock.patch("itfbot.integrations.oddspapi._mark", return_value="⚪"), FakeNet(h):
+            code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
+        self.assertEqual(code, 0, err)
+        self.assertIn("✔ СТАВКА", out)                                      # консоль показує все
+
     def test_recheck_without_bet_reports_line_movement(self):
         self.watch(lines={"18.5": 1.9})
         with FakeNet(self.handler(under=1.2)):
