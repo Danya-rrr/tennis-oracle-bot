@@ -23,7 +23,7 @@ flowchart LR
 | `crawlplant~tennis-match-dataset` (`backfill`) | те саме | $0.001 матч; без `--yes` лише кошторис | з 11.2026 не відповідає |
 | OddsPapi `/fixtures`, `/odds`, `/markets`, `/bookmakers` | `.oddspapi_key` (у рядку запиту) | платні: резерв квоти під блокуванням, стеля 240/міс.; `/account`, `/historical-odds` безкоштовні | кефи ставки лише `superbet.pl`; без звірки квоти платний запит не йде |
 | Telegram `sendMessage`, `getUpdates` | `.telegram_token`, `.telegram_chat` | безкоштовно | частини ≤ 3 800 символів; одна повторна спроба на 429 |
-| Sackmann (GitHub) | — | безкоштовно | `download`; `--to-year` за замовчуванням 2026 |
+| Sackmann (GitHub) | — | — | **оригінальний репозиторій повертає 404** (перевірено 30.11.2026), тож `download` нічого не отримає. База `data/` взята з дзеркала `Aneeshers/tennis-sackmann-archive` (знімок 25.06.2026, не оновлювався; ліцензія CC BY-NC-SA 4.0) |
 
 Ціни — станом на дати в `config.py` і коментарях коду, актуальність не перевірялась.
 

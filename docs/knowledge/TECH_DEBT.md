@@ -16,6 +16,7 @@
 | MEDIUM | два тести залежать від дня тижня (T-020) | test_tracka, test_tracka_tools | низький |
 | LOW | мертві `_deb_lookup` і блок `deb`, `_dist_cache`, `_fs_when`, `_pick_line`, невикористані імпорти | model, dominance, util | низький (`deb` — формат model.json) |
 | LOW | ≈ 1 354 повні дублі в базі (вплив нехтовний) | `data/` | змінює Elo |
+| MEDIUM | `download` дивиться на видалений репозиторій (404), а ще тягне й чоловічі турніри | [data.py](../../itfbot/data.py), config | низький |
 | LOW | `download --to-year` = 2026; різні умовчання `build` | cli, model | низький |
 | LOW | `backfill` на непрацюючому акторі | integrations/apify | низький |
 | LOW | `.telegram_chat` немає в `deny` | `.claude/settings.json` | немає |
