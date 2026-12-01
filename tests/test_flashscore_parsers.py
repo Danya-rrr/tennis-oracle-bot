@@ -121,7 +121,7 @@ class ImportFlashscore(ModelCase):
         self.assertEqual(code, 0, out)
         r, = self.fs_rows()
         self.assertEqual((r["winner_name"], r["loser_name"], r["score"], r["tourney_date"], r["surface"], r["tourney_level"]),
-                         (FAV_B, "Zed Zorro", "6-1 6-2", "20261112", "Clay", "S"))
+                         (FAV_B, "Zed Zorro", "6-1 6-2", "20261112", "Clay", "15"))     # T-026: рівень із назви «W15 …», а не «S»
         self.assertIn("додано 1", out)
 
     def test_away_winner_flips_score(self):

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Дослідження (T-025): чи додають щось до Core Engine рівень турніру, особисті зустрічі (H2H) і рейтинг WTA на момент матчу.
+"""Дослідження (T-025): чи додають щось до Core Engine особисті зустрічі (H2H) і рейтинг WTA на момент матчу.
+Рівень турніру, перевірений тут же, з T-026 входить у саму модель (дві останні ознаки CF_NAMES), тож у кандидатах його немає.
 
 Лише хронологія, без витоку: один прохід по історії (той самий CoreCollector, що в build), ознаки кожного матчу — лише з
 минулого; H2H оновлюється ПІСЛЯ матчу. Ваги (гребенева регресія, як у build) навчаються лише на матчах до --eval-from,
@@ -8,7 +9,6 @@
 
 Кандидати (усі антисиметричні, як решта ознак: модель без вільного члена):
   h2h   — частка геймів у попередніх зустрічах пари, згладжена до 0.5 (+6 геймів кожній), мінус 0.5;
-  lvl   — різниця PSR × [турнір W50+] і різниця PSR × [W10–W15] (база — W25–W40; невідомий рівень = 0);
   rank  — (ln рейтингу слабшої − ln рейтингу сильнішої) / 3, якщо відомі обидва рейтинги, інакше 0.
 
   python tools/feature_research.py [--eval-from 2025-12-01]
@@ -28,21 +28,12 @@ from itfbot.core.distributions import CoreCollector, _cls, _core_fit, core_bins_
 from itfbot.core.state import _date_shift                                                 # noqa: E402
 from itfbot.data import load_matches                                                      # noqa: E402
 from itfbot.ratings import walk                                                           # noqa: E402
-from itfbot.util import _ll                                                               # noqa: E402
+from itfbot.util import _ll, level_group                                                  # noqa: E402
 
 LINES = (15.5, 16.5, 17.5)
 H2H_PRIOR = 6.0                 # геймів кожній гравчині, згладжування H2H (задано наперед, не підбирається)
-EXTRA = ["h2h", "lvl_hi", "lvl_lo", "rank"]
+EXTRA = ["h2h", "rank"]
 GAP = 0.64                      # CORE_MIN_SHARE: «пари з розривом»
-
-
-def level_group(lvl):
-    """'15' -> 'lo', '25' -> 'mid', '60' / '50+H' -> 'hi'; 'S' (свіжі імпорти без рівня) і невідоме -> None."""
-    digits = "".join(ch for ch in str(lvl or "").split("+")[0] if ch.isdigit())
-    if not digits:
-        return None
-    v = int(digits)
-    return "lo" if v <= 15 else "mid" if v <= 40 else "hi"
 
 
 class H2H:
@@ -81,11 +72,10 @@ def collect(matches, wo, itf_only):
         if col.C.dups != d0:
             return                                   # дубль: CoreCollector його пропустив, H2H теж не чіпаємо
         if len(col.Y) > n0:
-            fg = col.X[n0 * col.K + 2]               # різниця PSR (ознака 2), з боку переможниці
             lg = level_group(m["lvl"])
             wr, lr = m.get("wr"), m.get("lr")
             rk = (math.log(lr) - math.log(wr)) / 3.0 if wr and lr and wr > 0 and lr > 0 else 0.0
-            ex.extend((hs, fg if lg == "hi" else 0.0, fg if lg == "lo" else 0.0, rk))
+            ex.extend((hs, rk))
             meta.append((lg, hg > 0, rk != 0.0))
         if m["gw"] is not None and m["gl"] is not None and not m["ret"]:
             h2h.add(m["w"], m["l"], m["gw"], m["gl"])
@@ -145,8 +135,8 @@ def main():
         X[i * K + K0:(i + 1) * K] = array.array("d", ex[i * E:(i + 1) * E])
     XtX, Xty, nfit = gram(X, col.Y, col.D, K, d2)
     base = list(range(K0))
-    variants = [("базова (16 ознак)", base), ("+ H2H", base + [K0]), ("+ рівень турніру", base + [K0 + 1, K0 + 2]),
-                ("+ рейтинг WTA", base + [K0 + 3]), ("+ усі три", base + [K0, K0 + 1, K0 + 2, K0 + 3])]
+    variants = [(f"базова ({K0} ознак)", base), ("+ H2H", base + [K0]), ("+ рейтинг WTA", base + [K0 + 1]),
+                ("+ обидві", base + [K0, K0 + 1])]
     W = {}
     for nm, idx in variants:
         w = _core_fit(XtX, Xty, idx)                 # уже вектор довжини K: нулі поза idx

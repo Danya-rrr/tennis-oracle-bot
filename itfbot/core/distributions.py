@@ -49,7 +49,7 @@ class CoreCollector:
                 and (m["itf"] or not self.itf_only)):
             w, l, surf, rd = m["w"], m["l"], m["surface"], m["rd"]
             qual = rd in ("Q", "Q1", "Q2", "Q3", "Q4")      # не rd[:1] == "Q": інакше чвертьфінал (QF) рахувався як кваліфікація
-            x, sa, sb = core_x(C, elo, w, l, surf, day, qual)
+            x, sa, sb = core_x(C, elo, w, l, surf, day, qual, lvl=m.get("lvl"))
             K = self.K
             y = m["gw"] / (m["gw"] + m["gl"]) - 0.5
             if self.fit_before is None or m["date"] < self.fit_before:

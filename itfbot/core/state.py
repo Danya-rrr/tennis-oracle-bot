@@ -1,6 +1,7 @@
 """Core Engine: стан (PSR, профілі гравчинь), ознаки матчу."""
 import datetime, math, os, re, sys
 
+from ..util import level_group
 from ..config import (
     G_DRIFT, G_MU_RATE, G_MU_WARMUP, G_OFF_VAR0, G_OFF_VARMIN, G_RHO, G_VAR0, G_VARMAX, HIST_N, SURFACES,
 )
@@ -294,9 +295,11 @@ def _fs(C, p, surf, day, dref=None):
             (720 if brk > 720 else brk if brk > 0 else 0) / 360.0, (8 if busy > 8 else busy) / 8.0)
 
 
-def core_x(C, elo, a, b, surf, day, qual, dref=None):
+def core_x(C, elo, a, b, surf, day, qual, dref=None, lvl=None):
     """Ознаки пари (a проти b). Усі антисиметричні: якщо поміняти гравчинь місцями, знак зміниться.
-    Тому модель без вільного члена завжди дає share(a, b) = 1 - share(b, a)."""
+    Тому модель без вільного члена завжди дає share(a, b) = 1 - share(b, a).
+    lvl — рівень турніру або назва ('15', 'W15 Antalya'); невідомий рівень дає нулі в ознаках рівня (як W25–W40)."""
+    lg = level_group(lvl)
     sa, sb = _fs(C, a, surf, day, dref), _fs(C, b, surf, day, dref)
     fe = elo.prob(a, b, surf) - 0.5
     fg = _sig(sa[0] - sb[0]) - 0.5
@@ -308,7 +311,9 @@ def core_x(C, elo, a, b, surf, day, qual, dref=None):
              sa[5] - sb[5], sa[6] - sb[6], sa[7] - sb[7], sa[8] - sb[8], fg if qual else 0.0,
              # що менш певні рейтинги (мало матчів, давно не грала, база застаріла), то слабше має діяти різниця PSR:
              # вагу цієї ознаки модель вчить сама, і на історії вона від'ємна
-             fg * min(sa[1] + sb[1], 1.0)], sa, sb)
+             fg * min(sa[1] + sb[1], 1.0),
+             # рівень турніру: на W50+ перевага сильнішої в геймах менша, на W10–W15 більша (T-025: хронологічний бектест)
+             fg if lg == "hi" else 0.0, fg if lg == "lo" else 0.0], sa, sb)
 
 
 def _side_full(C, p, surf, day, dref=None):

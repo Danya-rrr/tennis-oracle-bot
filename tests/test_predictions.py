@@ -632,7 +632,7 @@ class FillPickTests(CoreBase):
         ctx = core_ctx()
         _core_index(ctx)
         (n1, s1), (n2, s2) = core_resolve_fs("Blinkova A.", ctx), core_resolve_fs("Heddar H.", ctx)
-        sh = core_match(ctx, n1, n2, "Hard", TODAY.toordinal(), False, s1, s2)["share"]
+        sh = core_match(ctx, n1, n2, "Hard", TODAY.toordinal(), False, s1, s2, lvl=it.get("tournament"))["share"]   # рівень, як у _fill_pick
         self.assertEqual(len(_fill_pick([it], 100, min_share=sh - 0.01, stale_days=0)[0]), 2)
         self.assertEqual(_fill_pick([it], 100, min_share=sh + 0.01, stale_days=0)[0], [])     # друга черга вимкнена (T-025)
         self.assertEqual(_fill_pick.__defaults__[-1], FILL_MIN_SHARE)
@@ -672,6 +672,8 @@ class ToolsTests(unittest.TestCase):
         import sys, tarfile, tempfile, contextlib, io
         sys.path.insert(0, os.path.join(helpers.ROOT, "tools"))
         import make_vps_bundle as MB
+        from itfbot.config import SECRET_SOURCES
+        self.assertLessEqual({f for _env, f in SECRET_SOURCES}, MB.SECRETS)        # кожен ключ проєкту виключено (T-026: .cito_key)
         with tempfile.TemporaryDirectory() as d:
             with contextlib.redirect_stdout(io.StringIO()):
                 MB.main([d, "--code-only"])

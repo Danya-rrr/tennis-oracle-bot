@@ -37,7 +37,8 @@ cd ~/itf_bot
 read -s -p "Apify: " k; echo "$k" > .apify_token; unset k
 read -s -p "OddsPapi: " k; echo "$k" > .oddspapi_key; unset k
 read -s -p "Telegram-бот (@BotFather): " k; echo "$k" > .telegram_token; unset k
-chmod 600 .apify_token .oddspapi_key .telegram_token
+read -s -p "Cito API (безкоштовний, необов'язково): " k; echo "$k" > .cito_key; unset k
+chmod 600 .apify_token .oddspapi_key .telegram_token .cito_key
 python3 itf_bot.py tg-test --find-chat     # спершу напиши своєму боту в Telegram будь-що
 echo НОМЕР_ЧАТУ > .telegram_chat
 ```
@@ -107,6 +108,9 @@ bash ~/itf_bot/tools/vps_bot.sh rollback ~/itf_bot_backups/code_<час>.tar  # 
 ```
 
 Стан роботи: `bash ~/itf_bot/tools/vps_bot.sh status`.
+
+Після оновлення, що змінює ознаки моделі (як T-026, 01.12.2026), один раз `python3 itf_bot.py build` на сервері: інакше `auto`
+без нових результатів зупиниться з проханням перебудувати модель.
 
 Після переїзду на сервер `auto` удома більше не запускати: журнали й облік квоти OddsPapi мають вестись в одному місці.
 

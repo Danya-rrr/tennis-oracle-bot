@@ -165,7 +165,7 @@ class CallSitesTests(unittest.TestCase):
                         found.append((rel, fn.name, c.func.id))
         plain = sorted({(r, f) for r, f, k in found if k == "build"})
         self.assertEqual(plain, [("itfbot/auto.py", "_auto_run"), ("itfbot/cli.py", "_build_cmd")])
-        self.assertEqual(sum(1 for r, f, k in found if k == "build_or_skip"), 4)       # 24.11.2026: гілку auto --results-source cp прибрано
+        self.assertEqual(sum(1 for r, f, k in found if k == "build_or_skip"), 5)       # 24.11.2026: гілку auto --results-source cp прибрано; 01.12.2026: + cito_cmd (T-026)
         src = open(os.path.join(ROOT, "itfbot", "auto.py"), encoding="utf-8").read()
         self.assertIn("except ModelFrozen as e:", src)
 

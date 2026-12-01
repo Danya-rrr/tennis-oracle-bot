@@ -547,7 +547,7 @@ def _fill_pick(items, budget_usd, fresh_days=21, min_share=FILL_MIN_SHARE, *, st
         q = _truthy(it.get("isQualification")) or "qualif" in str(it.get("tournamentStage", "")).lower()
         _w, day, _wd = _item_when(it)
         try:
-            ev = core_match(ctx, n1, n2, _surf_norm(it.get("surface")), day, q, s1, s2)
+            ev = core_match(ctx, n1, n2, _surf_norm(it.get("surface")), day, q, s1, s2, lvl=str(it.get("tournament", "")))
         except SystemExit:
             continue
         if ev["share"] >= min_share:

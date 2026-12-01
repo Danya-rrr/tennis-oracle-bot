@@ -1,4 +1,4 @@
-"""tools/feature_research.py (T-025): рівень турніру, H2H лише з минулого, прогін на синтетичній базі без запису на диск."""
+"""tools/feature_research.py (T-025): H2H лише з минулого, прогін на синтетичній базі без запису на диск."""
 import contextlib, io, os, sys, unittest
 from unittest import mock
 
@@ -9,12 +9,7 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 import feature_research as FR   # noqa: E402
 
 
-class LevelAndH2H(unittest.TestCase):
-    def test_level_groups(self):
-        for lvl, g in (("10", "lo"), ("15", "lo"), ("25", "mid"), ("40", "mid"), ("50", "hi"), ("50+H", "hi"), ("100", "hi"),
-                       ("S", None), ("", None), (None, None)):
-            self.assertEqual(FR.level_group(lvl), g, lvl)
-
+class H2HFeature(unittest.TestCase):
     def test_h2h_is_antisymmetric_and_shrunk(self):
         h = FR.H2H()
         self.assertEqual(h.share("A", "B"), (0.0, 0))                     # зустрічей не було: ознака 0
@@ -34,8 +29,8 @@ class RunOnSyntheticBase(TmpCase):
         with mock.patch.object(sys, "argv", ["feature_research.py", "--eval-from", "20250101"]), contextlib.redirect_stdout(out):
             FR.main()
         txt = out.getvalue()
-        self.assertIn("базова (16 ознак)", txt)
-        self.assertIn("+ усі три", txt)
+        self.assertIn("базова (", txt)
+        self.assertIn("+ обидві", txt)
         self.assertEqual(sorted(os.listdir(self.tmp)), before)
 
     def test_h2h_feature_uses_only_earlier_meetings(self):

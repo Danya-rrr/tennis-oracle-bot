@@ -9,7 +9,7 @@
   vps_bot.sh              копія tools/vps_bot.sh (setup / update / cron / check / status)
   README_VPS.md           копія docs/DEPLOY.md
   SHA256SUMS
-Ключі (.apify_token, .telegram_token, .telegram_chat, .oddspapi_key, .env) у комплект не потрапляють НІКОЛИ: шляхи до них
+Ключі (.apify_token, .telegram_token, .telegram_chat, .oddspapi_key, .cito_key, .env) у комплект не потрапляють НІКОЛИ: шляхи до них
 відкидаються явно, навіть якщо їх додати до переліку. Лише stdlib.
 """
 import argparse, glob, hashlib, os, shutil, sys, tarfile
@@ -19,7 +19,7 @@ CODE = ["itf_bot.py", "itfbot", "tools", "tests", "docs", "examples", "CLAUDE.md
 STATE_FILES = ["model.json", "dq.json", "odds_history.csv", "predictions.csv", "core_log.csv", "core_runs.csv", "positions.csv",
                "aliases.csv", "identity_log.jsonl", "imports_log.jsonl", "data_provenance.jsonl", "oddspapi_markets.json",
                "oddspapi_usage.json", "b5_log.jsonl", "schedule.json"]
-SECRETS = {".apify_token", ".telegram_token", ".telegram_chat", ".oddspapi_key", ".env"}
+SECRETS = {".apify_token", ".telegram_token", ".telegram_chat", ".oddspapi_key", ".cito_key", ".env"}
 
 
 def _skip(ti):

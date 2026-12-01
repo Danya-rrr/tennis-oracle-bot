@@ -28,7 +28,7 @@ itfbot/           пакет; залежності йдуть строго вн�
   config.py util.py betting.py   константи/шляхи, дрібні спільні функції, податок і Келлі
   data.py ratings.py model.py    база Sackmann, Elo/Totals, build + model.json
   core/                          Core Engine: state (PSR) -> scoring -> distributions -> match
-  integrations/                  apify, oddspapi, telegram, flashscore
+  integrations/                  apify, oddspapi, telegram, flashscore, cito (безкоштовні результати ITF Women, 30 днів)
   journals/                      core_log.csv, positions.csv, predictions.csv (прогнози + факт, pred-review)
   calibration.py                 поправка P(менше) за результатами 2026 — шар виводу, модель і правила відбору не змінює
   auto.py core_cmds.py           щоденний запуск (Apify, запасний розклад з OddsPapi); card, core

@@ -44,7 +44,7 @@
 | core.distributions | config, core.scoring, core.state, util | — |
 | core.match | config, core.distributions, core.scoring, core.state, integrations.flashscore, model, players | dataquality, identity, ratings |
 | core.scoring | config, core.state | — |
-| core.state | config | — |
+| core.state | config, util | — |
 | core_cmds | books, calibration, config, core.match, core.scoring, core.state, integrations.oddspapi, integrations.telegram, journals.core_log, journals.positions, journals.predictions, matchgate, multis, util | — |
 | data | config | expguard, identity, util |
 | dataaudit | config, data, util | backfill_guard, expguard, identity |
@@ -58,7 +58,7 @@
 | identity_cmds | data, identity | expguard |
 | integrations.apify | config, core.match, core.state, data, integrations.flashscore, model, util | expguard |
 | integrations.cito | config, integrations.flashscore, util | model |
-| integrations.flashscore | config, data, model, util | expguard, journals.predictions |
+| integrations.flashscore | config, data, model, util | expguard |
 | integrations.oddspapi | clv, config, core.distributions, core.match, core.state, integrations.telegram, matchgate, matchid, scope, util | — |
 | integrations.telegram | calibration, config, core.match, core.state, multis, util | — |
 | journals.core_log | config, core.distributions, core.match, core.state, data, journals.positions, util | — |

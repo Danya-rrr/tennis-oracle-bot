@@ -11,7 +11,7 @@
 #        --fill-usd: свіжі матчі гравчинь із завтрашніх пар-кандидаток (Apify, стеля $ на запуск) — у вечірньому запуску; з --evening off — у ранковому
 #   bash vps_bot.sh status                                             # останні запуски, прогнози, crontab
 #
-# Ключі (.apify_token, .telegram_token, .telegram_chat, .oddspapi_key) скрипт не читає й не переносить: їх кладеш руками (docs/DEPLOY.md, крок 3).
+# Ключі (.apify_token, .telegram_token, .telegram_chat, .oddspapi_key, .cito_key) скрипт не читає й не переносить: їх кладеш руками (docs/DEPLOY.md, крок 3).
 # Блок cron контуру A (# >>> tracka) цей скрипт не чіпає; обидва працюють під тим самим замком /tmp/itf.lock.
 set -euo pipefail
 ROOT="${ITF_ROOT:-$HOME/itf_bot}"
@@ -80,7 +80,7 @@ check)
   echo "== Python: $(python3 -V 2>&1)"
   for f in itf_bot.py model.json dq.json; do [ -f "$f" ] && echo "   є $f" || echo "   НЕМАЄ $f"; done
   echo "   файлів бази в data/: $(ls data/*.csv 2>/dev/null | wc -l)"
-  for f in .apify_token .telegram_token .telegram_chat .oddspapi_key; do [ -s "$f" ] && echo "   ключ $f: є" || echo "   ключ $f: НЕМАЄ"; done
+  for f in .apify_token .telegram_token .telegram_chat .oddspapi_key .cito_key; do [ -s "$f" ] && echo "   ключ $f: є" || echo "   ключ $f: НЕМАЄ"; done
   echo "== preflight"
   python3 itf_bot.py preflight || true
   echo "== Telegram"

@@ -237,7 +237,7 @@ def main():
     cd.add_argument("--oddspapi-max", type=int, default=OP_MAX, dest="oddspapi_max")
     cd.add_argument("--oddspapi-month-cap", type=int, default=OP_MONTH_CAP, dest="oddspapi_month_cap")
     cd.add_argument("p1"); cd.add_argument("p2"); cd.add_argument("--surface", default=""); cd.add_argument("--date", default="", help="день матчу РРРР-ММ-ДД (за замовч. сьогодні)")
-    cd.add_argument("--qual", action="store_true", help="матч кваліфікації"); cd.add_argument("--tournament", default="")
+    cd.add_argument("--qual", action="store_true", help="матч кваліфікації"); cd.add_argument("--tournament", default="", help="назва турніру, напр. \"W15 Antalya\": рівень W15…W100 модель враховує")
     cd.add_argument("--odds1", type=float, help="кеф на перемогу першої"); cd.add_argument("--odds2", type=float, help="кеф на перемогу другої")
     cd.add_argument("--lines", default="", help='тотали менше: "15.5=2.11 14.5=1.90"'); cd.add_argument("--hcp", default="", help='фора фаворитки по геймах: "8.5=2.11 9.5=1.90"')
     cd.add_argument("--s1", default="", help='точний рахунок 1-го сету: "6-0=2.66"')

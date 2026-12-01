@@ -104,14 +104,17 @@ def _core_ctx_or_exit():
 
 
 def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=None, quoted=None, tax=DEFAULT_TAX,
-               bankroll=None, min_share=CORE_MIN_SHARE, min_score=CORE_MIN_SCORE, meta=None, manual=False):
+               bankroll=None, min_share=CORE_MIN_SHARE, min_score=CORE_MIN_SCORE, meta=None, manual=False, lvl=None):
     """Повна оцінка матчу n1 - n2. odds12 = (кеф на n1, кеф на n2); quoted = [(тип, ключ, кеф)], тип U/H/S.
+    lvl — рівень турніру ('W15 Antalya', 25); без нього береться назва турніру з meta["t"], якщо є.
     Нічого не друкує: повертає словник для показу і журналу."""
     C, elo = ctx["C"], ctx["elo"]
     # Якщо база свіжа, дні рахуємо до дня матчу. Якщо стара, то перерву й навантаження міряємо до кінця бази:
     # інакше всі гравчині виглядали б так, ніби давно не грають, хоча база просто не знає їхніх свіжих матчів.
     dref = day if day - ctx["day"] <= 10 else ctx["day"] + 3
-    x, _, _ = core_x(C, elo, n1, n2, surf, day, qual, dref)
+    if lvl is None and meta:
+        lvl = meta.get("t")
+    x, _, _ = core_x(C, elo, n1, n2, surf, day, qual, dref, lvl)
     s = min(max(0.5 + sum(wk * xk for wk, xk in zip(ctx["w"], x)), 0.03), 0.97)
     fav1 = s >= 0.5
     fav, dog = (n1, n2) if fav1 else (n2, n1)

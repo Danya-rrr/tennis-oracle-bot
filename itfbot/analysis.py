@@ -339,7 +339,7 @@ def run_analysis(a, quoted=None, tax=None):
     o12 = (a.odds1, a.odds2) if (a.odds1 or a.odds2) else None
     qd = quoted if quoted is not None else _quoted(a.lines, a.hcp, a.s1)
     ev = core_match(ctx, names[0][0], names[1][0], _surf_norm(a.surface), day, a.qual, names[0][1], names[1][1], o12,
-                    qd, a.tax if tax is None else tax, a.bankroll)
+                    qd, a.tax if tax is None else tax, a.bankroll, lvl=getattr(a, "level", None))
     prior = [r for r in _read_core_log() if r.get("match_day") == datetime.date.fromordinal(day).isoformat()
              and frozenset((r.get("p1"), r.get("p2"))) == frozenset((ev["n1"], ev["n2"]))]
     age = a.odds_age_min * 60 if a.odds_age_min is not None else None

@@ -6,7 +6,7 @@ from .. import model
 from ..config import DATA_DIR, MODEL_FILE
 from ..data import load_matches
 from ..model import load_model
-from ..util import _ascii, _days, _truthy, load_items
+from ..util import _ascii, _days, _truthy, load_items, same_player
 
 
 def _fs_parse_name(name):
@@ -127,7 +127,6 @@ def import_flashscore_cmd(a):
         existing[frozenset((m["w"], m["l"]))].append(m["date"])
         if m["sets"]:
             by_sets[tuple(m["sets"])].append((_days(m["date"]), m["w"], m["l"]))
-    from ..journals.predictions import same_player      # тут, а не на рівні модуля: journals залежить від core, core — від integrations
 
     st = defaultdict(int)
     out = {"W": [], "M": []}

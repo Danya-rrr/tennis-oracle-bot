@@ -252,6 +252,54 @@ def _days(d):
     return datetime.date(y, m, dd).toordinal()
 
 
+# Нечітке порівняння імен (перенесено з journals/predictions, T-026: потрібне й імпорту результатів без циклу імпортів).
+# частицы фамилий: общая частица — ещё не общая фамилия ('Noemy De Bessa' и 'Nina De Souza')
+_PARTICLES = frozenset("de da di do du dos das del della der den van von la le el".split())
+
+
+def _toks(name):
+    """Части имени без диакритики: (слова от 2 букв, инициалы). 'Dorofeeva-Rybas F.' -> ({'dorofeeva', 'rybas'}, {'f'}).
+    Слова из 2 букв — тоже фамилии: Li, Ng, Ma; но короткое слово с точкой в конце — сокращённое имя ('Garcia Cid Ma.' — María;
+    'St.' в середине 'Anna St. John' не трогаем)."""
+    s = re.sub(r"\b([a-z])[a-z]{1,2}\.\s*$", r"\1", _ascii(name).lower().translate(_LATIN))
+    t = re.sub(r"[^a-z ]+", " ", s).split()
+    return {x for x in t if len(x) > 1}, {x for x in t if len(x) == 1}
+
+
+def same_player(a, b):
+    """Одна ли это игрок под разными написаниями: OddsPapi даёт 'Felitsata Dorofeeva-Rybas', Apify — 'Dorofeeva-Rybas F.'.
+    Нужна общая фамилия (слово от 2 букв; одна общая частица de/van/el не считается, если у обоих есть и другие слова),
+    а инициалы, если есть, должны совпасть с первой буквой какого-то слова другого имени."""
+    if a == b:
+        return True
+    (wa, ia), (wb, ib) = _toks(a), _toks(b)
+    common = wa & wb
+    if not common:
+        return False
+    if common <= _PARTICLES and wa - _PARTICLES and wb - _PARTICLES:   # 'Le T.' и 'Thi Le' — да: кроме 'le' слов нет
+        return False
+    ra, rb = wa - wb - _PARTICLES, wb - wa - _PARTICLES   # имена, кроме общей фамилии: Giorgia/Georgia — да, Mirra/Erika (сёстры) — нет
+    if ra and rb and not any(x[0] == y[0] for x in ra for y in rb):
+        return False
+    if ra and rb and not ia and not ib and all(len(x) == 2 for x in common):
+        return False                               # два полных имени, общее лишь короткое слово: 'Yu Li' и 'Yu Liu' — разные
+    for ini, words, inis in ((ia, wb, ib), (ib, wa, ia)):
+        if ini and not any(any(w.startswith(c) for w in words) or c in inis for c in ini):
+            return False
+    return True
+
+
+def level_group(x):
+    """Група рівня турніру для ознаки моделі (T-026): 'lo' = W10–W15, 'mid' = W25–W40, 'hi' = W50 і вище; None = невідомо.
+    Приймає рівень із бази ('15', '50+H'), назву турніру ('W15 Antalya 9', 'ITF W75 Trnava') або число (--level 25)."""
+    s = str(x if x is not None else "").strip().upper()
+    m_ = re.match(r"^(\d+)", s) or re.search(r"(?:^|\s)W(\d+)\b", s)
+    if not m_:
+        return None
+    v = int(m_.group(1))
+    return "lo" if v <= 15 else "mid" if v <= 40 else "hi"
+
+
 def _surf_norm(s):
     s = (s or "").lower()
     return "Clay" if "clay" in s or "ґрунт" in s or "грунт" in s else "Grass" if "grass" in s or "трав" in s \
