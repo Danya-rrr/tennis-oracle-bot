@@ -1,10 +1,11 @@
 """integrations/apify.py наскрізно на заглушці мережі: backfill (кошторис, --file, повний запуск), fill / sol_fill, імпорт без дублів."""
-import csv, glob, json, os, unittest
+import csv, datetime, glob, json, os, unittest
+from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, run_cli
 from netfake import FakeNet
 from itfbot.integrations import apify
-from itfbot.integrations.apify import _cp_import, _fill_pick, _sol_save_odds
+from itfbot.integrations.apify import _cp_import, _fill_pick, _fill_tier2, _sol_save_odds
 
 
 def cp_item(w, l, score="6-1 6-2", d="2026-11-10", mid="m1", **kw):
@@ -192,6 +193,67 @@ class Fill(ApifyBase):
         json.dump({"Blinkova A.": __import__("datetime").date.today().isoformat()}, open(self.path("data", ".sol_players.json"), "w"))
         names3, _ = _fill_pick(items, 1.0, 21, 0.55)
         self.assertEqual(names3, ["Heddar H."])                                            # недавно підтягнуту не беремо вдруге
+
+
+def side(name, n=30, age=5, var=0.02):
+    return {"name": name, "n": n, "age": age if n else None, "var": var}
+
+
+def ev_of(share, fav, dog):
+    return {"share": share, "F": fav, "D": dog}
+
+
+class FillTier2(unittest.TestCase):
+    """T-025: друга черга fill — застарілі або тонкі дані в парі, що після оновлення може стати кандидатом."""
+    def test_stale_dog_in_plausible_pair_is_picked_alone(self):
+        got = _fill_tier2(ev_of(0.60, side("F"), side("D", age=150, var=0.30)), 30)
+        self.assertIsNotNone(got)
+        self.assertGreaterEqual(got[0], apify.CORE_MIN_SHARE)
+        self.assertEqual(got[1], ["D"])                                    # свіжу фаворитку не тягнемо
+
+    def test_thin_or_unknown_player_counts_as_needing_data(self):
+        self.assertEqual(_fill_tier2(ev_of(0.62, side("F", n=4), side("D")), 30)[1], ["F"])
+        self.assertEqual(_fill_tier2(ev_of(0.62, side("F"), side("D", n=0, var=0.36)), 30)[1], ["D"])
+
+    def test_fresh_pair_is_not_picked(self):
+        self.assertIsNone(_fill_tier2(ev_of(0.62, side("F", age=30), side("D", age=3)), 30))   # рівно на межі ще свіжа
+
+    def test_pair_that_cannot_reach_candidate_share_is_not_picked(self):
+        self.assertIsNone(_fill_tier2(ev_of(0.52, side("F", age=200, var=0.0), side("D", age=200, var=0.0)), 30))
+
+    def test_disabled(self):
+        for off in (0, None, -1):
+            self.assertIsNone(_fill_tier2(ev_of(0.60, side("F", age=400), side("D", age=400, var=0.3)), off))
+
+
+class FillPickTiers(ApifyBase):
+    """_fill_pick на керованих оцінках: перша черга (розрив) іде першою, друга — на залишок бюджету, лише потрібні гравчині."""
+    EVS = {("Gap A.", "Gap B."): ev_of(0.80, side("Gap A."), side("Gap B.")),
+           ("Old A.", "Old B."): ev_of(0.60, side("Old A."), side("Old B.", age=200, var=0.30)),
+           ("Close A.", "Close B."): ev_of(0.62, side("Close A.", age=90, var=0.20), side("Close B.", n=0, var=0.36)),
+           ("Fresh A.", "Fresh B."): ev_of(0.60, side("Fresh A."), side("Fresh B."))}
+
+    def pick(self, budget, **kw):
+        items = [{"tour": "ITF Women", "tournament": "W15 X", "status": "scheduled", "homePlayer": h, "awayPlayer": a,
+                  "startTime": "2026-11-14T09:00:00"} for h, a in self.EVS]
+        with mock.patch.object(apify, "core_ctx", lambda: {}), mock.patch.object(apify, "_core_index", lambda c: None),                 mock.patch.object(apify, "core_resolve_fs", lambda nm, c: (nm, "ok")),                 mock.patch.object(apify, "core_match", lambda c, n1, n2, *a, **k: self.EVS[(n1, n2)]):
+            return _fill_pick(items, budget, 21, 0.75, **kw)
+
+    def test_gap_pairs_first_then_stale_by_optimistic_share(self):
+        names, est = self.pick(100.0)
+        self.assertEqual(names, ["Gap A.", "Gap B.", "Close A.", "Close B.", "Old B."])
+        self.assertAlmostEqual(est, 5 * apify.SOL_PER_PLAYER * apify.SOL_PRICE)
+
+    def test_budget_is_spent_on_gap_pairs_before_stale_players(self):
+        names, _ = self.pick(3 * apify.SOL_PER_PLAYER * apify.SOL_PRICE + 1e-9)
+        self.assertEqual(names, ["Gap A.", "Gap B.", "Close A."])
+
+    def test_second_tier_can_be_disabled(self):
+        self.assertEqual(self.pick(100.0, stale_days=0)[0], ["Gap A.", "Gap B."])
+
+    def test_recently_filled_players_are_skipped_in_second_tier(self):
+        json.dump({"Old B.": datetime.date.today().isoformat()}, open(self.path("data", ".sol_players.json"), "w"))
+        self.assertNotIn("Old B.", self.pick(100.0)[0])
 
 
 if __name__ == "__main__":

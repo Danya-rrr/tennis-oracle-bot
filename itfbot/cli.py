@@ -68,7 +68,7 @@ from .oddshist import odds_hist_import_cmd
 from .b5 import b5_clv_cmd, b5_collect_cmd, b5_report_cmd, b5_settle_cmd, b5_verify_cmd
 from .backtests import backtest, backtest_totals, simulate_cmd, tune_cmd
 from .basic_cmds import find
-from .config import CORE_MIN_SCORE, CORE_MIN_SHARE, DEFAULT_TAX, FILL_MIN_SHARE, TENDENCY_K
+from .config import CORE_MIN_SCORE, CORE_MIN_SHARE, DEFAULT_TAX, FILL_MIN_SHARE, FILL_STALE_DAYS, TENDENCY_K
 from .core_cmds import card_cmd, core_cmd
 from .data import download
 from .integrations.apify import backfill_cmd, fill_cmd
@@ -169,14 +169,19 @@ def main():
                     help="apify = повний розклад Flashscore ($0.004 за матч; якщо Apify недоступний, сам переходить на OddsPapi); "
                          "oddspapi = 1 безкоштовний запит, але не всі турніри")
     au.add_argument("--fill-usd", type=float, default=0.0, dest="fill_usd",
-                    help="підтягнути свіжі матчі гравчинь із пар з розривом, не більше стільки $ за запуск (напр. 1.0)")
+                    help="підтягнути свіжі матчі гравчинь із пар з розривом, потім із застарілими даними, не більше стільки $ за запуск (напр. 1.0)")
     au.add_argument("--fill-min-share", type=float, default=FILL_MIN_SHARE, dest="fill_min_share",
                     help=f"підтягувати лише пари, де фаворитці очікувано не менше цієї частки геймів (за замовч. {FILL_MIN_SHARE})")
+    au.add_argument("--fill-stale-days", type=int, default=FILL_STALE_DAYS, dest="fill_stale_days",
+                    help=f"на залишок бюджету fill: гравчині, чий останній матч у базі старший за стільки днів або з < 10 матчами, "
+                         f"з пар, що можуть стати кандидатами (за замовч. {FILL_STALE_DAYS}; 0 = вимкнути)")
     fl = sub.add_parser("fill", help="свіжі матчі гравчинь (Apify sports-odds-lab, $0.005 за матч, разом із кефами на тотал); без --yes лише кошторис")
     fl.add_argument("names", nargs="*", help="імена як у розкладі: \"Bosio V.\" \"Konishi Silva J.\"; без імен - пари з розривом із schedule.json")
     fl.add_argument("--file", help="JSON розкладу (за замовч. schedule.json)"); fl.add_argument("--usd", type=float, default=1.0, help="стеля витрат за запуск, $")
     fl.add_argument("--years", nargs="+", help="сезони, за замовч. поточний"); fl.add_argument("--fresh-days", type=int, default=21, dest="fresh_days")
     fl.add_argument("--min-share", type=float, default=FILL_MIN_SHARE, dest="min_share", help="без імен: лише пари, де фаворитці очікувано не менше цієї частки геймів")
+    fl.add_argument("--stale-days", type=int, default=FILL_STALE_DAYS, dest="stale_days",
+                    help=f"без імен: на залишок бюджету гравчині із застарілими (старші за N днів) чи тонкими даними (за замовч. {FILL_STALE_DAYS}; 0 = вимкнути)")
     fl.add_argument("--yes", action="store_true"); fl.add_argument("--no-build", action="store_true", dest="no_build")
     fl.add_argument("--tendency-k", type=float, default=64.0, dest="tendency_k"); fl.add_argument("--shift-scale", type=float, default=0.75, dest="shift_scale")
     bf = sub.add_parser("backfill", help="поповнити базу результатами за період (Apify crawlplant); без --yes лише кошторис")

@@ -3,7 +3,8 @@ import argparse, csv, datetime, http.client, json, math, os, re, sys, urllib.req
 from collections import defaultdict
 
 from .. import model
-from ..config import APIFY_CAP_MARGIN, APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, HERE, MODEL_FILE
+from ..config import (APIFY_CAP_MARGIN, APIFY_MATCH_USD, APIFY_START_USD, CORE_MIN_SHARE, DATA_DIR, FAV_MIN_N, FILL_MIN_SHARE,
+                      FILL_STALE_DAYS, HERE, MODEL_FILE)
 from ..core.match import _core_index, core_ctx, core_match, core_resolve_fs
 from ..core.state import NoCore, _dstr, _me
 from ..data import load_matches
@@ -501,8 +502,25 @@ def sol_fill(names, token, max_usd, years=None, quiet=False):
     return added, usd
 
 
-def _fill_pick(items, budget_usd, fresh_days=21, min_share=FILL_MIN_SHARE):
-    """Кого підтягувати: гравчині з пар, де за базою вже видно розрив (частка геймів ≥ min_share), спершу найбільший розрив.
+def _fill_tier2(ev, stale_days):
+    """Друга черга fill для пари нижче порогу розриву: чи варто оновити дані, і кого саме.
+    Беремо пару, якщо в однієї з гравчинь застарілі (останній матч у базі старший за stale_days) або тонкі (< FAV_MIN_N матчів)
+    дані, а частка геймів з поправкою на невизначеність рейтингів (дзеркально до песимістичної) дотягує до CORE_MIN_SHARE:
+    тобто після оновлення пара може стати кандидатом. -> (оптимістична частка, [імена з бази, кого тягнути]) або None."""
+    if not stale_days or stale_days <= 0:
+        return None
+    need = [S["name"] for S in (ev["F"], ev["D"]) if S["n"] < FAV_MIN_N or S["age"] is None or S["age"] > stale_days]
+    if not need:
+        return None
+    u = ev["share"]
+    hi = u + max(0.02, 0.5 * u * (1.0 - u) * math.sqrt(ev["F"]["var"] + ev["D"]["var"]))
+    return (hi, need) if hi >= CORE_MIN_SHARE else None
+
+
+def _fill_pick(items, budget_usd, fresh_days=21, min_share=FILL_MIN_SHARE, *, stale_days=FILL_STALE_DAYS):
+    """Кого підтягувати. Перша черга: обидві гравчині з пар, де за базою вже видно розрив (частка геймів ≥ min_share),
+    спершу найбільший розрив. Друга черга, на залишок бюджету: гравчині із застарілими чи тонкими даними з пар, які після
+    оновлення можуть стати кандидатами (_fill_tier2), спершу найбільша оптимістична частка; stale_days=0 вимикає її.
     Пропускає тих, кого підтягували за останні fresh_days днів. -> (імена з розкладу, кошторис $)."""
     try:
         ctx = core_ctx()
@@ -512,7 +530,7 @@ def _fill_pick(items, budget_usd, fresh_days=21, min_share=FILL_MIN_SHARE):
     c = _sol_cache()
     today = datetime.date.today()
     recent = {n for n, d in c.items() if (today - datetime.date.fromisoformat(d)).days < fresh_days}
-    pairs = []
+    pairs, extra = [], []
     for it in items:
         if _truthy(it.get("isDoubles")) or str(it.get("status", "")).lower() not in ("scheduled", "live", ""):
             continue
@@ -534,10 +552,16 @@ def _fill_pick(items, budget_usd, fresh_days=21, min_share=FILL_MIN_SHARE):
             continue
         if ev["share"] >= min_share:
             pairs.append((ev["share"], h, w_))
+            continue
+        t2 = _fill_tier2(ev, stale_days)
+        if t2:
+            sched = {n1: h, n2: w_}
+            extra.append((t2[0], tuple(sched[n] for n in t2[1])))
     pairs.sort(reverse=True)
+    extra.sort(reverse=True)
     out, est = [], 0.0
-    for _sh, h, w_ in pairs:
-        for nm in (h, w_):
+    for group in [(h, w_) for _sh, h, w_ in pairs] + [g for _hi, g in extra]:
+        for nm in group:
             if nm in recent or nm in out:
                 continue
             if est + SOL_PER_PLAYER * SOL_PRICE > budget_usd:
@@ -557,9 +581,10 @@ def fill_cmd(a):
         if not os.path.exists(path):
             sys.exit(f"Немає розкладу {path}: спершу auto, або дай імена: {_me()} fill \"Bosio V.\" \"Konishi Silva J.\"")
         items = load_items(path)
-        names, est = _fill_pick(items, a.usd, a.fresh_days, getattr(a, "min_share", None) or FILL_MIN_SHARE)
+        names, est = _fill_pick(items, a.usd, a.fresh_days, getattr(a, "min_share", None) or FILL_MIN_SHARE,
+                                stale_days=getattr(a, "stale_days", FILL_STALE_DAYS))
     if not names:
-        print("Нікого підтягувати: або пар із розривом немає, або всіх уже підтягнуто за останні дні.")
+        print("Нікого підтягувати: немає пар із розривом чи із застарілими даними, або всіх уже підтягнуто за останні дні.")
         return
     cap = round(max(a.usd, 0.05), 2)
     print(f"Гравчинь: {len(names)} ({', '.join(names[:12])}{' …' if len(names) > 12 else ''})")

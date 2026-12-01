@@ -633,8 +633,8 @@ class FillPickTests(CoreBase):
         _core_index(ctx)
         (n1, s1), (n2, s2) = core_resolve_fs("Blinkova A.", ctx), core_resolve_fs("Heddar H.", ctx)
         sh = core_match(ctx, n1, n2, "Hard", TODAY.toordinal(), False, s1, s2)["share"]
-        self.assertEqual(len(_fill_pick([it], 100, min_share=sh - 0.01)[0]), 2)
-        self.assertEqual(_fill_pick([it], 100, min_share=sh + 0.01)[0], [])
+        self.assertEqual(len(_fill_pick([it], 100, min_share=sh - 0.01, stale_days=0)[0]), 2)
+        self.assertEqual(_fill_pick([it], 100, min_share=sh + 0.01, stale_days=0)[0], [])     # друга черга вимкнена (T-025)
         self.assertEqual(_fill_pick.__defaults__[-1], FILL_MIN_SHARE)
 
 

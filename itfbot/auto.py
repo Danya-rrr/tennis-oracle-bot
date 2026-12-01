@@ -1,7 +1,7 @@
 """Щоденний запуск auto: результати -> огляд учорашніх прогнозів -> розклад (Apify або OddsPapi) -> прогнози."""
 import argparse, csv, datetime, glob, json, os, re, unicodedata
 
-from .config import APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, HERE
+from .config import APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, FILL_STALE_DAYS, HERE
 from .core.state import NoCore
 from .core_cmds import core_scan_cmd
 from .integrations.apify import (
@@ -91,9 +91,11 @@ def _auto_run(a):
             notes.append("⚠ Подтягивание игроков пропущено: нет ключа Apify (.apify_token).")
             print("   " + notes[-1])
     if getattr(a, "fill_usd", 0) and a.fill_usd > 0 and token:
-        names, est = _fill_pick(sch, a.fill_usd, min_share=getattr(a, "fill_min_share", None) or FILL_MIN_SHARE)
+        names, est = _fill_pick(sch, a.fill_usd, min_share=getattr(a, "fill_min_share", None) or FILL_MIN_SHARE,
+                                stale_days=getattr(a, "fill_stale_days", FILL_STALE_DAYS))
         if names:
-            print(f"+  Свіжі матчі гравчинь із пар з розривом: {len(names)}, кошторис ≈ ${est:.2f}, стеля ${a.fill_usd:.2f}...")
+            print(f"+  Свіжі матчі гравчинь (пари з розривом, потім застарілі дані): {len(names)}, кошторис ≈ ${est:.2f}, "
+                  f"стеля ${a.fill_usd:.2f}...")
             try:
                 added, usd = sol_fill(names, token, a.fill_usd, quiet=True)
                 cost += usd
@@ -102,7 +104,7 @@ def _auto_run(a):
                 print(f"   пропущено: {str(e.code)[:200]}")
                 notes.append(f"⚠ Подтягивание игроков не удалось ({str(e.code)[:150]}). Прогнозы — по базе без него.")
         else:
-            print("+  Підтягувати матчі гравчинь не треба (усіх уже оновлено або пар із розривом немає).")
+            print("+  Підтягувати матчі гравчинь не треба (усіх уже оновлено або немає пар із розривом чи застарілими даними).")
     if pending_build:
         print("   Перебудова моделі (кілька хвилин)...")
         build_or_skip(a)
