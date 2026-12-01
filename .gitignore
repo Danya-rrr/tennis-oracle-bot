@@ -4,6 +4,7 @@
 /.telegram_token
 /.telegram_chat
 /.oddspapi_key
+/.cito_key
 
 # python
 __pycache__/
