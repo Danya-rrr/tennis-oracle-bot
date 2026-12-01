@@ -58,7 +58,7 @@
 | identity_cmds | data, identity | expguard |
 | integrations.apify | config, core.match, core.state, data, integrations.flashscore, model, util | expguard |
 | integrations.cito | config, integrations.flashscore, util | model |
-| integrations.flashscore | config, data, model, util | expguard |
+| integrations.flashscore | config, data, model, util | expguard, journals.predictions |
 | integrations.oddspapi | clv, config, core.distributions, core.match, core.state, integrations.telegram, matchgate, matchid, scope, util | — |
 | integrations.telegram | calibration, config, core.match, core.state, multis, util | — |
 | journals.core_log | config, core.distributions, core.match, core.state, data, journals.positions, util | — |

@@ -78,6 +78,26 @@ class Pull(ModelCase):
             self.assertEqual(cito_pull(YDAY, YDAY, max_credits=5, quiet=True)[0], 0)
         self.assertEqual(len(self.fs_rows()), 2)
 
+    def test_same_match_with_abbreviated_name_is_not_imported_twice(self):
+        with FakeNet(lambda u, d, h: page([row("Zed Unknownova", FAV_A, "f1", sets=((6, 3), (7, 5)))])):
+            self.assertEqual(cito_pull(YDAY, YDAY, quiet=True)[0], 1)
+        other = [{"isDoubles": False, "status": "finished", "winner": "away", "matchId": "fsX", "score": "3-6 5-7",
+                  "homePlayer": FAV_A, "awayPlayer": "Unknownova Z.", "tour": "ITF Women", "tournament": "W15 Antalya 9",
+                  "date": (YDAY - datetime.timedelta(days=1)).isoformat(), "surface": "Clay"},
+                 {"isDoubles": False, "status": "finished", "winner": "away", "matchId": "fsY", "score": "6-3 5-7 1-6",   # інший рахунок
+                  "homePlayer": FAV_A, "awayPlayer": "Unknownova Z.", "tour": "ITF Women", "tournament": "W15 Antalya 9",
+                  "date": YDAY.isoformat(), "surface": "Clay"}]
+        fn = self.path("data", "fs_raw_test.json")
+        with open(fn, "w", encoding="utf-8") as f:
+            json.dump(other, f)
+        from itfbot.integrations.flashscore import import_flashscore_cmd
+        import argparse, contextlib
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(import_flashscore_cmd(argparse.Namespace(file=fn)), 1)
+        self.assertIn("вже є під іншим написанням імен 1", out.getvalue())
+        self.assertEqual(sorted(r["match_id"] for r in self.fs_rows()), ["cito:f1", "fsY"])
+
     def test_credit_cap_stops_and_keeps_state(self):
         with FakeNet(lambda u, d, h: page([row(FAV_B, FAV_A, "c")], has_next=True, total_pages=9)) as net:
             added, used, full = cito_pull(YDAY, YDAY, max_credits=1, quiet=True)
@@ -117,6 +137,19 @@ class Pull(ModelCase):
             cito_pull(YDAY, YDAY, quiet=True)
         self.assertNotIn("sekret-key-123", str(cm.exception))
         self.assertIn("401", str(cm.exception))
+
+    def test_error_midway_keeps_fetched_pages(self):
+        n = []
+
+        def h(url, data, headers):
+            n.append(url)
+            if len(n) == 1:
+                return page([row(FAV_B, FAV_A, "k")], has_next=True, total_pages=3)
+            raise urllib.error.HTTPError(url, 403, "window", {}, io.BytesIO(b'{"error":{"code":"HISTORY_WINDOW_EXCEEDED"}}'))
+        with FakeNet(h), self.assertRaises(CitoError):
+            cito_pull(YDAY, YDAY, quiet=True)
+        self.assertEqual([r["match_id"] for r in self.fs_rows()], ["cito:k"])                 # перша сторінка імпортована
+        self.assertFalse(os.path.exists(self.path("data", ".cito_state.json")))
 
     def test_daily_without_key_does_nothing(self):
         with mock.patch.dict(os.environ, {"CITO_API_KEY": ""}), FakeNet(lambda u, d, h: self.fail("мережа без ключа")):

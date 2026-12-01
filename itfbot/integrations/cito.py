@@ -1,7 +1,7 @@
 """Cito API (безкоштовний ключ, T-026): завершені жіночі одиночні матчі (ITF + WTA 125, з кваліфікацією) за днями.
 
-Тариф Free (умови 01.12.2026): 500 кредитів на місяць, 20 запитів на хвилину; запит за датами в межах 90 днів = 1 кредит
-за сторінку (до 100 матчів); старші за 90 днів на Free недоступні. Ключ: змінна CITO_API_KEY або файл .cito_key у корені.
+Тариф Free (перевірено 01.12.2026): 500 кредитів на місяць, 20 запитів на хвилину; 1 кредит за сторінку (до 100 матчів);
+історія лише за 30 днів (старіше -> 403 HISTORY_WINDOW_EXCEEDED). Ключ: змінна CITO_API_KEY або файл .cito_key у корені.
 Відповідь перетворюється у формат імпорту Flashscore і йде через import_flashscore_cmd (зіставлення імен, відсів дублів,
 захист експерименту) — той самий шлях, що й результати Apify.
 """
@@ -87,10 +87,12 @@ def _state():
         return {}
 
 
-def fetch_range(d1, d2, key, max_credits, reserve=CITO_CREDIT_RESERVE, quiet=False):
-    """Усі жіночі одиночні матчі за d1..d2 (date). -> (рядки Cito, витрачено кредитів, залишок, повністю). Зупиняється на стелі
-    кредитів цього запуску або коли залишок місяця падає до reserve; тоді повністю=False."""
-    items, used, left = [], 0, None
+def fetch_range(d1, d2, key, max_credits, reserve=CITO_CREDIT_RESERVE, quiet=False, items=None):
+    """Усі жіночі одиночні матчі за d1..d2 (date), дописує їх в items. -> (items, витрачено кредитів, залишок, повністю).
+    Зупиняється на стелі кредитів цього запуску або коли залишок місяця падає до reserve; тоді повністю=False.
+    Помилка посередині (CitoError) летить далі, але вже отримані сторінки лишаються в переданому items."""
+    items = [] if items is None else items
+    used, left = 0, None
     page = 1
     while True:
         if used >= max_credits or (left is not None and left <= reserve):
@@ -99,7 +101,7 @@ def fetch_range(d1, d2, key, max_credits, reserve=CITO_CREDIT_RESERVE, quiet=Fal
                                                           "limit": PAGE, "page": page}, key)
         used += 1
         rows = data.get("items") or []
-        items += rows
+        items.extend(rows)
         if not quiet:
             print(f"   Cito {d1}…{d2}: сторінка {page}/{data.get('total_pages', '?')}, матчів {len(rows)}"
                   + (f", кредитів лишилось {left}" if left is not None else ""))
@@ -117,22 +119,24 @@ def cito_pull(d1, d2, max_credits=CITO_RUN_CREDITS, key=None, quiet=False):
     d2 = min(d2, today - datetime.timedelta(days=1))
     if d1 > d2:
         return 0, 0, True
-    items, used, left, full = [], 0, None, True
+    items, used, left, full, err = [], 0, None, True, None
     a = d1
-    while a <= d2:                                   # шматки по 7 днів: тиждень ITF ≈ 600–900 матчів, менше порожніх хвостів
-        b = min(a + datetime.timedelta(days=6), d2)
-        got, u, left, ok = fetch_range(a, b, key, max_credits - used, quiet=quiet)
-        items += got
-        used += u
-        if not ok:
-            full = False
-            break
-        st = _state()
-        st["done"] = max(st.get("done", ""), b.isoformat())
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(CITO_STATE, "w", encoding="utf-8") as f:
-            json.dump(st, f)
-        a = b + datetime.timedelta(days=1)
+    try:
+        while a <= d2:                               # шматки по 7 днів: тиждень ITF ≈ 600–900 матчів, менше порожніх хвостів
+            b = min(a + datetime.timedelta(days=6), d2)
+            _, u, left, ok = fetch_range(a, b, key, max_credits - used, quiet=quiet, items=items)
+            used += u
+            if not ok:
+                full = False
+                break
+            st = _state()
+            st["done"] = max(st.get("done", ""), b.isoformat())
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(CITO_STATE, "w", encoding="utf-8") as f:
+                json.dump(st, f)
+            a = b + datetime.timedelta(days=1)
+    except CitoError as e:                           # уже отримане не губимо: імпортуємо, потім повідомляємо про помилку
+        err, full = e, False
     conv = [x for x in (_to_fs(it) for it in items) if x]
     added = 0
     if conv:
@@ -143,7 +147,9 @@ def cito_pull(d1, d2, max_credits=CITO_RUN_CREDITS, key=None, quiet=False):
         added = import_flashscore_cmd(argparse.Namespace(file=fn)) or 0
     if not quiet:
         print(f"   Cito: отримано {len(items)}, до імпорту {len(conv)}, додано {added}; кредитів {used}"
-              + (f", лишилось {left}" if left is not None else "") + ("" if full else " — не все: стеля кредитів"))
+              + (f", лишилось {left}" if left is not None else "") + ("" if full else " — не все"))
+    if err is not None:
+        raise err
     return added, used, full
 
 

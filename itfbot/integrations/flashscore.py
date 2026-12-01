@@ -88,6 +88,18 @@ def _fs_level(it):
     return m_.group(1) if m_ else "S"
 
 
+def _fuzzy_dup(by_sets, score, day, wn, ln, same):
+    """Той самий матч уже є в базі під іншим написанням (Apify 'Mdlulwa W.' проти Cito 'Warona Mdlulwa', T-026):
+    рахунок по сетах збігається, дата ±3 дні, обидві гравчині схожі за same_player. Знятий (RET) рахунок не порівнюємо."""
+    if "RET" in score:
+        return False
+    try:
+        key = tuple(tuple(int(x) for x in t.split("-")) for t in score.split())
+    except ValueError:
+        return False
+    return any(abs(day - d) <= 3 and same(wn, w) and same(ln, l) for d, w, l in by_sets.get(key, ()))
+
+
 def import_flashscore_cmd(a):
     path = a.file
     if not os.path.exists(path):
@@ -110,8 +122,12 @@ def import_flashscore_cmd(a):
     seen = set(open(seen_path).read().split()) if os.path.exists(seen_path) else set()
     # існуючі матчі (щоб не рахувати двічі те, що вже є в базі Sackmann)
     existing = defaultdict(list)
+    by_sets = defaultdict(list)          # рахунок з боку переможниці -> [(день, переможниця, суперниця)]: дублі з іншим написанням імен
     for m in load_matches():
         existing[frozenset((m["w"], m["l"]))].append(m["date"])
+        if m["sets"]:
+            by_sets[tuple(m["sets"])].append((_days(m["date"]), m["w"], m["l"]))
+    from ..journals.predictions import same_player      # тут, а не на рівні модуля: journals залежить від core, core — від integrations
 
     st = defaultdict(int)
     out = {"W": [], "M": []}
@@ -151,15 +167,18 @@ def import_flashscore_cmd(a):
         tour_s = (str(it.get("tour", "")) + " " + str(it.get("tournamentCategory", ""))).lower()
         key = "W" if "women" in tour_s or re.match(r"^\s*w\d", str(it.get("tournament", "")).lower()) else "M"
         idx = idxs.get(key, {})
+        abbr = sum(1 for x in (wn, ln) if _fs_parse_name(x)[1])     # повні імена (Cito, OddsPapi) зіставляти не треба
         wn, r1 = _fs_resolve(wn, idx) if idx else (wn, False)
         ln, r2 = _fs_resolve(ln, idx) if idx else (ln, False)
-        resolved += r1 + r2; total_names += 2
+        resolved += r1 + r2; total_names += abbr
         date_s = str(it.get("date", "")).replace("-", "")
         if not date_s.isdigit():
             st["без дати"] += 1; continue
         d = int(date_s)
         if any(abs(_days(d) - _days(x)) <= 10 for x in existing.get(frozenset((wn, ln)), [])):
             st["вже є в базі Sackmann"] += 1; continue
+        if score not in ("W/O",) and _fuzzy_dup(by_sets, score, _days(d), wn, ln, same_player):
+            st["вже є під іншим написанням імен"] += 1; continue
         sf = str(it.get("surface", "")).lower()
         surf = "Clay" if "clay" in sf else "Grass" if "grass" in sf else "Carpet" if "carpet" in sf else "Hard" if "hard" in sf else ""
         out[key].append([d, it.get("tournament", ""), _fs_level(it), surf, wn, ln, score, 3, "", "", "Q" if _truthy(it.get("isQualification")) else "", mid])
@@ -197,6 +216,6 @@ def import_flashscore_cmd(a):
         f.write("\n".join(sorted(seen)))
     print("Підсумок:", ", ".join(f"{k} {v}" for k, v in st.items()))
     if total_names:
-        print(f"Імена зіставлено з базою однозначно: {resolved}/{total_names} ({resolved / total_names:.0%}). Решта лишилась у скороченому вигляді ('Daems J.').")
+        print(f"Скорочені імена зіставлено з базою однозначно: {resolved}/{total_names} ({resolved / total_names:.0%}). Решта лишилась у скороченому вигляді ('Daems J.').")
     print("Далі: python3 itf_bot.py build ... (щоб нові матчі потрапили в модель).")
     return st["додано"]
