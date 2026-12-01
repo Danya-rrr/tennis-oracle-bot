@@ -51,6 +51,7 @@ tools/            oddspapi_probe.py (разова перевірка OddsPapi); 
                   tracka_dryrun.py, tracka_protocol.py (умови допуску, docs/TRACK_A_PRELAUNCH.md)
                   odds_backtest.py (бектест правила на справжніх кефах ITF з odds_history.csv, без витоку; --dump),
                   calib_research.py (хронологічне дослідження калібровки на dump.csv), calib_fit.py (перевірка/перепідбір поправки)
+                  feature_research.py (хронологічний бектест нових ознак: рівень турніру, H2H, рейтинг WTA)
                   vps_bot.sh + make_vps_bundle.py (комплект і встановлення на VPS, cron), vps_prelaunch.sh — контур A
 tests/            unittest-набір: tests/helpers.py (ізоляція, синтетична база), tests/netfake.py (заглушка мережі)
 examples/         positions_seed.csv
