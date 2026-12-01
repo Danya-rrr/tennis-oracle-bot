@@ -14,6 +14,7 @@ ITF value bot, v0.6.4 Core Engine  (тільки stdlib, Python 3.8+)
   pos           - записати РЕАЛЬНУ позицію (тотал, фора, 1-й сет): прогноз моделі фіксується, ризик на матч і день перевіряється
   pos-result    - закрити позицію за фактом (вручну або --auto з бази); pos-review - гроші, Brier, log loss, просадка, ризик
   tg-test       - перевірити Telegram
+  cito          - результати ITF Women з Cito API (безкоштовно, до 90 днів назад); auto робить це щодня, якщо є ключ .cito_key
   fill          - свіжі матчі гравчинь-кандидаток (Apify sports-odds-lab) разом з історією кефів на тотал; auto --fill-usd 1 робить це щодня
   odds-test     - перевірити ключ OddsPapi; auto/core/card --oddspapi беруть кефи Superbet для кандидатів
   recheck       - ще раз запитати кефи кандидатів, що стартують у найближчі години (для cron щогодини)
@@ -68,10 +69,11 @@ from .oddshist import odds_hist_import_cmd
 from .b5 import b5_clv_cmd, b5_collect_cmd, b5_report_cmd, b5_settle_cmd, b5_verify_cmd
 from .backtests import backtest, backtest_totals, simulate_cmd, tune_cmd
 from .basic_cmds import find
-from .config import CORE_MIN_SCORE, CORE_MIN_SHARE, DEFAULT_TAX, FILL_MIN_SHARE, FILL_STALE_DAYS, TENDENCY_K
+from .config import CITO_RUN_CREDITS, CORE_MIN_SCORE, CORE_MIN_SHARE, DEFAULT_TAX, FILL_MIN_SHARE, FILL_STALE_DAYS, TENDENCY_K
 from .core_cmds import card_cmd, core_cmd
 from .data import download
 from .integrations.apify import backfill_cmd, fill_cmd
+from .integrations.cito import cito_cmd
 from .integrations.flashscore import import_flashscore_cmd
 from .integrations.oddspapi import OP_BOOKS, OP_MAX, OP_MONTH_CAP, odds_test_cmd, recheck_cmd
 from .integrations.telegram import tg_test_cmd
@@ -163,6 +165,7 @@ def main():
     au = sub.add_parser("auto", help="сам тягне результати й розклад з Apify і дає прогнози на Under")
     au.add_argument("--days", nargs="+", default=["today", "tomorrow"]); au.add_argument("--results-days", nargs="+", default=["yesterday", "today"], dest="results_days")
     au.add_argument("--no-results", action="store_true", dest="no_results", help="не тягнути результати (дешевше, але база не оновиться)")
+    au.add_argument("--no-cito", action="store_true", dest="no_cito", help="не брати результати з Cito API (за замовч. беруться, якщо є ключ .cito_key)")
     au.add_argument("--no-build", action="store_true", dest="no_build", help="не перебудовувати model.json після нових результатів (план §3.6)")
     au.add_argument("--max-results", type=int, default=400, dest="max_results")
     au.add_argument("--schedule-source", choices=["apify", "oddspapi"], default="apify", dest="schedule_source",
@@ -175,6 +178,11 @@ def main():
     au.add_argument("--fill-stale-days", type=int, default=FILL_STALE_DAYS, dest="fill_stale_days",
                     help=f"на залишок бюджету fill: гравчині, чий останній матч у базі старший за стільки днів або з < 10 матчами, "
                          f"з пар, що можуть стати кандидатами (за замовч. {FILL_STALE_DAYS}; 0 = вимкнути)")
+    ci = sub.add_parser("cito", help="результати ITF Women з Cito API за період (безкоштовний ключ: 500 кредитів на місяць, до 90 днів назад)")
+    ci.add_argument("--from", dest="frm", help="РРРР-ММ-ДД, за замовч. 3 дні до --to"); ci.add_argument("--to", help="РРРР-ММ-ДД, за замовч. учора")
+    ci.add_argument("--max-credits", type=int, default=CITO_RUN_CREDITS, dest="max_credits", help=f"стеля кредитів на запуск (за замовч. {CITO_RUN_CREDITS})")
+    ci.add_argument("--no-build", action="store_true", dest="no_build")
+    ci.add_argument("--tendency-k", type=float, default=64.0, dest="tendency_k"); ci.add_argument("--shift-scale", type=float, default=0.75, dest="shift_scale")
     fl = sub.add_parser("fill", help="свіжі матчі гравчинь (Apify sports-odds-lab, $0.005 за матч, разом із кефами на тотал); без --yes лише кошторис")
     fl.add_argument("names", nargs="*", help="імена як у розкладі: \"Bosio V.\" \"Konishi Silva J.\"; без імен - пари з розривом із schedule.json")
     fl.add_argument("--file", help="JSON розкладу (за замовч. schedule.json)"); fl.add_argument("--usd", type=float, default=1.0, help="стеля витрат за запуск, $")
@@ -428,7 +436,7 @@ def main():
      "backtest": lambda: backtest(a.test_fraction), "backtest-totals": lambda: backtest_totals(a.test_fraction),
      "find": lambda: find(a.query), 
      "alias": lambda: _guarded("alias", a, lambda: alias_cmd(a)), "import-flashscore": lambda: import_flashscore_cmd(a), "auto": lambda: auto_cmd(a), "core": lambda: core_cmd(a), "card": lambda: card_cmd(a), "backtest-core": lambda: backtest_core_cmd(a), "core-review": lambda: core_review_cmd(a), "pred-review": lambda: pred_review_cmd(a),
-     "odds-test": lambda: odds_test_cmd(a), "recheck": lambda: recheck_cmd(a), "backfill": lambda: backfill_cmd(a), "fill": lambda: fill_cmd(a), "pos": lambda: pos_cmd(a), "pos-result": lambda: pos_result_cmd(a), "pos-review": lambda: pos_review_cmd(a), "tg-test": lambda: tg_test_cmd(a), "analyze": lambda: analyze_cmd(a),
+     "odds-test": lambda: odds_test_cmd(a), "recheck": lambda: recheck_cmd(a), "backfill": lambda: backfill_cmd(a), "fill": lambda: fill_cmd(a), "cito": lambda: cito_cmd(a), "pos": lambda: pos_cmd(a), "pos-result": lambda: pos_result_cmd(a), "pos-review": lambda: pos_review_cmd(a), "tg-test": lambda: tg_test_cmd(a), "analyze": lambda: analyze_cmd(a),
      "comp-start": lambda: comp_start_cmd(a), "comp-decide": lambda: comp_decide_cmd(a), "comp-add": lambda: comp_add_cmd(a), "comp-settle": lambda: comp_settle_cmd(a),
      "comp-report": lambda: comp_report_cmd(a), "data-quality": lambda: dq_status_cmd(a), "dq-walkforward": lambda: dq_walkforward_cmd(a), "gap-research": lambda: gap_research_cmd(a), "data-coverage": lambda: data_coverage_cmd(a), "identity-scan": lambda: identity_scan_cmd(a), "identity-apply": lambda: _guarded("identity-apply", a, lambda: identity_apply_cmd(a)), "identity-confirm": lambda: _guarded("identity-confirm", a, lambda: identity_confirm_cmd(a)), "identity-reject": lambda: _guarded("identity-reject", a, lambda: identity_reject_cmd(a)), "identity-undo": lambda: _guarded("identity-undo", a, lambda: identity_undo_cmd(a)), "identity-status": lambda: identity_status_cmd(a), "identity-compare": lambda: identity_compare_cmd(a), "identity-export": lambda: identity_export_cmd(a), "identity-wfdiff": lambda: identity_wfdiff_cmd(a), "report": lambda: report_cmd(a), "odds-log": lambda: odds_log_cmd(a), "odds-import": lambda: odds_import_cmd(a), "odds-report": lambda: odds_report_cmd(a), "data-audit": lambda: data_audit_cmd(a), "data-snapshot": lambda: data_snapshot_cmd(a), "data-rollback": lambda: _guarded("data-rollback", a, lambda: data_rollback_cmd(a)), "data-import": lambda: _guarded("data-import", a, lambda: data_import_cmd(a)), "walkforward": lambda: walkforward_cmd(a), "preflight": lambda: preflight_cmd(a), "comp-verify": lambda: comp_verify_cmd(a), "odds-hist-import": lambda: odds_hist_import_cmd(a), "ledger-anchor": lambda: anchor_cmd(a), "ledger-verify": lambda: ledger_verify_cmd(a)}[a.cmd]()
 

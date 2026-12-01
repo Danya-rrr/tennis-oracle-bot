@@ -78,6 +78,16 @@ def _fs_resolve(name, idx):
     return name, False
 
 
+def _fs_level(it):
+    """Рівень турніру для колонки tourney_level: явний із джерела (Cito: '15', '75', 'C' = WTA 125) або з назви ('W15 Antalya' -> '15');
+    інакше 'S' (невідомо, як і раніше). Потрібен ознаці рівня турніру в моделі (T-026)."""
+    lv = str(it.get("level") or "").strip().upper()
+    if lv.isdigit() or lv == "C":
+        return lv
+    m_ = re.match(r"^\s*[WM](\d+)", str(it.get("tournament") or ""), re.I)
+    return m_.group(1) if m_ else "S"
+
+
 def import_flashscore_cmd(a):
     path = a.file
     if not os.path.exists(path):
@@ -152,7 +162,7 @@ def import_flashscore_cmd(a):
             st["вже є в базі Sackmann"] += 1; continue
         sf = str(it.get("surface", "")).lower()
         surf = "Clay" if "clay" in sf else "Grass" if "grass" in sf else "Carpet" if "carpet" in sf else "Hard" if "hard" in sf else ""
-        out[key].append([d, it.get("tournament", ""), "S", surf, wn, ln, score, 3, "", "", "Q" if _truthy(it.get("isQualification")) else "", mid])
+        out[key].append([d, it.get("tournament", ""), _fs_level(it), surf, wn, ln, score, 3, "", "", "Q" if _truthy(it.get("isQualification")) else "", mid])
         st["додано"] += 1
         if mid:
             seen.add(mid)

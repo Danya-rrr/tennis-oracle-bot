@@ -32,6 +32,7 @@
 |---|---|
 | [integrations/apify.py](../../itfbot/integrations/apify.py) | результати й розклад, `fill`, `backfill` |
 | [integrations/oddspapi.py](../../itfbot/integrations/oddspapi.py) | квота, кефи, `recheck` |
+| [integrations/cito.py](../../itfbot/integrations/cito.py) | результати ITF Women з Cito API (безкоштовний ключ), `cito`, щоденний крок `auto` |
 | [integrations/flashscore.py](../../itfbot/integrations/flashscore.py) | імпорт результатів у `data/`, скорочені імена |
 | [integrations/telegram.py](../../itfbot/integrations/telegram.py) | надсилання й тексти повідомлень |
 | [journals/predictions.py](../../itfbot/journals/predictions.py) | `predictions.csv`, факт, `pred-review` |

@@ -8,6 +8,7 @@ from .integrations.apify import (
     ITF_W, _apify_run, _apify_token, _fill_pick, apify_cap,
     sol_fill,
 )
+from .integrations.cito import CitoError, cito_daily
 from .integrations.flashscore import import_flashscore_cmd
 from .integrations.telegram import tg_send
 from .journals import predictions as _pred
@@ -50,20 +51,30 @@ def _auto_run(a):
             res = None
             notes.append(f"⚠ Результаты не получены ({str(e.code)[:200]}). База и разбор вчерашних прогнозов — без них.")
             print("   " + notes[-1])
+        added = 0
         if res is not None:
             cost += APIFY_START_USD + APIFY_MATCH_USD * len(res)
             fn = os.path.join(DATA_DIR, f"fs_raw_{stamp}.json")
             with open(fn, "w", encoding="utf-8") as f:
                 json.dump(res, f, ensure_ascii=False)
             added = import_flashscore_cmd(argparse.Namespace(file=fn)) or 0
-            if added and getattr(a, "fill_usd", 0) > 0:
-                pending_build = True
-                print("2/3 Нові матчі є; модель перебудую один раз, після підтягування гравчинь.")
-            elif added:
-                print("2/3 Перебудова моделі (кілька хвилин)...")
-                build_or_skip(a)
-            else:
-                print("2/3 Нових матчів немає, модель не чіпаю.")
+        if not getattr(a, "no_cito", False):     # безкоштовно, з кваліфікацією; без ключа .cito_key нічого не робить (T-026)
+            try:
+                c_added, c_used = cito_daily()
+                added += c_added
+                if c_used:
+                    print(f"   Cito: додано {c_added}, кредитів {c_used}")
+            except CitoError as e:
+                notes.append(f"⚠ Результаты Cito не получены ({str(e)[:150]}).")
+                print("   " + notes[-1])
+        if added and getattr(a, "fill_usd", 0) > 0:
+            pending_build = True
+            print("2/3 Нові матчі є; модель перебудую один раз, після підтягування гравчинь.")
+        elif added:
+            print("2/3 Перебудова моделі (кілька хвилин)...")
+            build_or_skip(a)
+        else:
+            print("2/3 Нових матчів немає, модель не чіпаю.")
     if not a.no_results:                       # огляд — у запуску з результатами (вранці); вечірній --no-results його не повторює
         _review_yesterday(a, notes)
     print(f"3/3 Розклад ({', '.join(a.days)})...")

@@ -28,7 +28,7 @@
 | anchor | config, ledger | — |
 | apify_meta | config, ledger, matchid, scope | — |
 | asof | — | — |
-| auto | config, core.state, core_cmds, integrations.apify, integrations.flashscore, integrations.telegram, journals.predictions, model, util | integrations.oddspapi |
+| auto | config, core.state, core_cmds, integrations.apify, integrations.cito, integrations.flashscore, integrations.telegram, journals.predictions, model, util | integrations.oddspapi |
 | b5 | analysis, clv, config, core.match, core.state, data, integrations.oddspapi, ledger, scope, util | expguard, oddshist |
 | backfill_guard | config, data, ledger, util | — |
 | backtest_core | config, core.distributions, core.scoring, core.state, data, ratings, util | — |
@@ -37,7 +37,7 @@
 | betting | config | — |
 | books | config, core.distributions | — |
 | calibration | — | config, dominance |
-| cli | analysis, anchor, auto, b5, backtest_core, backtests, basic_cmds, competition, config, core_cmds, data, dataaudit, dataquality, dq_walkforward, gapresearch, identity_cmds, integrations.apify, integrations.flashscore, integrations.oddspapi, integrations.telegram, journals.core_log, journals.positions, journals.predictions, model, oddsbook, oddshist, paper, players, preflight, recovery, report, walkforward | expguard, modelreg, offline, quality, tracka |
+| cli | analysis, anchor, auto, b5, backtest_core, backtests, basic_cmds, competition, config, core_cmds, data, dataaudit, dataquality, dq_walkforward, gapresearch, identity_cmds, integrations.apify, integrations.cito, integrations.flashscore, integrations.oddspapi, integrations.telegram, journals.core_log, journals.positions, journals.predictions, model, oddsbook, oddshist, paper, players, preflight, recovery, report, walkforward | expguard, modelreg, offline, quality, tracka |
 | clv | config | ledger |
 | competition | analysis, anchor, betting, clv, config, data, journals.positions, ledger, risk, scope, util | — |
 | config | — | — |
@@ -57,6 +57,7 @@
 | identity | config, ledger, util | expguard |
 | identity_cmds | data, identity | expguard |
 | integrations.apify | config, core.match, core.state, data, integrations.flashscore, model, util | expguard |
+| integrations.cito | config, integrations.flashscore, util | model |
 | integrations.flashscore | config, data, model, util | expguard |
 | integrations.oddspapi | clv, config, core.distributions, core.match, core.state, integrations.telegram, matchgate, matchid, scope, util | — |
 | integrations.telegram | calibration, config, core.match, core.state, multis, util | — |

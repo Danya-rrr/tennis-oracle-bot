@@ -7,7 +7,8 @@ DATA_DIR = os.path.join(HERE, "data")
 MODEL_FILE = os.path.join(HERE, "model.json")
 DQ_FILE = os.path.join(HERE, "dq.json")                # покриття бази й історії гравчинь (Data-Aware Engine); будує build
 # Секрети, які маскуються в тексті для Telegram і в повідомленнях про помилки (util.redact): змінна оточення та файл у HERE.
-SECRET_SOURCES = (("APIFY_TOKEN", ".apify_token"), ("ODDSPAPI_KEY", ".oddspapi_key"), ("TELEGRAM_TOKEN", ".telegram_token"))
+SECRET_SOURCES = (("APIFY_TOKEN", ".apify_token"), ("ODDSPAPI_KEY", ".oddspapi_key"), ("TELEGRAM_TOKEN", ".telegram_token"),
+                  ("CITO_API_KEY", ".cito_key"))
 ALIASES_FILE = os.path.join(HERE, "aliases.csv")
 
 SOURCES = {
@@ -63,6 +64,9 @@ CORE_MIN_SHARE, CORE_MIN_SCORE, CORE_MIN_EDGE = 0.64, 60.0, 0.10
 FILL_MIN_SHARE = 0.75                     # fill (Apify, платно): лише пари, де фаворитці очікувано ≥ 75% геймів — топ-кандидати (рішення власника 25.11.2026); на відбір не впливає
 FILL_STALE_DAYS = 30                      # fill, друга черга (рішення власника 01.12.2026, T-025): на залишок бюджету — гравчині, чий останній
                                           # матч у базі старший за стільки днів або в кого < FAV_MIN_N матчів; 0 = вимкнути
+# Cito API, безкоштовний ключ (T-026, рішення власника 01.12.2026): 500 кредитів на місяць, 1 кредит = сторінка до 100 матчів за
+# останні 90 днів. auto бере щодня 2-3 кредити; стеля одного запуску й недоторканий залишок місяця — щоб не з'їсти квоту.
+CITO_RUN_CREDITS, CITO_CREDIT_RESERVE, CITO_MAX_DAYS_BACK = 10, 50, 89
 FAV_MIN_N, STALE_DAYS, DEAD_DAYS = 10, 180, 365
 G_VAR0, G_RHO, G_DRIFT, G_VARMAX = 0.36, 0.6, 0.00025, 1.0   # PSR: розкид новачок, вага гейму, старіння за день, стеля
 G_OFF_VAR0, G_OFF_VARMIN = 0.04, 0.004                       # поправка на покриття

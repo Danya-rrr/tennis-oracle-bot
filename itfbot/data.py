@@ -116,6 +116,14 @@ def parse_sets(score, mtb=False):
     return out or None
 
 
+def _lvl_of(lv, tn):
+    """Рівень турніру: колонка tourney_level; для старих свіжих імпортів ('S' = невідомо) — з назви ('W15 Antalya' -> '15')."""
+    if lv and lv != "S":
+        return lv
+    m_ = re.match(r"^[WM](\d+)\b", tn)
+    return m_.group(1) if m_ else (lv or tn.split(" ")[0])
+
+
 def load_matches(wo_out=None, identity=True, data_dir=None):
     """wo_out: якщо дати список, туди складаються матчі без гри (W/O) як (дата, переможниця, та що не вийшла, тур).
     identity: True = застосувати реєстр ідентичностей (identity_log.jsonl), якщо він є; False = сирі імена; рядок = шлях до журналу.
@@ -158,7 +166,7 @@ def load_matches(wo_out=None, identity=True, data_dir=None):
                     "gw": pg[0] if pg else None, "gl": pg[1] if pg else None,
                     "sets": parse_sets(score, mtb),
                     "rd": (r.get("round") or "").strip().upper(), "fs": fs,
-                    "itf": itf, "lvl": lv or tn.split(" ")[0], "tid": (r.get("tourney_id") or "").strip(),
+                    "itf": itf, "lvl": _lvl_of(lv, tn), "tid": (r.get("tourney_id") or "").strip(),
                 })
     # У базі Sackmann дата = понеділок турнірного тижня, тож усередині тижня впорядковуємо за раундом:
     # інакше пізніші раунди могли б потрапити в рейтинг раніше за перші (підглядання в майбутнє).

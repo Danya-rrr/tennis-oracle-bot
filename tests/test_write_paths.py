@@ -63,6 +63,7 @@ REVIEWED = {
     "itfbot/integrations/apify.py:_sol_save_odds": "файл кефів у корені",
     "itfbot/integrations/apify.py:backfill_cmd": "data/cp_raw_*.json — сирий JSON",
     "itfbot/integrations/apify.py:sol_fill": "data/sol_fs_*.json / кеш — не *.csv",
+    "itfbot/integrations/cito.py:cito_pull": "data/.cito_state.json і data/cito_raw_*.json — не *.csv; CSV пише import_flashscore_cmd (import_scope)",
     "itfbot/integrations/flashscore.py:import_flashscore_cmd": "ЗАХИЩЕНО: import_scope + guard_write('import') + atomic_new_csv; .fs_seen",
     "itfbot/integrations/oddspapi.py:_op_log": "odds_oddspapi.csv у корені",
     "itfbot/integrations/oddspapi.py:_op_log_header": "odds_oddspapi.csv у корені",

@@ -1,0 +1,144 @@
+"""integrations/cito.py (T-026): перетворення рядків Cito, сторінки, стеля кредитів, стан, імпорт без дублів, ключ не світиться."""
+import csv, datetime, glob, io, json, os, unittest, urllib.error
+from unittest import mock
+
+from helpers import FAV_A, FAV_B, ModelCase
+from netfake import FakeNet
+from itfbot.integrations import cito
+from itfbot.integrations.cito import CitoError, _to_fs, cito_daily, cito_pull
+
+YDAY = datetime.date.today() - datetime.timedelta(days=1)
+
+
+def row(w, l, mid, d=YDAY, outcome="COMPLETED", sets=((6, 1), (6, 2)), rnd="R32", level="15", tn="W15 Antalya 9", **kw):
+    r = {"id": mid, "tour": "WTA", "match_date": d.isoformat(), "tournament_name": tn, "level": level, "category": "itf",
+         "round": rnd, "qualifying_round": None, "outcome": outcome, "status": outcome, "surface": "Clay",
+         "winner": {"name": w}, "loser": {"name": l}, "winner_partner_id": None, "loser_partner_id": None,
+         "sets": [{"winner_games": a, "loser_games": b} for a, b in sets]}
+    r.update(kw)
+    return r
+
+
+def page(items, has_next=False, total_pages=1):
+    return {"success": True, "items": items, "has_next": has_next, "total_pages": total_pages, "page": 1}
+
+
+class ToFs(unittest.TestCase):
+    def test_completed_match(self):
+        x = _to_fs(row("Anna A", "Bea B", "m1"))
+        self.assertEqual((x["homePlayer"], x["awayPlayer"], x["winner"], x["score"], x["matchId"]), ("Anna A", "Bea B", "home", "6-1 6-2", "cito:m1"))
+        self.assertEqual((x["level"], x["isQualification"], x["statusDetail"], x["tour"]), ("15", False, "", "ITF Women"))
+
+    def test_retirement_walkover_qualifying(self):
+        self.assertEqual(_to_fs(row("A A", "B B", "r", outcome="RETIREMENT", sets=((6, 1), (2, 0))))["statusDetail"], "retired")
+        wo = _to_fs(row("A A", "B B", "w", outcome="WALKOVER", sets=()))
+        self.assertEqual((wo["statusDetail"], wo["score"]), ("walkover", ""))
+        self.assertTrue(_to_fs(row("A A", "B B", "q", rnd="Q"))["isQualification"])
+
+    def test_skipped_rows(self):
+        self.assertIsNone(_to_fs(row("A A", "B B", "d", winner_partner_id="wta_1")))          # парні
+        self.assertIsNone(_to_fs(row("A A", "B B", "s", outcome="SCHEDULED")))
+        self.assertIsNone(_to_fs(row("A A", "B B", "n", sets=())))                           # завершений без рахунку
+        self.assertIsNone(_to_fs(row("", "B B", "e")))
+
+
+class Pull(ModelCase):
+    def setUp(self):
+        for f in glob.glob(self.path("data", "*_fs_*.csv")) + glob.glob(self.path("data", "cito_raw_*")) + \
+                [self.path("data", ".fs_seen"), self.path("data", ".cito_state.json"), self.path(".cito_key")]:
+            if os.path.exists(f):
+                os.remove(f)
+        p = mock.patch.dict(os.environ, {"CITO_API_KEY": "sekret-key-123"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fs_rows(self):
+        out = []
+        for f in sorted(glob.glob(self.path("data", "wta_matches_fs_*.csv"))):
+            with open(f, encoding="utf-8") as fh:
+                out += list(csv.DictReader(fh))
+        return out
+
+    def test_pages_import_and_state(self):
+        pages = [page([row(FAV_B, FAV_A, "a")], has_next=True, total_pages=2), page([row("New Player", FAV_A, "b", rnd="Q", level="75", tn="W75 Trnava 5")])]
+
+        def h(url, data, headers):
+            self.assertEqual(headers.get("X-api-key"), "sekret-key-123")
+            self.assertIn("tour=WTA", url)
+            return pages.pop(0)
+        with FakeNet(h) as net:
+            added, used, full = cito_pull(YDAY, YDAY, max_credits=5, quiet=True)
+        self.assertEqual((added, used, full, len(net.calls)), (2, 2, True, 2))
+        rows = {r["match_id"]: r for r in self.fs_rows()}
+        self.assertEqual((rows["cito:a"]["tourney_level"], rows["cito:a"]["score"], rows["cito:a"]["round"]), ("15", "6-1 6-2", ""))
+        self.assertEqual((rows["cito:b"]["tourney_level"], rows["cito:b"]["round"]), ("75", "Q"))
+        with open(self.path("data", ".cito_state.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["done"], YDAY.isoformat())
+        with FakeNet(lambda u, d, hh: page([row(FAV_B, FAV_A, "a")])):                        # той самий матч удруге не додається
+            self.assertEqual(cito_pull(YDAY, YDAY, max_credits=5, quiet=True)[0], 0)
+        self.assertEqual(len(self.fs_rows()), 2)
+
+    def test_credit_cap_stops_and_keeps_state(self):
+        with FakeNet(lambda u, d, h: page([row(FAV_B, FAV_A, "c")], has_next=True, total_pages=9)) as net:
+            added, used, full = cito_pull(YDAY, YDAY, max_credits=1, quiet=True)
+        self.assertEqual((used, full, len(net.calls)), (1, False, 1))
+        self.assertFalse(os.path.exists(self.path("data", ".cito_state.json")))              # день не позначено завантаженим
+
+    def test_monthly_reserve_stops(self):
+        class Resp(io.BytesIO):
+            headers = {"X-Cito-Credits-Remaining": "50"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        calls = []
+
+        def op(req, timeout=None):
+            calls.append(req.full_url)
+            return Resp(json.dumps(page([row(FAV_B, FAV_A, "r")], has_next=True)).encode())
+        with mock.patch("urllib.request.urlopen", op):
+            _, used, full = cito_pull(YDAY, YDAY, max_credits=10, quiet=True)
+        self.assertEqual((used, full, len(calls)), (1, False, 1))                              # залишок 50 = резерв: далі не йдемо
+
+    def test_range_clamped_to_free_window_and_yesterday(self):
+        urls = []
+        with FakeNet(lambda u, d, h: urls.append(u) or page([])):
+            cito_pull(datetime.date.today() - datetime.timedelta(days=400), datetime.date.today(), max_credits=50, quiet=True)
+        first = urls[0]
+        self.assertIn("date_start=" + (datetime.date.today() - datetime.timedelta(days=cito.CITO_MAX_DAYS_BACK)).isoformat(), first)
+        self.assertIn("date_end=" + YDAY.isoformat(), urls[-1])
+
+    def test_http_error_hides_key(self):
+        def h(url, data, headers):
+            raise urllib.error.HTTPError(url, 401, "no", {}, io.BytesIO(b"bad key sekret-key-123"))
+        with FakeNet(h), self.assertRaises(CitoError) as cm:
+            cito_pull(YDAY, YDAY, quiet=True)
+        self.assertNotIn("sekret-key-123", str(cm.exception))
+        self.assertIn("401", str(cm.exception))
+
+    def test_daily_without_key_does_nothing(self):
+        with mock.patch.dict(os.environ, {"CITO_API_KEY": ""}), FakeNet(lambda u, d, h: self.fail("мережа без ключа")):
+            self.assertEqual(cito_daily(quiet=True), (0, 0))
+
+    def put_state(self, d):
+        with open(self.path("data", ".cito_state.json"), "w", encoding="utf-8") as fh:
+            json.dump({"done": d.isoformat()}, fh)
+
+    def test_daily_starts_after_last_done_day_but_rechecks_two_days(self):
+        os.makedirs(self.path("data"), exist_ok=True)
+        self.put_state(YDAY - datetime.timedelta(days=10))
+        urls = []
+        with FakeNet(lambda u, d, h: urls.append(u) or page([])):
+            cito_daily(quiet=True)
+        self.assertIn("date_start=" + (YDAY - datetime.timedelta(days=9)).isoformat(), urls[0])
+        self.put_state(YDAY)
+        urls.clear()
+        with FakeNet(lambda u, d, h: urls.append(u) or page([])):
+            cito_daily(quiet=True)
+        self.assertIn("date_start=" + (YDAY - datetime.timedelta(days=1)).isoformat(), urls[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
