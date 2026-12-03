@@ -42,7 +42,8 @@
 | competition | analysis, anchor, betting, clv, config, data, journals.positions, ledger, risk, scope, util | — |
 | config | — | — |
 | core.distributions | config, core.scoring, core.state, util | — |
-| core.match | config, core.distributions, core.scoring, core.state, integrations.flashscore, model, players | dataquality, identity, ratings |
+| core.markets | config | — |
+| core.match | config, core.distributions, core.markets, core.scoring, core.state, integrations.flashscore, model, players | dataquality, identity, ratings |
 | core.scoring | config, core.state | — |
 | core.state | config, util | — |
 | core_cmds | books, calibration, config, core.match, core.scoring, core.state, integrations.oddspapi, integrations.telegram, journals.core_log, journals.positions, journals.predictions, matchgate, multis, util | — |
@@ -60,7 +61,7 @@
 | integrations.cito | config, integrations.flashscore, util | model |
 | integrations.flashscore | config, data, model, util | expguard |
 | integrations.oddspapi | clv, config, core.distributions, core.match, core.state, integrations.telegram, matchgate, matchid, scope, util | — |
-| integrations.telegram | calibration, config, core.match, core.state, multis, util | — |
+| integrations.telegram | calibration, config, core.markets, core.match, core.state, multis, util | — |
 | journals.core_log | config, core.distributions, core.match, core.state, data, journals.positions, util | — |
 | journals.positions | betting, config, core.distributions, core.match, core.scoring, core.state, data, util | — |
 | journals.predictions | calibration, config, core.match, core.state, data, util | integrations.telegram |

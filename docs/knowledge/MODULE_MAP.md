@@ -19,6 +19,7 @@
 | [core/scoring.py](../../itfbot/core/scoring.py) | оцінка 0–100 | test_core_state |
 | [core/distributions.py](../../itfbot/core/distributions.py) | навчання і розподіли тоталів, фор, ліній | test_core_dist |
 | [core/match.py](../../itfbot/core/match.py) | `core_match`, картка, пошук гравчинь | test_model_core, test_more_paths |
+| [core/markets.py](../../itfbot/core/markets.py) | повний розклад ринків (сети, рахунки сетів, фори, інд. тотали) з розподілів; розділ картки | test_markets |
 | [players.py](../../itfbot/players.py) | псевдоніми, пошук | test_commands |
 | [basic_cmds.py](../../itfbot/basic_cmds.py) | `find` | test_commands |
 | [calibration.py](../../itfbot/calibration.py) | поправка P(менше), «ставити від», лайв | test_core_cmds |

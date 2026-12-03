@@ -16,6 +16,7 @@ sys.path.insert(0, ROOT)
 from itfbot import config                                  # noqa: E402
 from itfbot.config import CORE_HCP, CORE_LINES, NO         # noqa: E402
 from itfbot.core.distributions import CoreCollector, _cls, _core_fit, _mkt_p, _mkt_push, core_bins_build, core_dist, core_market   # noqa: E402
+from itfbot.core import markets as _markets                 # noqa: E402
 from itfbot.data import load_matches                       # noqa: E402
 from itfbot.ratings import walk                            # noqa: E402
 
@@ -105,6 +106,25 @@ def main():
         for h in CORE_HCP:
             res[f"фора −{h:g}"].append((_mkt_p(dd, "H", h), _mkt_push(dd, "H", h), 1.0 if mar > h else (0.5 if mar == h else 0.0), *meta))
         res["1-й сет 6:0"].append((_mkt_p(dd, "S", "6-0"), 0.0, 1.0 if s1 == "6-0" else 0.0, *meta))
+        fm = _markets.compute(dd)                            # повний розклад (T-027): ті самі розподіли, інші події
+        if fm is None:
+            continue
+        ns, w2, l2 = col.Q[3 * i], col.Q[3 * i + 1], col.Q[3 * i + 2]
+        s2 = f"{w2}-{l2}" if fav_w else f"{l2}-{w2}"
+        gd = gl if fav_w else gw
+        res["перемога фаворитки"].append((fm["pw"], 0.0, 1.0 if fav_w else 0.0, *meta))
+        res["2:0 фаворитки"].append((fm["sets"]["2-0"], 0.0, 1.0 if fav_w and ns == 2 else 0.0, *meta))
+        res["3 сети"].append((fm["p3"], 0.0, 1.0 if ns == 3 else 0.0, *meta))
+        res["1-й сет фаворитки"].append((fm["set_w"][0], 0.0, 1.0 if _markets._won(s1) else 0.0, *meta))
+        res["2-й сет фаворитки"].append((fm["set_w"][1], 0.0, 1.0 if _markets._won(s2) else 0.0, *meta))
+        top1 = fm["s1"][0][0]
+        res["рахунок 1-го сету (найімовірніший)"].append((fm["s1"][0][1], 0.0, 1.0 if s1 == top1 else 0.0, *meta))
+        for h in (3.5, 4.5, 5.5):
+            res[f"фора −{h:g}"].append((fm["hcp"][h], 0.0, 1.0 if mar > h else 0.0, *meta))
+        for L in (8.5, 9.5):
+            res[f"1-й сет менше {L:g}"].append((fm["s1tot"][L], 0.0, 1.0 if w1 + l1 < L else 0.0, *meta))
+        for L in (4.5, 5.5, 6.5):
+            res[f"слабка менше {L:g}"].append((fm["gd"][L], 0.0, 1.0 if gd < L else 0.0, *meta))
     print(f"Аудит калібровки. Навчання: до {a.test_from} ({col.nfit} матчів). Тест: {a.test_from}–{a.test_to if a.test_to < 99999999 else 'кінець бази'}. "
           f"Лише ITF-рівень: {itf_only}. Податок {a.tax:.0%}.")
     print("Вибір порогів і параметрів не проводився. Кефів ITF у базі немає: ROI і CLV тут не рахуються.\n")
@@ -112,7 +132,7 @@ def main():
         print(f"== {mk}\n   усі матчі: {summarize([(r[0], r[1], r[2]) for r in rows], a.tax)}")
         strong = [r for r in rows if r[6] >= 0.64 and r[5] != 2]
         print(f"   пари з розривом (фаворитка ≥64% геймів, фаворитка відома): {summarize([(r[0], r[1], r[2]) for r in strong], a.tax)}")
-    focus = ["менше 15.5", "менше 16.5", "фора −8.5", "1-й сет 6:0"]
+    focus = ["менше 15.5", "менше 16.5", "фора −8.5", "1-й сет 6:0", "2:0 фаворитки", "фора −4.5"]
     for title, fn in (("покриття", lambda r: r[3][0]), ("рівень турніру", lambda r: r[3][1]), ("клас даних (0=обидві відомі, 1=слабка невідома, 2=фаворитка невідома)", lambda r: r[5]),
                       ("розрив (частка геймів)", lambda r: "≥0.80" if r[6] >= 0.80 else "0.70–0.80" if r[6] >= 0.70 else "0.64–0.70" if r[6] >= 0.64 else "<0.64"),
                       ("квартал", lambda r: f"{r[4] // 10000}-Q{(r[4] // 100 % 100 - 1) // 3 + 1}")):
