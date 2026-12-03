@@ -166,7 +166,9 @@ class CoreScanTests(CoreBase):
         self.assertIn("ITF · прогнозы", head)                              # текст для чату — російською (рішення власника 24.11.2026)
         self.assertIn("Ставки делаешь только ты", head)
         self.assertIn("Меньше ", one)                               # імовірності з поправкою
-        self.assertNotIn("без поправки", one + head)                       # сиру модель у чат не надсилаємо
+        self.assertNotIn("без поправки", one + head)                       # сиру «менше» у чат не надсилаємо
+        self.assertIn("РАСКЛАД (частоты похожих матчей; в 2026 перевес сильной", one)   # розклад інших ринків (T-027) — з приміткою
+        self.assertNotIn("(от ", one.split("РАСКЛАД")[1].split("ЛАЙВ")[0])            # без порогів: числа сирі
         code, out, _ = run_cli("core", p, "--no-log", "--telegram")           # без мережі
         self.assertEqual(code, 0)
         self.assertIn("✘", out)

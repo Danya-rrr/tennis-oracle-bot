@@ -9,6 +9,7 @@ from ..config import (
 from .distributions import (
     LM_UMIN, _cls, _lm_p, _lm_z, _lo_step, _mkt_name, _mkt_p, _mkt_push, _u_lo, core_dist, core_market,
 )
+from . import markets as _markets
 from .scoring import _ftxt, core_score, core_total
 from .state import Core, NoCore, P_LAST, P_N, _dstr, _me, _side_full, core_x
 from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name
@@ -41,7 +42,8 @@ def _ctx_from(raw, dq_raw, elo, tot, pt):
     for k, bn in raw["bins"].items():
         c, j = k.split("|")
         bins[(int(c), int(j))] = [bn[0], bn[1], {int(t): v for t, v in bn[2].items()},
-                                  {int(t): v for t, v in bn[3].items()}, bn[4], bn[5]]
+                                  {int(t): v for t, v in bn[3].items()}, bn[4], bn[5]] + (
+            [bn[6], bn[7], {int(t): v for t, v in bn[8].items()}, {int(t): v for t, v in bn[9].items()}] if len(bn) >= 10 else [])
     C = Core.load(raw["state"])
     from ..dataquality import Live
     dq = Live(dq_raw) if dq_raw else None
@@ -213,6 +215,7 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
                 stake = min(f * bankroll, cap)
         else:
             verdict = "КАНДИДАТ БЕЗ ЦІНИ"
+    fm, fl = _markets.compute(dm), _markets.compute(dl)
     q6 = min(subs[5] if subs[5] is not None else 0.0, 0.44 if D["n"] < 3 else 0.69 if D["n"] < 10 else 1.0)
     # достовірність окремо від оцінки й імовірності: кількість матчів, свіжість, впізнавання гравчині, невизначеність рейтингу
     nodata = D["n"] == 0 or F["n"] < FAV_MIN_N or any(c in ("fav_unknown", "fav_dead", "dog_dead", "amb") for c, _ in excl)
@@ -223,7 +226,7 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
             "of": of, "od": od, "pb": ((1.0 / of) / (1.0 / of + 1.0 / od) if od else None) if of else None,
             "lines": lines, "bets": bets, "best": best, "stake": stake, "cap": cap, "tax": tax, "bankroll": bankroll,
             "min_share": min_share, "min_score": min_score, "meta": meta or {},
-            "psr_f": C.psr(F["r"]), "psr_d": C.psr(D["r"]), "lm_used": lm_used}
+            "psr_f": C.psr(F["r"]), "psr_d": C.psr(D["r"]), "lm_used": lm_used, "full": (fm, fl) if fm and fl else None}
 
 
 def _is_sel(v):
@@ -351,6 +354,8 @@ def core_print(ev, C, full=True):
         extra.append(f"1-й сет 6:0: {p60:.0%} (від {max((1.0 + CORE_MIN_EDGE) / (p60 * (1.0 - tax)), 1.0 / (pl60 * (1.0 - tax))):.2f})")
     if extra:
         print("   інші ринки: " + " · ".join(extra))
+    for ln in _markets.card_lines(ev):
+        print(ln)
     if ev["bets"]:
         print(f"\nТВОЇ КЕФИ (податок {tax:.0%}; правило: очікуваний результат за моделлю від +{CORE_MIN_EDGE:.0%} на ставку і не мінус у песимістичній оцінці):")
         for b in ev["bets"]:

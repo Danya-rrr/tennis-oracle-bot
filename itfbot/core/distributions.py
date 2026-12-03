@@ -22,6 +22,7 @@ class CoreCollector:
         self.fit_before, self.itf_only = fit_before, itf_only
         self.X, self.Y, self.D, self.O = array.array("f"), array.array("f"), array.array("i"), array.array("b")
         self.SC = array.array("B") if with_scores else None
+        self.Q = array.array("B")                # на матч: (сетів, геймів переможниці у 2-му сеті, геймів переможеної у 2-му сеті)
         self.wo = sorted((_dord(d), l) for d, w, l, t in (wo or []) if t == "W")
         self.wi = 0
         self.day_max = 0
@@ -69,6 +70,7 @@ class CoreCollector:
             wd = datetime.date.fromordinal(day).weekday() if m["fs"] else -1
             self.O.extend((min(m["total"], 127), m["gw"], m["gl"], sets[0][0], sets[0][1],
                            min(sa[3], 127), min(sb[3], 127), st, 1 if m["itf"] else 0, wd))
+            self.Q.extend((min(len(sets), 3), min(sets[1][0], 255), min(sets[1][1], 255)))
             if self.SC is not None:
                 if abs(x[2]) >= 0.04 or abs(x[0]) >= 0.12 or sa[3] < 3 or sb[3] < 3:
                     fw_ = sa[0] >= sb[0]
@@ -111,8 +113,12 @@ def _cls(nf, nd):
 
 def core_bins_build(col, w, lo=None, hi=None):
     """Реальні результати з історії за (клас даних, біна очікуваної частки геймів фаворитки).
-    У кожній біні: матчів, перемог фаворитки, гістограми тоталу / різниці геймів / рахунку 1-го сету, сума часток геймів."""
+    У кожній біні: матчів, перемог фаворитки, гістограми тоталу / різниці геймів / рахунку 1-го сету, сума часток геймів;
+    якщо колектор зібрав сети (col.Q), ще гістограми рахунку за сетами, рахунку 2-го сету, геймів фаворитки і геймів слабшої
+    (усе з боку фаворитки моделі) — для повного розкладу ринків (core/markets.py)."""
     K, X, Y, O, D = col.K, col.X, col.Y, col.O, col.D
+    Q = getattr(col, "Q", None)
+    full = Q is not None and len(Q) == 3 * len(D)
     bins = {}
     for i in range(len(D)):
         d = D[i]
@@ -129,16 +135,23 @@ def core_bins_build(col, w, lo=None, hi=None):
         else:
             u, fw, mar, s1, nf, nd, sh = 1.0 - s, 0, gl - gw, f"{l1}-{w1}", nb, na, 0.5 - Y[i]
         j = min(int((u - 0.5) / CB_W), CB_N - 1)
+        if full:
+            ns, w2, l2 = Q[3 * i], Q[3 * i + 1], Q[3 * i + 2]
+            wpat = "2-0" if ns == 2 else "2-1"
+            ext = ((wpat, f"{w2}-{l2}", gw, gl) if fw else (wpat[::-1], f"{l2}-{w2}", gl, gw))
         for key in ((_cls(nf, nd), j), (9, j)):
             bn = bins.get(key)
             if bn is None:
-                bn = bins[key] = [0, 0, {}, {}, {}, 0.0]
+                bn = bins[key] = [0, 0, {}, {}, {}, 0.0] + ([{}, {}, {}, {}] if full else [])
             bn[0] += 1
             bn[1] += fw
             bn[2][tot] = bn[2].get(tot, 0) + 1
             bn[3][mar] = bn[3].get(mar, 0) + 1
             bn[4][s1] = bn[4].get(s1, 0) + 1
             bn[5] += sh
+            if full:
+                for h_, k_ in zip(bn[6:10], ext):
+                    h_[k_] = h_.get(k_, 0) + 1
     return bins
 
 
@@ -151,6 +164,8 @@ def core_dist(bins, u, cls):
         for h in (0.03, 0.05, 0.08):
             n = fw = sh = 0.0
             T, M, S = {}, {}, {}
+            XT = ({}, {}, {}, {})                 # рахунок за сетами, 2-й сет, геймів фаворитки, геймів слабшої
+            nx = 0.0
             for j in range(CB_N):
                 cj = 0.5 + CB_W * (j + 0.5) if j < CB_N - 1 else 0.925
                 wt = 1.0 - abs(u - cj) / h
@@ -162,20 +177,26 @@ def core_dist(bins, u, cls):
                 n += wt * bn[0]
                 fw += wt * bn[1]
                 sh += wt * bn[5]
-                for src, dst in ((bn[2], T), (bn[3], M), (bn[4], S)):
+                for src, dst in ((bn[2], T), (bn[3], M), (bn[4], S)) + (tuple(zip(bn[6:10], XT)) if len(bn) >= 10 else ()):
                     for k_, v in src.items():
                         dst[k_] = dst.get(k_, 0.0) + wt * v
+                if len(bn) >= 10:
+                    nx += wt * bn[0]
             if n > 0 and (best is None or n > best[0]):
-                best = (n, fw, sh, T, M, S, c)
+                best = (n, fw, sh, T, M, S, c, XT, nx)
             if n >= 300.0:
                 break
         if best and best[0] >= 300.0:
             break
     if best is None:
         return None
-    n, fw, sh, T, M, S, c = best
-    return {"n": n, "pw": fw / n, "sh": sh / n, "T": {k_: v / n for k_, v in T.items()},
-            "M": {k_: v / n for k_, v in M.items()}, "S": {k_: v / n for k_, v in S.items()}, "pooled": c == 9}
+    n, fw, sh, T, M, S, c, XT, nx = best
+    out = {"n": n, "pw": fw / n, "sh": sh / n, "T": {k_: v / n for k_, v in T.items()},
+           "M": {k_: v / n for k_, v in M.items()}, "S": {k_: v / n for k_, v in S.items()}, "pooled": c == 9}
+    if nx >= 0.999 * n:                           # сети є в усіх бінах вибірки (модель зібрана цією версією)
+        for name, h_ in zip(("P", "S2", "GF", "GD"), XT):
+            out[name] = {k_: v / nx for k_, v in h_.items()}
+    return out
 
 
 def _mkt_p(d, kind, key):
