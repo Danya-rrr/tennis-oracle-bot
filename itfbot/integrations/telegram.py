@@ -4,6 +4,7 @@ import datetime, json, os, sys, time, urllib.request, urllib.error, urllib.parse
 from ..config import HERE, ODDS_HI, ODDS_LO
 from .. import calibration as _cal
 from .. import multis as _multis
+from ..core import markets as _mk
 from ..core.match import _db_gaps
 from ..core.state import _dstr, _me
 from ..util import redact
@@ -180,6 +181,28 @@ def _warns(e, tax):
     return out
 
 
+def full_short(e, tax):
+    """Короткий расклад остальных рынков (T-027, решение владельца 03.12.2026): победа и сеты, фора, счёт 1-го сета.
+    Только проценты, без порогов «от»: это сырые частоты похожих матчей, а проверка на 2026 (tools/audit_calibration.py)
+    показала, что в парах с разрывом они завышают перевес сильной на 3–4 п.п. Модель без сетов -> []."""
+    if not e.get("full"):
+        return []
+    fm = e["full"][0]
+    fav, dog = _names(e)
+    sw, st = fm["set_w"], fm["sets"]
+    out = ["РАСКЛАД (частоты похожих матчей; в 2026 перевес сильной в них был завышен на 3–4 п.п.):",
+           f"Победа {fav} {fm['pw']:.0%} · 2:0 {st['2-0']:.0%} · 2:1 {st['2-1']:.0%} · "
+           f"{dog} берёт сет {st['2-1'] + st['1-2'] + st['0-2']:.0%} · 3 сета {fm['p3']:.0%}",
+           f"Сеты за {fav}: 1-й {sw[0]:.0%} · 2-й {sw[1]:.0%}" + (f" · 3-й (если будет) {sw[2]:.0%}" if sw[2] is not None else "")]
+    hs = _mk._pick(_mk.HCP_LINES, lambda h: fm["hcp"][h], 3)
+    if hs:
+        out.append(f"Фора {fav}: " + " · ".join(f"−{h:g} {fm['hcp'][h]:.0%}" for h in hs))
+    if fm["s1"]:
+        out.append("Счёт 1-го сета: " + " · ".join(
+            (k.replace("-", ":") if _mk._won(k) else f"{dog} {k.split('-')[1]}:{k.split('-')[0]}") + f" {p:.0%}" for k, p in fm["s1"][:3]))
+    return out
+
+
 LIVE_ROWS = ("1:0", "2:0", "3:0", "2:1", "1:1")    # порядок строк лайва: впереди сильная, затем равный счёт
 
 
@@ -208,6 +231,9 @@ def _match_msg(e, tax):
         out.append("«Меньше»: нужного кэфа не бывает — не ставить")
     if over:
         out += ["", "БОЛЬШЕ (на истории не проверено):", " · ".join(f"{L:g} → {k:.2f}" for L, k in over)]
+    fs = full_short(e, tax)
+    if fs:
+        out += [""] + fs
     L = _cal.live_line(e, tax)
     if L is not None and "share" in e:
         need = dict(_cal.live_needs(e, tax, L))

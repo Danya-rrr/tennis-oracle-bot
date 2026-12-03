@@ -13,7 +13,7 @@ from .integrations.oddspapi import (
     _op_report, _op_usage, _op_watch_item, _op_watch_save, oddspapi_prepare, oddspapi_quotes, _start_ts,
 )
 from . import matchgate as _gate
-from .integrations.telegram import _mark, _tg_messages, tg_send, tg_send_many
+from .integrations.telegram import _mark, _tg_messages, full_short, tg_send, tg_send_many
 from . import multis as _multis
 from .journals.core_log import core_log
 from .journals import predictions as _pred
@@ -270,7 +270,7 @@ def core_scan_cmd(a):
         note = " | ⚠ суперниці немає в базі, перевір її на Flashscore" if e["D"]["n"] == 0 else ""
         print(f"        ≈{e['share']:.0%} геймів у фаворитки, виграє ≈{min(e['mk']['pw'], 0.99):.0%}, у середньому {e['mk']['mean']:.1f} геймів"
               f" | {_conf_txt(e['conf'])}{note}")
-        for ln in _cal.brief(e, tax):
+        for ln in _cal.brief(e, tax) + full_short(e, tax):
             print("        " + ln)
         if m.get("src") == "?":
             print("        кефи: у вибраних контор на цей матч немає ні тоталів геймів, ні кефа на перемогу")

@@ -6,6 +6,9 @@
 записывается один раз с late=1 и дальше не обновляется. Факт (число геймов, кто выиграл, счёт) дописывается
 отдельно из базы после импорта результатов. Вероятности: u<L> — с поправкой (itfbot/calibration.py), m<L> — сырая модель;
 k<L> — минимальный кэф «ставить от» (calibration.need, налог запуска).
+Остальные рынки (T-027, сырые частоты похожих матчей, со стороны фаворитки): p20/p21/p12/p02 — счёт по сетам, ps1/ps2 — фаворитка
+берёт 1-й/2-й сет, h<h> — фора фаворитки −h геймов, s1u<L> — в 1-м сете меньше L геймов, gdu<L> — у слабой меньше L геймов,
+s1top/s2top — три самых вероятных счёта сета ('6-2:0.190 …'). Факт для них берётся из result (счёт со стороны фаворитки).
 """
 import csv, datetime, math, os, re
 from collections import defaultdict
@@ -21,10 +24,14 @@ PRED_LOG = os.path.join(HERE, "predictions.csv")
 ODDS_HIST = os.path.join(HERE, "odds_history.csv")       # кэфы открытия/закрытия всех контор (пишет fill, Apify sports-odds-lab)
 CLOSE_BOOKS = ("Superbet.pl", "STS.pl", "Betclic.pl", "eFortuna.pl", "Pinnacle")
 DAY_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+FM_HCP, FM_S1U, FM_GDU = (3.5, 4.5, 5.5, 6.5, 7.5, 8.5), (8.5, 9.5), (4.5, 5.5, 6.5)
+FM_COLS = (["p20", "p21", "p12", "p02", "ps1", "ps2"] + [f"h{h:g}" for h in FM_HCP] + [f"s1u{L:g}" for L in FM_S1U]
+           + [f"gdu{L:g}" for L in FM_GDU] + ["s1top", "s2top"])
 COLS = (["match_day", "start", "tournament", "surface", "qual", "p1", "p2", "fav", "dog", "verdict", "score", "conf", "share",
          "p_win", "mean_games"]
         + [f"u{L:g}" for L in CORE_LINES] + [f"m{L:g}" for L in CORE_LINES] + [f"k{L:g}" for L in CORE_LINES]
-        + ["quotes", "cal", "model", "late", "first_ts", "last_ts", "total_games", "fav_won", "result", "close", "checked_ts"])
+        + ["quotes", "cal", "model", "late", "first_ts", "last_ts", "total_games", "fav_won", "result", "close", "checked_ts"]
+        + FM_COLS)
 
 
 def read():
@@ -112,6 +119,21 @@ def _model_id():
         return ""
 
 
+def _fm_cells(full):
+    """Колонки FM_COLS из ev["full"] (основной расклад core/markets.compute); модель без сетов -> {}."""
+    if not full:
+        return {}
+    fm = full[0]
+    out = {f"p{k.replace('-', '')}": f"{fm['sets'][k]:.3f}" for k in ("2-0", "2-1", "1-2", "0-2")}
+    out.update(ps1=f"{fm['set_w'][0]:.3f}", ps2=f"{fm['set_w'][1]:.3f}")
+    out.update({f"h{h:g}": f"{fm['hcp'][h]:.3f}" for h in FM_HCP})
+    out.update({f"s1u{L:g}": f"{fm['s1tot'][L]:.3f}" for L in FM_S1U})
+    out.update({f"gdu{L:g}": f"{fm['gd'][L]:.3f}" for L in FM_GDU})
+    for key, col in (("s1", "s1top"), ("s2", "s2top")):
+        out[col] = " ".join(f"{k}:{p:.3f}" for k, p in fm[key][:3])
+    return out
+
+
 @journal_locked("PRED_LOG")
 def record(evs, now=None):
     """Дописывает или обновляет прогнозы. Прогноз фиксируется до старта: начавшийся матч (по времени расписания) не записывается
@@ -135,6 +157,7 @@ def record(evs, now=None):
              "p_win": f"{min(mk['pw'], 0.99):.3f}", "mean_games": f"{mk['mean']:.1f}" if mk.get("mean") is not None else "",
              "quotes": " ".join(f"{b['kind']}{b['key']}@{b['odds']:g}" for b in ev.get("bets", [])), "cal": cal.CAL_ID,
              "model": mid, "late": "1" if late else "", "last_ts": ts}
+        r.update(_fm_cells(ev.get("full")))
         for L, p, pl, _need in ev["lines"]:
             if p is not None and L in CORE_LINES:
                 r[f"m{L:g}"], r[f"u{L:g}"] = f"{p:.3f}", f"{cal.under(p):.3f}"
@@ -293,6 +316,91 @@ def _done(r):
     return (r.get("total_games") or "").strip().isdigit()
 
 
+def _fm_fact(r):
+    """Факт для остальных рынков из result (счёт со стороны фаворитки; только если fav_won известен) -> dict или None.
+    Матч-тайбрейк третьим сетом ('1-0', '10-8') в геймы не входит, как и в модели (data.parse_games)."""
+    if not _done(r) or r.get("fav_won") not in ("0", "1"):
+        return None
+    sets = []
+    for t in (r.get("result") or "").split():
+        m = re.match(r"^(\d+)-(\d+)", t)
+        if not m:
+            return None
+        sets.append((int(m.group(1)), int(m.group(2))))
+    if len(sets) not in (2, 3):
+        return None
+    won = sum(a > b for a, b in sets)
+    if (won == 2) != (r["fav_won"] == "1"):
+        return None                                    # счёт не согласуется с победительницей: не оцениваем
+    games = [(a, b) for i, (a, b) in enumerate(sets) if not (i == 2 and (max(a, b) == 1 or max(a, b) >= 10))]
+    return {"pat": f"{won}-{len(sets) - won}", "s1": "%d-%d" % sets[0], "s2": "%d-%d" % sets[1],
+            "mar": sum(a - b for a, b in games), "s1g": sum(sets[0]), "gd": sum(b for _a, b in games)}
+
+
+def _fnum_or_none(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def fm_outcomes(r):
+    """[(рынок, прогноз, сбылось 0/1)] остальных рынков строки r с фактом. Фора, тотал 1-го сета и тотал слабой — все линии вместе."""
+    f = _fm_fact(r)
+    if f is None:
+        return []
+    out = []
+
+    def add(name, col, y):
+        p = _fnum_or_none(r.get(col))
+        if p is not None:
+            out.append((name, p, int(y)))
+
+    add("2:0", "p20", f["pat"] == "2-0")
+    p21, p12 = _fnum_or_none(r.get("p21")), _fnum_or_none(r.get("p12"))
+    if p21 is not None and p12 is not None:
+        out.append(("3 сета", p21 + p12, int(f["pat"] in ("2-1", "1-2"))))
+    add("1-й сет фаворитки", "ps1", _won(f["s1"]))
+    add("2-й сет фаворитки", "ps2", _won(f["s2"]))
+    for h in FM_HCP:
+        add("фора фаворитки", f"h{h:g}", f["mar"] > h)
+    for L in FM_S1U:
+        add("1-й сет меньше", f"s1u{L:g}", f["s1g"] < L)
+    for L in FM_GDU:
+        add("слабая меньше", f"gdu{L:g}", f["gd"] < L)
+    for col, key, name in (("s1top", "s1", "счёт 1-го сета (самый вероятный)"), ("s2top", "s2", "счёт 2-го сета (самый вероятный)")):
+        top = (r.get(col) or "").split()
+        if top and ":" in top[0]:
+            k, _, p = top[0].partition(":")
+            if _fnum_or_none(p) is not None:
+                out.append((name, float(p), int(f[key] == k)))
+    return out
+
+
+def _won(score):
+    """'6-2' -> True: сет за фавориткой (счёт со стороны фаворитки)."""
+    a, _, b = score.partition("-")
+    return int(a) > int(b)
+
+
+def fm_table(done):
+    """Накоплено по остальным рынкам: прогноз в среднем → сбылось · n · Brier. -> [строка]."""
+    G = defaultdict(lambda: [0, 0.0, 0, 0.0])
+    for r in done:
+        for name, p, y in fm_outcomes(r):
+            g = G[name]
+            g[0] += 1
+            g[1] += p
+            g[2] += y
+            g[3] += (p - y) ** 2
+    if not G:
+        return []
+    out = ["  Остальные рынки (сырые частоты похожих матчей; прогноз → сбылось · n · Brier):"]
+    for name, (n, s, y, b) in G.items():
+        out.append(f"    {name}: {s / n:.0%} → {y / n:.0%} · {n} · {b / n:.3f}")
+    return out
+
+
 def review_text(rows, day=None, sel_only=True):
     """Разбор: прогнозы за день (по умолчанию вчера) против факта + накопленная калибровка. -> текст."""
     day = day or (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
@@ -324,7 +432,9 @@ def review_text(rows, day=None, sel_only=True):
                 clv = tk / cl["Superbet.pl"] - 1
                 clvs.append(clv)
                 mkt += f" · Superbet утром @{tk:.2f} → к старту @{cl['Superbet.pl']:.2f} (CLV {clv:+.0%})"
+        f2 = next(((p, y) for nm, p, y in fm_outcomes(r) if nm == "2:0"), None)
         out.append(f"  {'✔' if ok else '✘'} {r['fav']} — {r['dog']}: {tg} геймов ({r['result']}) · прогноз <{L:g} {pc[L]:.0%}"
+                   + (f" · 2:0 {f2[0]:.0%} {'✔' if f2[1] else '✘'}" if f2 else "")
                    + {"1": "", "0": " · фаворитка проиграла"}.get(r.get("fav_won"), " · кто выиграл, не ясно (однофамилицы)") + mkt
                    + (" · прогноз записан после времени по расписанию" if r.get("late") == "1" else ""))
     if n:
@@ -360,6 +470,7 @@ def calib_table(rows, sel_only=True, edges=(0.0, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01))
         n, s, sr, y, _br = B[b]
         out.append(f"  прогноз {edges[b]:.0%}–{min(edges[b + 1], 1):.0%}: в среднем {s / n:.0%} → сбылось {y / n:.0%} · {n}")
     out += metrics(done)
+    out += fm_table(done)
     if len(done) < 100:
         out.append("  Пока мало для вывода (нужно 100–200+ матчей).")
     return out
