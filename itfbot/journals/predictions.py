@@ -6,7 +6,7 @@
 записывается один раз с late=1 и дальше не обновляется. Факт (число геймов, кто выиграл, счёт) дописывается
 отдельно из базы после импорта результатов. Вероятности: u<L> — с поправкой (itfbot/calibration.py), m<L> — сырая модель;
 k<L> — минимальный кэф «ставить от» (calibration.need, налог запуска).
-Остальные рынки (T-027, сырые частоты похожих матчей, со стороны фаворитки): p20/p21/p12/p02 — счёт по сетам, ps1/ps2 — фаворитка
+Остальные рынки (T-027, частоты похожих матчей с поправкой T-028 — её id в fm_cal; со стороны фаворитки): p20/p21/p12/p02 — счёт по сетам, ps1/ps2 — фаворитка
 берёт 1-й/2-й сет, h<h> — фора фаворитки −h геймов, s1u<L> — в 1-м сете меньше L геймов, gdu<L> — у слабой меньше L геймов,
 s1top/s2top — три самых вероятных счёта сета ('6-2:0.190 …'). Факт для них берётся из result (счёт со стороны фаворитки).
 """
@@ -14,7 +14,7 @@ import csv, datetime, math, os, re
 from collections import defaultdict
 
 from .. import calibration as cal
-from ..config import CORE_LINES, HERE, MODEL_FILE
+from ..config import CORE_LINES, FULL_SHIFT_ID, HERE, MODEL_FILE
 from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord
 from ..data import load_matches
@@ -26,7 +26,7 @@ CLOSE_BOOKS = ("Superbet.pl", "STS.pl", "Betclic.pl", "eFortuna.pl", "Pinnacle")
 DAY_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 FM_HCP, FM_S1U, FM_GDU = (3.5, 4.5, 5.5, 6.5, 7.5, 8.5), (8.5, 9.5), (4.5, 5.5, 6.5)
 FM_COLS = (["p20", "p21", "p12", "p02", "ps1", "ps2"] + [f"h{h:g}" for h in FM_HCP] + [f"s1u{L:g}" for L in FM_S1U]
-           + [f"gdu{L:g}" for L in FM_GDU] + ["s1top", "s2top"])
+           + [f"gdu{L:g}" for L in FM_GDU] + ["s1top", "s2top", "fm_cal"])
 COLS = (["match_day", "start", "tournament", "surface", "qual", "p1", "p2", "fav", "dog", "verdict", "score", "conf", "share",
          "p_win", "mean_games"]
         + [f"u{L:g}" for L in CORE_LINES] + [f"m{L:g}" for L in CORE_LINES] + [f"k{L:g}" for L in CORE_LINES]
@@ -125,6 +125,7 @@ def _fm_cells(full):
         return {}
     fm = full[0]
     out = {f"p{k.replace('-', '')}": f"{fm['sets'][k]:.3f}" for k in ("2-0", "2-1", "1-2", "0-2")}
+    out["fm_cal"] = FULL_SHIFT_ID
     out.update(ps1=f"{fm['set_w'][0]:.3f}", ps2=f"{fm['set_w'][1]:.3f}")
     out.update({f"h{h:g}": f"{fm['hcp'][h]:.3f}" for h in FM_HCP})
     out.update({f"s1u{L:g}": f"{fm['s1tot'][L]:.3f}" for L in FM_S1U})
@@ -395,7 +396,7 @@ def fm_table(done):
             g[3] += (p - y) ** 2
     if not G:
         return []
-    out = ["  Остальные рынки (сырые частоты похожих матчей; прогноз → сбылось · n · Brier):"]
+    out = ["  Остальные рынки (с поправкой; прогноз → сбылось · n · Brier):"]
     for name, (n, s, y, b) in G.items():
         out.append(f"    {name}: {s / n:.0%} → {y / n:.0%} · {n} · {b / n:.3f}")
     return out

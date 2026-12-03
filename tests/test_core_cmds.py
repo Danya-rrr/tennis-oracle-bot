@@ -167,8 +167,7 @@ class CoreScanTests(CoreBase):
         self.assertIn("Ставки делаешь только ты", head)
         self.assertIn("Меньше ", one)                               # імовірності з поправкою
         self.assertNotIn("без поправки", one + head)                       # сиру «менше» у чат не надсилаємо
-        self.assertIn("РАСКЛАД (частоты похожих матчей; в 2026 перевес сильной", one)   # розклад інших ринків (T-027) — з приміткою
-        self.assertNotIn("(от ", one.split("РАСКЛАД")[1].split("ЛАЙВ")[0])            # без порогів: числа сирі
+        self.assertIn("РАСКЛАД (с поправкой на 2026", one)                 # розклад інших ринків (T-027) з поправкою T-028
         code, out, _ = run_cli("core", p, "--no-log", "--telegram")           # без мережі
         self.assertEqual(code, 0)
         self.assertIn("✘", out)

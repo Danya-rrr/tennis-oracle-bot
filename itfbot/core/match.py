@@ -4,7 +4,7 @@ import datetime, math, re, sys
 from .. import model
 from ..config import (
     CAT_NAMES, CAT_W, CF_NAMES, CORE_HCP, CORE_LINES, CORE_MIN_EDGE, CORE_MIN_SCORE, CORE_MIN_SHARE, DAY_UA,
-    DEFAULT_TAX, FAV_MIN_N, MAX_STAKE_PCT, ODDS_HI, ODDS_LO, PRIO_DAYS, PUSH_REFUND_FULL, STALE_DAYS, SURFACES, WIN_TAX_FROM,
+    DEFAULT_TAX, FAV_MIN_N, FULL_SHIFT, MAX_STAKE_PCT, ODDS_HI, ODDS_LO, PRIO_DAYS, PUSH_REFUND_FULL, STALE_DAYS, SURFACES, WIN_TAX_FROM,
 )
 from .distributions import (
     LM_UMIN, _cls, _lm_p, _lm_z, _lo_step, _mkt_name, _mkt_p, _mkt_push, _u_lo, core_dist, core_market,
@@ -215,7 +215,11 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
                 stake = min(f * bankroll, cap)
         else:
             verdict = "КАНДИДАТ БЕЗ ЦІНИ"
-    fm, fl = _markets.compute(dm), _markets.compute(dl)
+    # повний розклад (T-027) з поправкою T-028: ті самі схожі матчі, але при частці геймів, нижчій на FULL_SHIFT
+    get_s = lambda v: core_dist(ctx["bins"], max(v - FULL_SHIFT, 0.5), cls)
+    dms = get_s(u)
+    dls = _lo_step(get_s, u, F["var"], D["var"], dms["sh"]) if dms else None
+    fm, fl = _markets.compute(dms), _markets.compute(dls)
     q6 = min(subs[5] if subs[5] is not None else 0.0, 0.44 if D["n"] < 3 else 0.69 if D["n"] < 10 else 1.0)
     # достовірність окремо від оцінки й імовірності: кількість матчів, свіжість, впізнавання гравчині, невизначеність рейтингу
     nodata = D["n"] == 0 or F["n"] < FAV_MIN_N or any(c in ("fav_unknown", "fav_dead", "dog_dead", "amb") for c, _ in excl)

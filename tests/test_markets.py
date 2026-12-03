@@ -96,6 +96,18 @@ class BinsTests(ModelCase):
         self.assertIsNone(ev["full"])
         self.assertIn("перебудуй", "\n".join(MK.card_lines(dict(ev))).lower())
 
+    def test_breakdown_uses_shifted_share(self):
+        from unittest import mock
+        ctx = core_ctx()
+        with mock.patch("itfbot.core.match.FULL_SHIFT", 0.0):
+            ev0 = core_match(ctx, FAV_B, FAV_A, "Hard", TODAY.toordinal())
+        ev = core_match(ctx, FAV_B, FAV_A, "Hard", TODAY.toordinal())
+        self.assertAlmostEqual(ev0["full"][0]["pw"], ev0["mk"]["pw"])          # без зсуву розклад = основний розподіл
+        self.assertLess(ev["full"][0]["sets"]["2-0"], ev0["full"][0]["sets"]["2-0"])   # поправка зменшує перевагу сильної
+        self.assertAlmostEqual(ev["mk"]["pw"], ev0["mk"]["pw"])                # тотали й відбір без змін
+        self.assertEqual(ev["lines"], ev0["lines"])
+        self.assertEqual(ev["verdict"], ev0["verdict"])
+
     def test_card_prints_full_breakdown(self):
         code, out, _ = run_cli("card", FAV_A, FAV_B, "--surface", "Hard", "--date", "2026-11-14", "--no-log")
         self.assertEqual(code, 0)
