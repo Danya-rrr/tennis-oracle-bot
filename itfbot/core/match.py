@@ -43,7 +43,7 @@ def _ctx_from(raw, dq_raw, elo, tot, pt):
         c, j = k.split("|")
         bins[(int(c), int(j))] = [bn[0], bn[1], {int(t): v for t, v in bn[2].items()},
                                   {int(t): v for t, v in bn[3].items()}, bn[4], bn[5]] + (
-            [bn[6], bn[7], {int(t): v for t, v in bn[8].items()}, {int(t): v for t, v in bn[9].items()}] if len(bn) >= 10 else [])
+            [bn[6], bn[7], {int(t): v for t, v in bn[8].items()}, {int(t): v for t, v in bn[9].items()}] + bn[10:11] if len(bn) >= 10 else [])
     C = Core.load(raw["state"])
     from ..dataquality import Live
     dq = Live(dq_raw) if dq_raw else None

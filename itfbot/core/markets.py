@@ -8,7 +8,7 @@
 Усі ймовірності — з боку фаворитки моделі (F) або слабшої (D)."""
 from ..config import CORE_MIN_EDGE
 
-HCP_LINES = tuple(h + 0.5 for h in range(1, 12))          # фора фаворитки −1.5 … −11.5 геймів
+HCP_LINES = tuple(h + 0.5 for h in range(0, 12))          # фора фаворитки −0.5 … −11.5 геймів
 S1_TOT_LINES = (6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5)     # тотал геймів 1-го сету (тайбрейк 7:6 = 13 геймів)
 IND_LINES = tuple(L + 0.5 for L in range(0, 16))          # індивідуальні тотали 0.5 … 15.5
 SHOW_LO, SHOW_HI = 0.15, 0.85                              # лінії, де обидві сторони мають сенс; решта — майже певні або майже неможливі
@@ -31,11 +31,17 @@ def compute(d):
     P, S1, S2, M = d["P"], d["S"], d["S2"], d["M"]
     sets = {k: P.get(k, 0.0) for k in ("2-0", "2-1", "1-2", "0-2")}
     p3 = sets["2-1"] + sets["1-2"]
+    SQ = d.get("SQ")
+    # 1-й сет / матч (T-029): F = фаворитка, D = слабша; потрібна послідовність сетів, у моделі T-027 її немає -> None
+    combo = None if SQ is None else {"FF": SQ.get("WW", 0.0) + SQ.get("WLW", 0.0), "FD": SQ.get("WLL", 0.0),
+                                     "DF": SQ.get("LWW", 0.0), "DD": SQ.get("LL", 0.0) + SQ.get("LWL", 0.0)}
     s1tot = {}
     for L in S1_TOT_LINES:
         s1tot[L] = sum(v for k, v in S1.items() if sum(map(int, k.split("-"))) < L)
     return {
-        "n": d["n"], "pw": d["pw"], "sets": sets, "p3": p3,
+        "n": d["n"], "pw": d["pw"], "sets": sets, "p3": p3, "combo": combo,
+        "even": sum(v for t, v in d["T"].items() if t % 2 == 0),          # тотал геймів парний (матч-тайбрейк = 1 гейм, як у букмекерів)
+        "fav_set": 1.0 - sets["0-2"], "dog_set": 1.0 - sets["2-0"],       # гравчиня візьме хоча б один сет
         "set_w": (sum(v for k, v in S1.items() if _won(k)), sum(v for k, v in S2.items() if _won(k)),
                   sets["2-1"] / p3 if p3 > 0 else None),            # 3-й сет — за умови, що він буде
         "s1": sorted(S1.items(), key=lambda t: -t[1]), "s2": sorted(S2.items(), key=lambda t: -t[1]),
@@ -82,6 +88,16 @@ def outcomes(fm, fl, fav, dog):
     add("nsets", "3 сети", fm["p3"], fl["p3"])
     add("sethcp", f"{fav} −1.5 сету", fm["sets"]["2-0"], fl["sets"]["2-0"])
     add("sethcp", f"{dog} +1.5 сету", 1.0 - fm["sets"]["2-0"], 1.0 - fl["sets"]["2-0"])
+    add("sethcp", f"{dog} −1.5 сету", fm["sets"]["0-2"], fl["sets"]["0-2"])
+    add("sethcp", f"{fav} +1.5 сету", 1.0 - fm["sets"]["0-2"], 1.0 - fl["sets"]["0-2"])
+    add("anyset", f"{dog} візьме сет: так", fm["dog_set"], fl["dog_set"])
+    add("anyset", f"{dog} візьме сет: ні", 1.0 - fm["dog_set"], 1.0 - fl["dog_set"])
+    if fm["combo"] and fl["combo"]:
+        nm = {"F": fav, "D": dog}
+        for k in ("FF", "FD", "DF", "DD"):
+            add("combo", f"{nm[k[0]]} / {nm[k[1]]}", fm["combo"][k], fl["combo"][k])
+    add("parity", "парний", fm["even"], fl["even"])
+    add("parity", "непарний", 1.0 - fm["even"], 1.0 - fl["even"])
     for i, (pm, pl_) in enumerate(zip(fm["set_w"], fl["set_w"])):
         if pm is None:
             continue
@@ -106,12 +122,13 @@ def outcomes(fm, fl, fav, dog):
 
 
 GROUPS = (("winner", "Переможниця матчу"), ("sets", "Рахунок за сетами"), ("nsets", "Кількість сетів"), ("sethcp", "Фора за сетами"),
+          ("anyset", "Слабка візьме сет"), ("combo", "1-й сет / матч"), ("parity", "Тотал геймів парний / непарний"),
           ("set1", "Переможниця 1-го сету"), ("set2", "Переможниця 2-го сету"), ("set3", "Переможниця 3-го сету (якщо до нього дійде)"),
           ("hcp", "Фора за геймами"), ("s1tot", "Тотал геймів 1-го сету"), ("gf", "Індивідуальний тотал сильної"),
           ("gd", "Індивідуальний тотал слабкої"), ("s1score", "Точний рахунок 1-го сету"), ("s2score", "Точний рахунок 2-го сету"))
 
 
-PAIRED = ("winner", "nsets", "sethcp", "set1", "set2", "set3", "hcp", "s1tot", "gf", "gd")     # результати йдуть парами «сторона | протилежна»
+PAIRED = ("winner", "nsets", "sethcp", "anyset", "parity", "set1", "set2", "set3", "hcp", "s1tot", "gf", "gd")     # результати йдуть парами «сторона | протилежна»
 
 
 def card_lines(ev):

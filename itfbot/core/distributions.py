@@ -114,8 +114,9 @@ def _cls(nf, nd):
 def core_bins_build(col, w, lo=None, hi=None):
     """Реальні результати з історії за (клас даних, біна очікуваної частки геймів фаворитки).
     У кожній біні: матчів, перемог фаворитки, гістограми тоталу / різниці геймів / рахунку 1-го сету, сума часток геймів;
-    якщо колектор зібрав сети (col.Q), ще гістограми рахунку за сетами, рахунку 2-го сету, геймів фаворитки і геймів слабшої
-    (усе з боку фаворитки моделі) — для повного розкладу ринків (core/markets.py)."""
+    якщо колектор зібрав сети (col.Q), ще гістограми рахунку за сетами, рахунку 2-го сету, геймів фаворитки, геймів слабшої
+    і послідовності сетів ('WW', 'WLW', 'LWW', 'LL', 'WLL', 'LWL'; W = сет фаворитки) — усе з боку фаворитки моделі,
+    для повного розкладу ринків (core/markets.py)."""
     K, X, Y, O, D = col.K, col.X, col.Y, col.O, col.D
     Q = getattr(col, "Q", None)
     full = Q is not None and len(Q) == 3 * len(D)
@@ -138,11 +139,13 @@ def core_bins_build(col, w, lo=None, hi=None):
         if full:
             ns, w2, l2 = Q[3 * i], Q[3 * i + 1], Q[3 * i + 2]
             wpat = "2-0" if ns == 2 else "2-1"
-            ext = ((wpat, f"{w2}-{l2}", gw, gl) if fw else (wpat[::-1], f"{l2}-{w2}", gl, gw))
+            seq = "WW" if ns == 2 else ("W" if w1 > l1 else "L") + ("W" if w2 > l2 else "L") + "W"      # з боку переможниці
+            ext = ((wpat, f"{w2}-{l2}", gw, gl, seq) if fw
+                   else (wpat[::-1], f"{l2}-{w2}", gl, gw, seq.translate(str.maketrans("WL", "LW"))))
         for key in ((_cls(nf, nd), j), (9, j)):
             bn = bins.get(key)
             if bn is None:
-                bn = bins[key] = [0, 0, {}, {}, {}, 0.0] + ([{}, {}, {}, {}] if full else [])
+                bn = bins[key] = [0, 0, {}, {}, {}, 0.0] + ([{}, {}, {}, {}, {}] if full else [])
             bn[0] += 1
             bn[1] += fw
             bn[2][tot] = bn[2].get(tot, 0) + 1
@@ -150,7 +153,7 @@ def core_bins_build(col, w, lo=None, hi=None):
             bn[4][s1] = bn[4].get(s1, 0) + 1
             bn[5] += sh
             if full:
-                for h_, k_ in zip(bn[6:10], ext):
+                for h_, k_ in zip(bn[6:11], ext):
                     h_[k_] = h_.get(k_, 0) + 1
     return bins
 
@@ -164,8 +167,8 @@ def core_dist(bins, u, cls):
         for h in (0.03, 0.05, 0.08):
             n = fw = sh = 0.0
             T, M, S = {}, {}, {}
-            XT = ({}, {}, {}, {})                 # рахунок за сетами, 2-й сет, геймів фаворитки, геймів слабшої
-            nx = 0.0
+            XT = ({}, {}, {}, {}, {})             # рахунок за сетами, 2-й сет, геймів фаворитки, геймів слабшої, послідовність сетів
+            nx = nq = 0.0
             for j in range(CB_N):
                 cj = 0.5 + CB_W * (j + 0.5) if j < CB_N - 1 else 0.925
                 wt = 1.0 - abs(u - cj) / h
@@ -177,25 +180,29 @@ def core_dist(bins, u, cls):
                 n += wt * bn[0]
                 fw += wt * bn[1]
                 sh += wt * bn[5]
-                for src, dst in ((bn[2], T), (bn[3], M), (bn[4], S)) + (tuple(zip(bn[6:10], XT)) if len(bn) >= 10 else ()):
+                for src, dst in ((bn[2], T), (bn[3], M), (bn[4], S)) + (tuple(zip(bn[6:11], XT)) if len(bn) >= 10 else ()):
                     for k_, v in src.items():
                         dst[k_] = dst.get(k_, 0.0) + wt * v
                 if len(bn) >= 10:
                     nx += wt * bn[0]
+                if len(bn) >= 11:
+                    nq += wt * bn[0]
             if n > 0 and (best is None or n > best[0]):
-                best = (n, fw, sh, T, M, S, c, XT, nx)
+                best = (n, fw, sh, T, M, S, c, XT, nx, nq)
             if n >= 300.0:
                 break
         if best and best[0] >= 300.0:
             break
     if best is None:
         return None
-    n, fw, sh, T, M, S, c, XT, nx = best
+    n, fw, sh, T, M, S, c, XT, nx, nq = best
     out = {"n": n, "pw": fw / n, "sh": sh / n, "T": {k_: v / n for k_, v in T.items()},
            "M": {k_: v / n for k_, v in M.items()}, "S": {k_: v / n for k_, v in S.items()}, "pooled": c == 9}
     if nx >= 0.999 * n:                           # сети є в усіх бінах вибірки (модель зібрана цією версією)
         for name, h_ in zip(("P", "S2", "GF", "GD"), XT):
             out[name] = {k_: v / nx for k_, v in h_.items()}
+    if nq >= 0.999 * n:                           # послідовність сетів (T-029); у моделі T-027 її ще немає
+        out["SQ"] = {k_: v / nq for k_, v in XT[4].items()}
     return out
 
 

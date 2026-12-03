@@ -7,8 +7,9 @@
 отдельно из базы после импорта результатов. Вероятности: u<L> — с поправкой (itfbot/calibration.py), m<L> — сырая модель;
 k<L> — минимальный кэф «ставить от» (calibration.need, налог запуска).
 Остальные рынки (T-027, частоты похожих матчей с поправкой T-028 — её id в fm_cal; со стороны фаворитки): p20/p21/p12/p02 — счёт по сетам, ps1/ps2 — фаворитка
-берёт 1-й/2-й сет, h<h> — фора фаворитки −h геймов, s1u<L> — в 1-м сете меньше L геймов, gdu<L> — у слабой меньше L геймов,
-s1top/s2top — три самых вероятных счёта сета ('6-2:0.190 …'). Факт для них берётся из result (счёт со стороны фаворитки).
+берёт 1-й/2-й сет, h<h> — фора фаворитки −h геймов, s1u<L> — в 1-м сете меньше L геймов, gdu<L>/gfu<L> — у слабой/сильной
+меньше L геймов, s1top/s2top — три самых вероятных счёта сета ('6-2:0.190 …'), pev — тотал геймов чётный,
+cff/cdf/cfd/cdd — 1-й сет / матч (F — фаворитка, D — слабая; T-029). Факт для них берётся из result (счёт со стороны фаворитки).
 """
 import csv, datetime, math, os, re
 from collections import defaultdict
@@ -24,9 +25,12 @@ PRED_LOG = os.path.join(HERE, "predictions.csv")
 ODDS_HIST = os.path.join(HERE, "odds_history.csv")       # кэфы открытия/закрытия всех контор (пишет fill, Apify sports-odds-lab)
 CLOSE_BOOKS = ("Superbet.pl", "STS.pl", "Betclic.pl", "eFortuna.pl", "Pinnacle")
 DAY_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
-FM_HCP, FM_S1U, FM_GDU = (3.5, 4.5, 5.5, 6.5, 7.5, 8.5), (8.5, 9.5), (4.5, 5.5, 6.5)
+FM_HCP = tuple(h + 0.5 for h in range(0, 12))                 # = core.markets.HCP_LINES: любая линия, которую может показать сообщение
+FM_S1U, FM_GDU, FM_GFU = (8.5, 9.5), (2.5, 3.5, 4.5, 5.5, 6.5, 7.5), (10.5, 11.5, 12.5)
+FM_COMBO = ("FF", "DF", "FD", "DD")                           # 1-й сет / матч: F — фаворитка, D — слабая (T-029)
 FM_COLS = (["p20", "p21", "p12", "p02", "ps1", "ps2"] + [f"h{h:g}" for h in FM_HCP] + [f"s1u{L:g}" for L in FM_S1U]
-           + [f"gdu{L:g}" for L in FM_GDU] + ["s1top", "s2top", "fm_cal"])
+           + [f"gdu{L:g}" for L in FM_GDU] + ["s1top", "s2top", "fm_cal"]
+           + [f"gfu{L:g}" for L in FM_GFU] + ["pev"] + [f"c{k.lower()}" for k in FM_COMBO])
 COLS = (["match_day", "start", "tournament", "surface", "qual", "p1", "p2", "fav", "dog", "verdict", "score", "conf", "share",
          "p_win", "mean_games"]
         + [f"u{L:g}" for L in CORE_LINES] + [f"m{L:g}" for L in CORE_LINES] + [f"k{L:g}" for L in CORE_LINES]
@@ -130,6 +134,10 @@ def _fm_cells(full):
     out.update({f"h{h:g}": f"{fm['hcp'][h]:.3f}" for h in FM_HCP})
     out.update({f"s1u{L:g}": f"{fm['s1tot'][L]:.3f}" for L in FM_S1U})
     out.update({f"gdu{L:g}": f"{fm['gd'][L]:.3f}" for L in FM_GDU})
+    out.update({f"gfu{L:g}": f"{fm['gf'][L]:.3f}" for L in FM_GFU})
+    out["pev"] = f"{fm['even']:.3f}"
+    if fm.get("combo"):
+        out.update({f"c{k.lower()}": f"{fm['combo'][k]:.3f}" for k in FM_COMBO})
     for key, col in (("s1", "s1top"), ("s2", "s2top")):
         out[col] = " ".join(f"{k}:{p:.3f}" for k, p in fm[key][:3])
     return out
@@ -335,7 +343,8 @@ def _fm_fact(r):
         return None                                    # счёт не согласуется с победительницей: не оцениваем
     games = [(a, b) for i, (a, b) in enumerate(sets) if not (i == 2 and (max(a, b) == 1 or max(a, b) >= 10))]
     return {"pat": f"{won}-{len(sets) - won}", "s1": "%d-%d" % sets[0], "s2": "%d-%d" % sets[1],
-            "mar": sum(a - b for a, b in games), "s1g": sum(sets[0]), "gd": sum(b for _a, b in games)}
+            "mar": sum(a - b for a, b in games), "s1g": sum(sets[0]), "gd": sum(b for _a, b in games),
+            "gf": sum(a for a, _b in games), "won": r["fav_won"] == "1"}
 
 
 def _fnum_or_none(v):
@@ -369,6 +378,12 @@ def fm_outcomes(r):
         add("1-й сет меньше", f"s1u{L:g}", f["s1g"] < L)
     for L in FM_GDU:
         add("слабая меньше", f"gdu{L:g}", f["gd"] < L)
+    for L in FM_GFU:
+        add("сильная меньше", f"gfu{L:g}", f["gf"] < L)
+    add("тотал чётный", "pev", int(r["total_games"]) % 2 == 0)
+    s1f = _won(f["s1"])
+    for k in FM_COMBO:
+        add("1-й сет / матч", f"c{k.lower()}", (k[0] == "F") == s1f and (k[1] == "F") == f["won"])
     for col, key, name in (("s1top", "s1", "счёт 1-го сета (самый вероятный)"), ("s2top", "s2", "счёт 2-го сета (самый вероятный)")):
         top = (r.get(col) or "").split()
         if top and ":" in top[0]:

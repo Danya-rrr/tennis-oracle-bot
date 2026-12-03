@@ -17,7 +17,8 @@ def dist(**kw):
     d = {"n": 400.0, "pw": 1.0, "sh": 0.7, "pooled": False,
          "T": {17: 0.5, 20: 0.25, 26: 0.25}, "M": {7: 0.5, 4: 0.25, 6: 0.25},
          "S": {"6-2": 0.5, "6-4": 0.25, "3-6": 0.25}, "P": {"2-0": 0.75, "2-1": 0.25},
-         "S2": {"6-3": 0.75, "6-4": 0.25}, "GF": {12: 0.75, 15: 0.25}, "GD": {5: 0.5, 8: 0.25, 11: 0.25}}
+         "S2": {"6-3": 0.75, "6-4": 0.25}, "GF": {12: 0.75, 15: 0.25}, "GD": {5: 0.5, 8: 0.25, 11: 0.25},
+         "SQ": {"WW": 0.75, "LWW": 0.25}}
     d.update(kw)
     return d
 
@@ -37,6 +38,13 @@ class ComputeTests(unittest.TestCase):
         self.assertAlmostEqual(fm["gd"][5.5], 0.5)
         self.assertAlmostEqual(fm["gf"][12.5], 0.75)
         self.assertEqual(fm["s1"][0], ("6-2", 0.5))
+        self.assertAlmostEqual(fm["even"], 0.5)                      # 20 і 26 парні, 17 ні
+        self.assertEqual(fm["combo"], {"FF": 0.75, "FD": 0.0, "DF": 0.25, "DD": 0.0})   # 3:6 6:3 6:2: 1-й сет слабшої, матч сильної
+        self.assertAlmostEqual(fm["dog_set"], 0.25)
+        self.assertAlmostEqual(fm["fav_set"], 1.0)
+        d = dist()
+        del d["SQ"]
+        self.assertIsNone(MK.compute(d)["combo"])                    # модель T-027: решта розкладу є, «1-й сет / матч» немає
 
     def test_no_set_histograms_means_no_breakdown(self):
         d = dist()
@@ -58,7 +66,7 @@ class ComputeTests(unittest.TestCase):
         fm = MK.compute(dist())
         rows = MK.outcomes(fm, fm, "Fav", "Dog")
         groups = {g for g, *_ in rows}
-        for g in ("winner", "sets", "nsets", "sethcp", "set1", "set2", "set3", "s1score", "s2score"):
+        for g in ("winner", "sets", "nsets", "sethcp", "set1", "set2", "set3", "s1score", "s2score", "combo", "parity", "anyset"):
             self.assertIn(g, groups)
         for g in MK.PAIRED:
             ps = [p for gg, _n, p, _pl in rows if gg == g]
@@ -72,14 +80,24 @@ class BinsTests(ModelCase):
     def test_model_bins_carry_set_histograms_and_old_bins_still_load(self):
         ctx = core_ctx()
         bn = next(iter(ctx["bins"].values()))
-        self.assertEqual(len(bn), 10)
+        self.assertEqual(len(bn), 11)
         self.assertTrue(all(isinstance(k, int) for k in bn[8]))      # гейми — цілі ключі після JSON
         for bn in ctx["bins"].values():
             self.assertEqual(sum(bn[6].values()), bn[0])            # кожен матч біни має рахунок за сетами
             self.assertEqual(sum(bn[7].values()), bn[0])
+            self.assertEqual(sum(bn[10].values()), bn[0])           # і послідовність сетів (T-029)
+            for k, v in bn[10].items():                             # послідовність узгоджена з рахунком за сетами
+                self.assertIn(k, ("WW", "WLW", "LWW", "LL", "WLL", "LWL"))
+            self.assertEqual(bn[10].get("WW", 0), bn[6].get("2-0", 0))
+            self.assertEqual(bn[10].get("LL", 0), bn[6].get("0-2", 0))
+            self.assertEqual(bn[10].get("WLW", 0) + bn[10].get("LWW", 0), bn[6].get("2-1", 0))
         d = core_dist(ctx["bins"], 0.7, 0)
         self.assertAlmostEqual(sum(d["P"].values()), 1.0)
         self.assertAlmostEqual(sum(d["GD"].values()), 1.0)
+        self.assertAlmostEqual(sum(d["SQ"].values()), 1.0)
+        d10 = core_dist({k: v[:10] for k, v in ctx["bins"].items()}, 0.7, 0)    # модель T-027: без послідовності
+        self.assertIn("P", d10)
+        self.assertNotIn("SQ", d10)
         old = {k: v[:6] for k, v in ctx["bins"].items()}            # модель до T-027: розподіли є, сетів немає
         d0 = core_dist(old, 0.7, 0)
         self.assertNotIn("P", d0)
@@ -116,6 +134,30 @@ class BinsTests(ModelCase):
             self.assertIn(s, out)
         self.assertIn("ТОТАЛИ", out)                                 # старі розділи лишились
         self.assertIn("ПРОГНОЗ З ПОПРАВКОЮ", out)
+
+    def test_telegram_match_message_all_markets_without_percent(self):
+        ev = core_match(core_ctx(), FAV_B, FAV_A, "Hard", TODAY.toordinal())
+        ev["meta"], ev["wd"] = {"when": "", "t": "W15"}, 2
+        msg = TG._match_msg(ev, 0.12)
+        for s in ("📊 ТОТАЛ ГЕЙМОВ", "🏆 ПОБЕДА И СЕТЫ", "⚖️ ФОРА ПО ГЕЙМАМ", "🎯 СЧЁТ 1-ГО СЕТА", "🔢 ЧЁТ / НЕЧЕТ"):
+            self.assertIn(s, msg)
+        self.assertNotIn("%", msg)                                   # відсотки лише в журналі (рішення власника 03.12.2026)
+        self.assertNotIn("👉", msg)
+        self.assertNotIn("18.5", msg)                                # лінію 18.5 не радимо (рішення 26.11.2026)
+        import re
+        for k in re.findall(r"→ (\d+\.\d\d)", msg):
+            self.assertLessEqual(float(k), TG.MSG_MAX_SCORE_ODDS)
+        for ln in msg.split("🎯")[0].splitlines():                   # поза точним рахунком поріг не вищий за MSG_MAX_ODDS
+            for k in re.findall(r"→ (\d+\.\d\d)", ln):
+                self.assertLessEqual(float(k), TG.MSG_MAX_ODDS)
+        ev["full"] = None                                            # стара модель: лише тотал і лайв
+        msg0 = TG._match_msg(ev, 0.12)
+        self.assertIn("📊 ТОТАЛ ГЕЙМОВ", msg0)
+        self.assertNotIn("🏆", msg0)
+
+    def test_pair_keeps_row_label_when_first_side_hidden(self):
+        self.assertEqual(TG._pair(("меньше", None), ("больше", 1.69), head="13.5"), "13.5: больше → 1.69")
+        self.assertIsNone(TG._pair(("a", None), ("b", None), head="x"))
 
     def test_telegram_short_block(self):
         ev = core_match(core_ctx(), FAV_B, FAV_A, "Hard", TODAY.toordinal())
@@ -158,6 +200,16 @@ class JournalTests(unittest.TestCase):
         self.assertIsNone(P._fm_fact(self.row("6-2 6-3", fav_won="")))
         self.assertIsNone(P._fm_fact(self.row("6-2 6-3", fav_won="0")))
         self.assertIsNone(P._fm_fact(self.row("6-2 6-3", total_games="RET")))
+
+    def test_new_t029_columns_graded(self):
+        got = P.fm_outcomes(self.row("6-2 6-3", total_games="17"))
+        combo = {p: y for n, p, y in got if n == "1-й сет / матч"}
+        self.assertEqual(combo, {0.75: 1, 0.0: 0, 0.25: 0})          # FF зайшло (FD і DD по 0.0 — обидва не зайшли)
+        self.assertEqual([y for n, _p, y in got if n == "тотал чётный"], [0])        # 17 — непарне
+        gf = {p: y for n, p, y in got if n == "сильная меньше"}
+        self.assertTrue(gf)
+        f = P._fm_fact(self.row("2-6 6-3 6-1"))
+        self.assertEqual((f["gf"], f["won"]), (14, True))
 
     def test_outcomes_graded(self):
         got = {(n, p): y for n, p, y in P.fm_outcomes(self.row("6-2 6-3"))}

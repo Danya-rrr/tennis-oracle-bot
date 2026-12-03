@@ -558,11 +558,13 @@ class TelegramLayoutTests(helpers.TmpCase):
         _head, one = self.msgs([tg_ev("12:00", 0.80)])
         lines = one.splitlines()
         self.assertEqual(lines[1], "STRONG (сильная) — Weak (слабая)")
-        under = [ln for ln in lines if "Меньше " in ln]
-        self.assertEqual([ln.split("Меньше ")[1].split(" ")[0] for ln in under], ["17.5", "16.5", "15.5", "14.5"])
-        self.assertEqual(sum(ln.startswith("👉") for ln in under), 1)
-        self.assertEqual(min(under, key=lambda ln: float(ln.split("→ ")[1])), next(ln for ln in under if ln.startswith("👉")))
-        self.assertIn("БОЛЬШЕ (на истории не проверено):", lines)
+        tot = one.split("📊 ТОТАЛ ГЕЙМОВ\n")[1].split("\n\n")[0].splitlines()     # T-029: лінія на рядок, обидві сторони
+        self.assertEqual([ln.split(":")[0] for ln in tot], ["13.5", "14.5", "15.5", "16.5", "17.5"][-len(tot):])
+        for ln in tot:
+            for side, k in ((s.split(" → ")[0].split(": ")[-1], float(s.split(" → ")[1])) for s in ln.split(" | ")):
+                self.assertIn(side, ("меньше", "больше"))
+                self.assertLessEqual(k, 5.0)
+        self.assertNotIn("👉", one)                                              # «главной» линии без кэфов конторы нет (T-029)
         self.assertRegex(one, r"\nStrong 1 : 0 Weak → \d\.\d\d")
         self.assertNotRegex(one, r"Strong 0 : \d Weak")                         # счёта, где сильная позади, в списке нет
         self.assertIn("Weak впереди, другой счёт или сет окончен → НЕ СТАВИТЬ", lines)
