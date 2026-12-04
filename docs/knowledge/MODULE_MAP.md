@@ -90,5 +90,5 @@
 
 ## tools/
 Робочі: [make_vps_bundle.py](../../tools/make_vps_bundle.py), [vps_bot.sh](../../tools/vps_bot.sh), [calib_fit.py](../../tools/calib_fit.py),
-[odds_backtest.py](../../tools/odds_backtest.py), [kb_check.py](../../tools/kb_check.py), [feature_research.py](../../tools/feature_research.py) (бектест нових ознак, T-025). Решта — разові проби й інструменти контуру A.
+[odds_backtest.py](../../tools/odds_backtest.py), [kb_check.py](../../tools/kb_check.py), [feature_research.py](../../tools/feature_research.py) (бектест нових ознак, T-025), [collapse_research.py](../../tools/collapse_research.py) (H-COLLAPSE, T-030), [hcal_research.py](../../tools/hcal_research.py) (H-CAL, T-030). Решта — разові проби й інструменти контуру A.
 `coverage_sim.py` не змінювати (SHA в протоколі).

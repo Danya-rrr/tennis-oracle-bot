@@ -53,6 +53,8 @@ tools/            oddspapi_probe.py (разова перевірка OddsPapi); 
                   calib_research.py (хронологічне дослідження калібровки на dump.csv), calib_fit.py (перевірка/перепідбір поправки)
                   feature_research.py (хронологічний бектест нових ознак: рівень турніру, H2H, рейтинг WTA)
                   markets_calib.py (підбір і перевірка поправки повного розкладу ринків, config.FULL_SHIFT, T-028)
+                  collapse_research.py (H-COLLAPSE: рахунок 2-го сету | 1-й сет, незалежні гейми проти факту; reports/03_collapse.md, T-030);
+                  hcal_research.py (H-CAL: калібровка P(менше) walk-forward за силою, cold start, кваліфікацією; reports/02_hcal.md)
                   vps_bot.sh + make_vps_bundle.py (комплект і встановлення на VPS, cron), vps_prelaunch.sh — контур A
 tests/            unittest-набір: tests/helpers.py (ізоляція, синтетична база), tests/netfake.py (заглушка мережі)
 examples/         positions_seed.csv
