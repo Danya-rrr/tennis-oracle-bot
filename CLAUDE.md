@@ -55,6 +55,7 @@ tools/            oddspapi_probe.py (разова перевірка OddsPapi); 
                   markets_calib.py (підбір і перевірка поправки повного розкладу ринків, config.FULL_SHIFT, T-028)
                   collapse_research.py (H-COLLAPSE: рахунок 2-го сету | 1-й сет, незалежні гейми проти факту; reports/03_collapse.md, T-030);
                   hcal_research.py (H-CAL: калібровка P(менше) walk-forward за силою, cold start, кваліфікацією; reports/02_hcal.md)
+                  eval_his_bets.py (реальні ставки гравця з data/raw/friend_bets.csv проти зрізу моделі до дня матчу; reports/04_friend_bets.md)
                   vps_bot.sh + make_vps_bundle.py (комплект і встановлення на VPS, cron), vps_prelaunch.sh — контур A
 tests/            unittest-набір: tests/helpers.py (ізоляція, синтетична база), tests/netfake.py (заглушка мережі)
 examples/         positions_seed.csv
