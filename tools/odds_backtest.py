@@ -8,6 +8,10 @@
 кількістю геймів (менше L виграє). Ставка — 1 одиниця (без Келлі), щоб ROI не залежав від розміру банку.
 
 Сценарії ціни: close — закриття (консервативно: ринок уже все знає), open — відкриття (раніша ставка; CLV = відкриття / закриття − 1).
+Як у робочому запуску (core_cmds._evaluate), у core_match ідуть назва турніру (meta["t"], з неї рівень), кваліфікація й
+покриття. Покриття в odds_history.csv немає: воно відновлюється з data/wta*.csv за турніром і близькою датою (surface_of;
+беруться лише назва, дата й покриття, не результати). Не відновилось — порожнє (частка друкується).
+Відмінність від робочого запуску, що лишається: кефів на перемогу в odds_history.csv немає, тому odds12 не передається.
 Контори: кожна окремо і «найкраща з контор власника» (на кожній лінії найбільший кеф після податку).
 core_match приймає один податок на виклик, тому якщо у «найкращої» лінії взяті в контор з різними податками,
 матч оцінюється окремо по кожній групі ліній з одним податком (як `--quote` у боті: оцінка 0–100 і поправка
@@ -19,28 +23,79 @@ analyze на число ринків — за лініями групи), а з 
 Обмеження: вибірка — матчі гравчинь, яких `fill` підтягнув для кандидатів, тобто НЕ випадкова; висновок про прибутковість можливий
 лише на великій кількості ставок (кілька сотень), а тут їх десятки. Це перевірка інструмента й перший погляд, а не доказ.
 """
-import argparse, contextlib, csv, datetime, io, json, math, os, re, shutil, sys, tempfile
+import argparse, contextlib, csv, datetime, glob, io, json, math, os, re, shutil, sys, tempfile, unicodedata
 from collections import defaultdict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from itfbot import config, model                                          # noqa: E402
+from itfbot.auto import _tkey                                              # noqa: E402
 from itfbot.config import CORE_LINES, USER_BOOKS                          # noqa: E402
 from itfbot.core.match import _core_index, core_ctx, core_match, core_resolve_any   # noqa: E402
 from itfbot.analysis import analyze_match                                    # noqa: E402
+from itfbot.util import _surf_norm, level_group                              # noqa: E402
 
 BOOK_COL = {"Superbet.pl": "superbet.pl", "eFortuna.pl": "efortuna.pl", "Betclic.pl": "betclic.pl"}   # назви в odds_history -> USER_BOOKS
 BEST = "best"
 RULES = ("core", "analyze")      # core — рішення двигуна (core_match); analyze — офіційне рішення analyze (поправки, межа похибки, розрив з ринком)
+SURF_BACK, SURF_AHEAD = 13, 2    # вікно рядків бази для покриття, днів від дня матчу: назад — дата тижневого джерела є понеділком
+                                 # турніру (до двох тижнів); уперед — кваліфікацію грають у вихідні перед цим понеділком
 
 
 def level_of(tournament):
-    """'W75 Trnava' -> 75; невідомо -> None (analyze бере поправку найгіршого випадку)."""
-    t = str(tournament or "").strip().split()
-    try:
-        return int(t[0][1:]) if t and t[0][:1].upper() == "W" else None
-    except ValueError:
-        return None
+    """'W75 Trnava' / 'W35+H Vigo' -> 75 / 35; невідомо -> None (analyze бере поправку найгіршого випадку)."""
+    m = re.match(r"\s*W(\d+)\b", str(tournament or ""), re.I)
+    return int(m.group(1)) if m else None
+
+
+def surface_keys(tournament: str) -> tuple[str, str]:
+    """-> (повна назва з рівнем і номером, назва місця auto._tkey); країна в дужках, '+H' і 'Qualification' прибираються."""
+    s = re.sub(r"\([^)]*\)|\+\s*H\b|\b(qualification|qualifying)\b", " ", str(tournament or ""), flags=re.I)
+    plain = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", plain).split()), _tkey(s)
+
+
+def surface_index(data_dir: str | None = None) -> tuple[dict, dict]:
+    """Покриття турнірів із жіночих CSV бази: (за повною назвою {назва: {день: {покриття}}},
+    за місцем {місце: {(рівень W або None, день): {покриття}}}). Читаються лише tourney_name, tourney_date і surface —
+    результати матчів сюди не потрапляють. Рядки пізніші за відсічку моделі теж читаються: покриття турніру відоме до матчу."""
+    full, venue = {}, {}
+    for path in sorted(glob.glob(os.path.join(data_dir or config.DATA_DIR, "wta*.csv"))):
+        with open(path, newline="", encoding="utf-8", errors="replace") as f:
+            for r in csv.DictReader(f):
+                surf = _surf_norm(r.get("surface"))
+                if not surf:
+                    continue
+                try:
+                    d = str(int(r["tourney_date"]))
+                    day = datetime.date(int(d[:4]), int(d[4:6]), int(d[6:])).toordinal()
+                except (KeyError, TypeError, ValueError):
+                    continue
+                name, place = surface_keys(r.get("tourney_name"))
+                if name:
+                    full.setdefault(name, {}).setdefault(day, set()).add(surf)
+                if place:
+                    venue.setdefault(place, {}).setdefault((level_of(r.get("tourney_name")), day), set()).add(surf)
+    return full, venue
+
+
+def surface_of(idx: tuple[dict, dict], tournament: str, day: int) -> str:
+    """Покриття турніру матчу дня day (ordinal) або ''. Спершу рядки з тією самою повною назвою, далі з тим самим місцем
+    (номер турніру не враховується; різні явні рівні W — різні турніри). Лише в межах [day − SURF_BACK, day + SURF_AHEAD]:
+    найближча дата не пізніше матчу, а без неї найближча після. Різні покриття на цю дату — ''."""
+    name, place = surface_keys(tournament)
+    level, same_place = level_of(tournament), {}
+    for (lv, d), surfs in idx[1].get(place, {}).items():
+        if level is None or lv is None or lv == level:
+            same_place.setdefault(d, set()).update(surfs)
+    for days in (idx[0].get(name, {}), same_place):
+        near = [d for d in days if day - SURF_BACK <= d <= day + SURF_AHEAD]
+        if not near:
+            continue
+        past = [d for d in near if d <= day]
+        found = days[max(past) if past else min(near)]
+        return next(iter(found)) if len(found) == 1 else ""
+    return ""
 
 
 def load_history(path):
@@ -140,7 +195,7 @@ def summarise(bets):
             "clv_mean": (sum(clv) / len(clv)) if clv else None, "clv_n": len(clv)}
 
 
-DUMP_COLS = ["match", "date", "cut", "p1", "p2", "fav", "dog", "verdict", "share", "score", "dog_n", "line", "p", "pl", "total", "under"] +     [f"{b}_{k}" for b in USER_BOOKS for k in ("open_under", "close_under", "open_over", "close_over")]
+DUMP_COLS = ["match", "date", "tournament", "surf", "cut", "p1", "p2", "fav", "dog", "verdict", "share", "score", "dog_n", "line", "p", "pl", "total", "under"] +     [f"{b}_{k}" for b in USER_BOOKS for k in ("open_under", "close_under", "open_over", "close_over")]
 
 
 def run(odds_path, cuts, out=print, dump=None):
@@ -158,6 +213,7 @@ def run(odds_path, cuts, out=print, dump=None):
     scen = [(b, p, r) for r in RULES for b in list(USER_BOOKS) + [BEST] for p in ("close", "open")]
     bets = {s: [] for s in scen}
     stats = defaultdict(int)
+    surfaces = surface_index()
     td = tempfile.mkdtemp(prefix="odds_bt_")
     try:
         for cut in cuts:
@@ -177,13 +233,16 @@ def run(odds_path, cuts, out=print, dump=None):
                     continue
                 stats["evaluated"] += 1
                 day = datetime.date.fromisoformat(m["start"][:10]).toordinal()
+                surf, meta = surface_of(surfaces, m["tournament"], day), {"t": m["tournament"]}      # як core_cmds._evaluate
+                stats["surface_empty"] += not surf
+                stats["level_unknown"] += level_group(m["tournament"]) is None
                 if dump is not None:
-                    ev0 = core_match(ctx, r1, r2, "", day, m["qual"], s1, s2)          # відбір не залежить від кефів
+                    ev0 = core_match(ctx, r1, r2, surf, day, m["qual"], s1, s2, meta=meta)          # відбір не залежить від кефів
                     for L in CORE_LINES:
                         if not any(m["odds"].get(b, {}).get(L) for b in USER_BOOKS):
                             continue
                         p = ev0["mk"]["pu"][L]
-                        row = {"match": m["id"], "date": m["start"][:10], "cut": cut, "p1": r1, "p2": r2, "fav": ev0["fav"], "dog": ev0["dog"],
+                        row = {"match": m["id"], "date": m["start"][:10], "tournament": m["tournament"], "surf": surf, "cut": cut, "p1": r1, "p2": r2, "fav": ev0["fav"], "dog": ev0["dog"],
                                "verdict": ev0["verdict"], "share": round(ev0["share"], 4), "score": round(ev0["score"], 1), "dog_n": ev0["D"]["n"],
                                "line": L, "p": round(p, 5), "pl": round(min(ev0["ml"]["pu"][L], p), 5), "total": m["total"],
                                "under": int(m["total"] < L)}
@@ -198,7 +257,7 @@ def run(odds_path, cuts, out=print, dump=None):
                         continue
                     picks = []
                     for tax, part in tax_groups(q, src):
-                        ev = core_match(ctx, r1, r2, "", day, m["qual"], s1, s2, None, part, tax)
+                        ev = core_match(ctx, r1, r2, surf, day, m["qual"], s1, s2, None, part, tax, meta=meta)
                         verdicts.add(ev["verdict"])
                         if rule == "core":
                             pick = core_pick(ev)
@@ -224,9 +283,16 @@ def run(odds_path, cuts, out=print, dump=None):
     return res
 
 
+def _share(stats: dict, key: str) -> str:
+    n, total = stats.get(key, 0), stats.get("evaluated", 0)
+    return f"{n} з {total} ({n / total:.1%})" if total else "0"
+
+
 def render(res):
     L = [f"Матчів з кефами контор власника: {res['matches']}; оцінено моделлю: {res['stats'].get('evaluated', 0)}; "
          f"не зіставлено імена: {res['stats'].get('unresolved', 0)}; до першої відсічки: {res['skipped']['before_first_cut']}",
+         f"Серед оцінених: покриття не відновлено — {_share(res['stats'], 'surface_empty')}; "
+         f"рівень турніру з назви невідомий — {_share(res['stats'], 'level_unknown')}",
          "Вердикти (хоч в одному сценарії): " + ", ".join(f"{k[8:]} {v}" for k, v in sorted(res["stats"].items()) if k.startswith("verdict_")),
          "Чому analyze відмовив там, де двигун ставив (Superbet, закриття; причин може бути кілька): "
          + "; ".join(f"{k[13:]} — {v}" for k, v in sorted(res["stats"].items(), key=lambda x: -x[1]) if k.startswith("analyze_why: ")),

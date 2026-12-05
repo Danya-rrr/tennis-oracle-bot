@@ -8,7 +8,7 @@
 Ще для кожної лінії — частка матчів дампа, де вона була. Квантилі умовні: лише матчі, де контора лінію давала.
 Лише stdlib; нічого не пише: друкує готовий блок констант, у код його переносить людина.
 
-  python tools/market_ref_fit.py data/raw/baseline_20261205/dump.csv [--id mkt-РРРР-ММ-ДД]
+  python tools/market_ref_fit.py data/raw/baseline_20261205_v2/dump.csv [--id mkt-РРРР-ММ-ДД]
 """
 import argparse, csv, datetime, os, sys
 

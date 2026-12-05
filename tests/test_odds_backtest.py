@@ -1,6 +1,6 @@
 """tools/odds_backtest.py: бектест правила на справжніх кефах без витоку (зріз моделі до дня матчу), податок контори, розрахунок
 за фактичною кількістю геймів, найкраща з контор власника. Синтетична база в ізоляції; мережі немає."""
-import contextlib, csv, io, os, sys, unittest
+import contextlib, csv, datetime, io, os, sys, unittest
 from unittest import mock
 
 import helpers
@@ -151,6 +151,97 @@ class OddsBacktestTests(helpers.TmpCase):
         self.assertIn("чинна (за датами поза підбором таблиці)", mixed)          # тестова половина — лише пізніші дні
         later = self.calib_output(new + [f"2026-08-{d:02d}" for d in range(1, 21)])
         self.assertNotIn("IN-SAMPLE", later)
+
+    def write_surfaces(self, rows):
+        """rows = [(назва турніру, РРРРММДД, покриття)] -> імпорт `_fs_` поверх синтетичної бази."""
+        with open(self.path("data", "wta_matches_fs_20250801.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["tourney_name", "tourney_date", "surface", "winner_name", "loser_name", "score"])
+            w.writerows([name, date, surf, "Some Winner", "Some Loser", "6-0 6-0"] for name, date, surf in rows)
+
+    def spied_run(self, tournament):
+        """Прогін одного матчу 01.08.2025 -> (аргументи surf і meta кожного виклику core_match, рівень у core_x, дамп, res)."""
+        self.write([dict(self.row("m", "2025-08-01T10:00", 12, "Superbet.pl", "18.5", "2.9", "2.9"), tournament=tournament)])
+        seen, real, dump = [], OB.core_match, []
+
+        def spy(*args, **kw):
+            ev = real(*args, **kw)
+            seen.append((args[3], kw.get("meta"), ev["surf"], ev["meta"]))
+            return ev
+
+        with mock.patch.object(OB, "core_match", spy), contextlib.redirect_stdout(io.StringIO()):
+            res = OB.run(self.csv, ["2025-06-01"], dump=dump)
+        return seen, dump, res
+
+    def test_level_and_surface_reach_core_match(self):
+        self.write_surfaces([("W75 Trnava", "20250730", "clay")])
+        seen, dump, res = self.spied_run("W75 Trnava")
+        self.assertEqual(len(seen), 1 + 8)                          # дамп і сценарії з кефами Superbet та «найкраща», обидва правила
+        for surf, meta, ev_surf, ev_meta in seen:
+            self.assertEqual((surf, meta), ("Clay", {"t": "W75 Trnava"}))
+            self.assertEqual((ev_surf, ev_meta), (surf, meta))
+        self.assertEqual((dump[0]["surf"], dump[0]["tournament"]), ("Clay", "W75 Trnava"))
+        self.assertEqual((res["stats"]["surface_empty"], res["stats"]["level_unknown"]), (0, 0))
+
+    def test_level_changes_probability_like_daily_run(self):
+        """P дампа дорівнює P core_match з meta['t'] (як core_cmds._evaluate), і рівень справді на неї впливає."""
+        levels = []
+        real = OB.core_match
+
+        def spy(*args, **kw):
+            ev = real(*args, **kw)
+            plain = real(*args[:9])
+            levels.append((ev["mk"]["pu"][18.5], plain["mk"]["pu"][18.5]))
+            return ev
+
+        self.write([dict(self.row("m", "2025-08-01T10:00", 12, "Superbet.pl", "18.5", "2.9", "2.9"), tournament="W15 Nowhere")])
+        dump = []
+        with mock.patch.object(OB, "core_match", spy), contextlib.redirect_stdout(io.StringIO()):
+            OB.run(self.csv, ["2025-06-01"], dump=dump)
+        with_level, without = levels[0]
+        self.assertEqual(dump[0]["p"], round(with_level, 5))
+        self.assertNotEqual(with_level, without)
+
+    def test_unrecovered_surface_is_empty_and_counted(self):
+        self.write_surfaces([("W75 Trnava", "20240730", "Clay"), ("W75 Trnava", "20250901", "Clay")])  # інший рік і майбутній турнір
+        seen, dump, res = self.spied_run("W75 Trnava")
+        self.assertEqual({(s, m["t"]) for s, m, _s, _m in seen}, {("", "W75 Trnava")})
+        self.assertEqual(dump[0]["surf"], "")
+        self.assertEqual(res["stats"]["surface_empty"], 1)
+        self.assertIn("покриття не відновлено — 1 з 1 (100.0%)", OB.render(res))
+
+    def surface_on(self, rows, tournament, date):
+        self.write_surfaces(rows)
+        return OB.surface_of(OB.surface_index(), tournament, datetime.date.fromisoformat(date).toordinal())
+
+    def test_surface_window_excludes_other_year_and_later_tournaments(self):
+        # синтетична база має лише W15 Town0..2, тож Trnava є тільки в доданих рядках
+        for date in ("20240730", "20260730", "20250811", "20250804", "20250718"):
+            self.assertEqual(self.surface_on([("W75 Trnava", date, "Clay")], "W75 Trnava", "2025-08-01"), "", date)
+        for date in ("20250719", "20250728", "20250801", "20250803"):
+            self.assertEqual(self.surface_on([("W75 Trnava", date, "Clay")], "W75 Trnava", "2025-08-01"), "Clay", date)
+
+    def test_surface_prefers_past_rows_and_full_name(self):
+        past_and_next = [("W75 Trnava", "20250728", "Hard"), ("W75 Trnava", "20250803", "Clay")]
+        self.assertEqual(self.surface_on(past_and_next, "W75 Trnava", "2025-08-01"), "Hard")
+        two = [("W15 Monastir 5", "20250728", "Hard"), ("W15 Monastir 6", "20250730", "Clay")]
+        self.assertEqual(self.surface_on(two, "W15 Monastir 5", "2025-08-01"), "Hard")
+        self.assertEqual(self.surface_on(two, "W15 Monastir 6", "2025-08-01"), "Clay")
+        clash = [("W75 Trnava", "20250728", "Hard"), ("W75 Trnava", "20250728", "Clay")]
+        self.assertEqual(self.surface_on(clash, "W75 Trnava", "2025-08-01"), "")
+
+    def test_surface_matches_name_variants(self):
+        self.assertEqual(self.surface_on([("W35+H Vigo", "20250728", "Hard")], "W35 Vigo", "2025-08-01"), "Hard")
+        self.assertEqual(self.surface_on([("Antalya 2", "20250728", "Clay")],
+                                         "Antalya 2 (Turkey) - Qualification", "2025-08-01"), "Clay")
+        self.assertEqual(self.surface_on([("W50 Trnava 3", "20250728", "Clay")], "Trnava", "2025-08-01"), "Clay")
+        self.assertEqual(self.surface_on([("W50 Trnava 3", "20250728", "Clay")], "W50 Trnava", "2025-08-01"), "Clay")
+        self.assertEqual(self.surface_on([("W50 Trnava", "20250728", "Clay")], "W15 Trnava", "2025-08-01"), "")   # інший турнір
+        self.assertEqual(self.surface_on([("W50 Trnava", "20250728", "")], "W50 Trnava", "2025-08-01"), "")
+        self.assertEqual(self.surface_on([("W50 Trnava", "20250728", "Clay")], "", "2025-08-01"), "")
+
+    def test_level_of_reads_tournament_name(self):
+        self.assertEqual([OB.level_of(t) for t in ("W75 Trnava", "W35+H Vigo", "Newport", "", None)], [75, 35, None, None, None])
 
     def test_out_inside_project_refused(self):
         with self.assertRaises(SystemExit):
