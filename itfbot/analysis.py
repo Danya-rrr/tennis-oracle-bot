@@ -44,9 +44,11 @@ def devig(odds_a, odds_b, method="power"):
     return qa ** k, qb ** k, s - 1.0
 
 
-def data_haircut(nf, nd):
-    """Поправка до P(виграш) за повнотою даних про пару (див. DOG_HAIRCUT_STEPS)."""
-    h = next((v for lim, v in DOG_HAIRCUT_STEPS if nd < lim), 0.0)
+def data_haircut(nf: int, nd: int, prior_applied: bool = False) -> float:
+    """Поправка до P(виграш) за повнотою даних про пару (див. DOG_HAIRCUT_STEPS). prior_applied: це ймовірність з
+    домішаним пріором малознаної слабкої — ступенів за слабку в ній немає (інакше те саме двічі). Сам analyze_match
+    таку ймовірність ще порівнює з оцінкою без пріора й бере суворішу (рішення власника 05.12.2026)."""
+    h = 0.0 if prior_applied else next((v for lim, v in DOG_HAIRCUT_STEPS if nd < lim), 0.0)
     return max(h, CLASS_HAIRCUT if nf < 10 else 0.0)
 
 
@@ -59,10 +61,15 @@ LEVEL_HAIRCUT = 0.03              # турніри W50 і вище: аудит 2
 HIGH_LEVELS = (50, 60, 75, 80, 100)
 
 
+def _n_eff(ev: dict) -> float:
+    """Ефективна вибірка основної оцінки: для суміші з пріором менша за кількість схожих матчів (mk["n"])."""
+    return ev["mk"].get("n_eff", ev["mk"]["n"])
+
+
 def reliability(ev, now_day=None):
     """-> (рівень 'висока'/'середня'/'низька'/'недостатня', причини)."""
     why = []
-    n_eff = ev["mk"]["n"]
+    n_eff = _n_eff(ev)
     if ev["excl"]:
         return "недостатня", ["виключено: " + ", ".join(c for c, _ in ev["excl"])]
     if ev["D"]["n"] == 0:
@@ -72,7 +79,8 @@ def reliability(ev, now_day=None):
     if ev["F"]["n"] < 10:
         why.append(f"у фаворитки лише {ev['F']['n']} матчів у базі")
     if n_eff < MIN_EFF_SAMPLE:
-        why.append(f"схожих матчів у історії мало (≈{n_eff:.0f})")
+        what = "ефективна вибірка суміші з пріором мала" if ev.get("dog_prior") else "схожих матчів у історії мало"
+        why.append(f"{what} (≈{n_eff:.0f})")
     if ev["mk"]["pooled"]:
         why.append("розподіл взято з усіх класів даних разом")
     if any(c == "db_old" for c, _ in ev["data"]):
@@ -142,24 +150,84 @@ def _invalidation(best, markets, start_ts, now, max_age_s, odds_age_s):
     return cond
 
 
+RELIABILITY_ORDER = ("висока", "середня", "низька", "недостатня")          # від кращої до гіршої
+SOURCE_UA = {"prior": "з пріором", "no_prior": "без пріора"}
+
+
+def _without_prior(ev: dict) -> dict:
+    """ev тієї ж пари, як без пріора (core_match кладе ці поля в ev["no_prior"])."""
+    return dict(ev, **ev["no_prior"], dog_prior=None, no_prior=None)
+
+
+def _worse_reliability(rel: str, why: list, old: dict) -> tuple[str, list]:
+    """Гірша з двох достовірностей і причини обох (old — ["reliability"] висновку без пріора)."""
+    why = why + [f"без пріора: {t}" for t in old["reasons"] if t not in why and "схожих матчів" not in t]
+    rank = lambda x: RELIABILITY_ORDER.index(x) if x in RELIABILITY_ORDER else len(RELIABILITY_ORDER)
+    return max(rel, old["level"], key=rank), why
+
+
+def _strict_bet(b: dict, o: dict) -> dict:
+    """Ставка ev["bets"] з пріором і ринок висновку без пріора -> суворіше значення кожного поля."""
+    need = None if b["need"] is None or o["min_odds"] is None else max(b["need"], o["min_odds"])
+    return dict(b, p=min(b["p"], o["p_win"]), pp=min(b["pp"], o["p_push"]), e=min(b["e"], o["ev"]),
+                el=min(b["el"], o["ev_pessimistic"]), be=max(b["be"], o["breakeven_win_prob"]), need=need,
+                floor=max(b["need"] or 0.0, o["min_odds"] or 0.0))
+
+
+def _gap_reason(mv: dict | None) -> str | None:
+    if not mv or mv["gap_pp"] is None or mv["gap_pp"] <= MARKET_GAP_PP:
+        return None
+    return f"модель на {mv['gap_pp'] * 100:.0f} п.п. оптимістичніша за ринок без маржі ({mv['market_p']:.1%}): ринок може знати більше"
+
+
+def _alt_lines(ev: dict, haircut: float, n_eff: float, old: dict | None) -> list[dict]:
+    """Пороги кефа «менше» по всіх лініях. old — висновок без пріора: тоді в кожному полі суворіше з двох значень."""
+    z = _z_one_sided(max(len(ev["lines"]), 1))
+    before = {x["line"]: x for x in old["alternative_lines"]} if old else {}
+    out = []
+    for line, p, _pl, need in ev["lines"]:
+        o = before.get(line)
+        if not need or (old and not o):
+            continue
+        pa = max(p - haircut, 0.0)
+        source = None
+        if o:
+            source = "no_prior" if o["p_win_adjusted"] < pa else "prior"
+            pa, p, need = min(pa, o["p_win_adjusted"]), min(p, o["p_win"]), max(need, o["min_odds"])
+        pla = max(pa - z * math.sqrt(max(pa * (1.0 - pa), 1e-9) / n_eff), 0.0)
+        mb = max((1.0 + CORE_MIN_EDGE) / (pa * (1.0 - ev["tax"])), 1.0 / (pla * (1.0 - ev["tax"])), need) if pa > 0 and pla > 0 else None
+        out.append({"line": line, "p_win": p, "p_win_adjusted": pa, "min_odds": need, "min_odds_to_bet": mb, "p_source": source})
+    return out
+
+
 def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_ODDS_AGE_S, prior=None, haircut=None, level=None, over=None, dq=None, dq_strict=False, fair=None):
     """ev — результат core_match (з quoted-кефами). -> словник із висновком по матчу і по кожному запропонованому ринку.
-    haircut: на скільки зменшити P(виграш) при оцінці нижньої межі; за замовчуванням data_haircut (за кількістю матчів слабшої) + рівень турніру.
+    haircut: на скільки зменшити P(виграш) при оцінці нижньої межі; за замовчуванням data_haircut (за кількістю матчів слабшої,
+    без цієї частини, якщо ev["dog_prior"]) + рівень турніру.
     dq: рішення про допустимість даних (dataquality.decide / Live.decide_match) або None. Статус — окрема сутність: ймовірності й EV не змінюються;
     INSUFFICIENT_DATA забороняє ставку (NO_BET з причинами), CAUTION лише позначається (dq_strict=True теж блокує).
-    over: {лінія: кеф на «більше»} для лінійного де-вігу тоталів (лише інформація, на рішення не впливає, крім попередження про розбіжність)."""
+    over: {лінія: кеф на «більше»} для лінійного де-вігу тоталів (лише інформація, на рішення не впливає, крім попередження про розбіжність).
+    Якщо в пару домішано пріор слабкої (ev["no_prior"]), по кожному ринку й лінії береться суворіше з двох: ймовірність з
+    пріором (без ступенів за слабку) або без нього з усіма поправками; ставка можлива лише коли її пропускає й висновок
+    без пріора. Отже висновок ніколи не м'якший, ніж без пріора."""
+    old = None
+    if ev.get("no_prior"):
+        old = analyze_match(_without_prior(ev), odds_age_s, start_ts, now, max_age_s, prior, haircut, level, over, dq,
+                            dq_strict, fair)
     if haircut is None:
-        haircut = data_haircut(ev["F"]["n"], ev["D"]["n"])
+        haircut = data_haircut(ev["F"]["n"], ev["D"]["n"], bool(ev.get("dog_prior") and old))
         if level is None or level in HIGH_LEVELS:         # рівень невідомий — вважаємо найгірший випадок
             haircut += LEVEL_HAIRCUT
     now = time.time() if now is None else now
     tax = ev["tax"]
     r_push = 1.0 if PUSH_REFUND_FULL else 1.0 - tax
     rel, why = reliability(ev)
+    if old:
+        rel, why = _worse_reliability(rel, why, old["reliability"])
     level_known = level is not None
     if not level_known:
         why.append("рівень турніру не вказано: на W50+ модель завищує P(менше) на ≈3 п.п. (--level)")
-    n_eff = max(ev["mk"]["n"], 1.0)
+    n_eff = max(_n_eff(ev), 1.0)
     m = len(ev["bets"])
     z = _z_one_sided(m)
     gates = []                                   # причини відмови, спільні для всіх ринків матчу
@@ -178,10 +246,19 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
             gates.append("дані: INSUFFICIENT_DATA: " + "; ".join(t for c, st, t in dq["reasons"] if st == "INSUFFICIENT_DATA"))
         elif dq["status"] == "CAUTION" and dq_strict:
             gates.append("дані: CAUTION (режим --dq-strict блокує): " + "; ".join(t for c, st, t in dq["reasons"]))
+    if old:
+        gates += [f"без пріора: {g}" for g in old["match_level_reasons"] if g.startswith("матч не пройшов") and g not in gates]
     markets = []
-    for b in ev["bets"]:
+    for i, b in enumerate(ev["bets"]):
+        o = old["markets"][i] if old else None
+        with_prior = max(b["p"] - haircut, 0.0)
+        p, source = with_prior, None
+        if o:
+            source = "no_prior" if o["p_win_adjusted"] < with_prior else "prior"
+            p = min(with_prior, o["p_win_adjusted"])
+            b = _strict_bet(b, o)
         eff = b["odds"] * (1.0 - tax)
-        p, pp = max(b["p"] - haircut, 0.0), b["pp"]
+        pp = b["pp"]
         se = math.sqrt(max(p * (1.0 - p), 1e-9) / n_eff)
         p_low = max(p - z * se, 0.0)
         ev_low = p_low * eff + pp * r_push - 1.0
@@ -198,10 +275,14 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
         # кеф, з якого ставка проходить обидва пороги: EV ≥ CORE_MIN_EDGE і нижня межа EV > 0 (кеф росте, коли P менша або невизначеність більша)
         need_edge = (1.0 + CORE_MIN_EDGE - pp * r_push) / (p * (1.0 - tax)) if p > 0 else None
         need_low = (1.0 - pp * r_push) / (p_low * (1.0 - tax)) if p_low > 0 else None
-        min_bet = max(need_edge, need_low, b["need"] or 0.0) if need_edge and need_low else None       # b["need"]: поріг двигуна (EV і песимістична оцінка)
+        floor = b.get("floor", b["need"] or 0.0)                              # поріг двигуна (EV і песимістична оцінка)
+        min_bet = max(need_edge, need_low, floor) if need_edge and need_low else None
         mv = _market_view(b, over, p, pp, fair)
-        if mv and mv["gap_pp"] is not None and mv["gap_pp"] > MARKET_GAP_PP:
-            reasons.append(f"модель на {mv['gap_pp'] * 100:.0f} п.п. оптимістичніша за ринок без маржі ({mv['market_p']:.1%}): ринок може знати більше")
+        gap = _gap_reason(_market_view(b, over, with_prior, pp, fair))      # за вищою з двох; без пріора перевірено в old
+        if gap:
+            reasons.append(gap)
+        if o and not o["eligible"] and not reasons:
+            reasons = [f"без пріора: {r}" for r in o["reasons"]]
         markets.append({
             "market": _mkt_name(b["kind"], b["key"]), "kind": b["kind"], "key": b["key"], "odds": b["odds"],
             "p_win": b["p"], "p_push": pp, "p_loss": p_loss, "p_win_lower": p_low,
@@ -214,6 +295,9 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
             "kelly_fraction": f, "decision": "BET" if not reasons else "NO_BET", "reasons": reasons,
             "min_odds_to_bet": min_bet, "p_win_adjusted": p, "market_view": mv,
             "odds_margin_ok": min_bet is not None and b["odds"] >= min_bet,
+            "eligible": not reasons,                 # до правила «одна ставка на матч»
+            "p_source": source, "p_adjusted_with_prior": with_prior if o else None,
+            "p_adjusted_no_prior": o["p_win_adjusted"] if o else None,
         })
     bets = [x for x in markets if x["decision"] == "BET"]
     best = max(bets, key=lambda x: x["ev_lower_bound"], default=None)
@@ -224,29 +308,24 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
     if best and ev.get("bankroll"):
         eff = best["odds"] * (1.0 - tax)
         stake = min(best["kelly_fraction"] * ev["bankroll"], math.floor(WIN_TAX_FROM / eff))
+        if old and old["stake"] is not None:
+            stake = min(stake, old["stake"])
     conflict = []
     for r in prior or []:
         if r.get("verdict") == "СТАВКА" and best and (r.get("best_kind"), r.get("best_key")) != (best["kind"], str(best["key"])):
             conflict.append(f"у журналі вже є сигнал {r.get('best')} @{r.get('best_odds')} від {r.get('run_ts')}: перевір, що ставка не суперечить йому")
-    zl = _z_one_sided(max(len(ev["lines"]), 1))
-    alt = []
-    for L, p, pl, need in ev["lines"]:
-        if not need:
-            continue
-        pa = max(p - haircut, 0.0)
-        pla = max(pa - zl * math.sqrt(max(pa * (1.0 - pa), 1e-9) / n_eff), 0.0)
-        mb = max((1.0 + CORE_MIN_EDGE) / (pa * (1.0 - tax)), 1.0 / (pla * (1.0 - tax)), need) if pa > 0 and pla > 0 else None
-        alt.append({"line": L, "p_win": p, "min_odds": need, "min_odds_to_bet": mb})
+    alt = _alt_lines(ev, haircut, n_eff, old)
     return {
         "match": f"{ev['n1']} — {ev['n2']}", "favourite": ev["fav"], "underdog": ev["dog"], "surface": ev["surf"], "day": _dstr(ev["day"]),
-        "model": {"games_share": ev["share"], "games_share_pessimistic": ev["share_lo"], "effective_sample": ev["mk"]["n"],
+        "model": {"games_share": ev["share"], "games_share_pessimistic": ev["share_lo"], "effective_sample": _n_eff(ev),
+                  "similar_matches": ev["mk"]["n"], "dog_prior": ev.get("dog_prior"),
                   "score": ev["score"], "engine_verdict": ev["verdict"], "p_favourite_wins": ev["mk"]["pw"], "market_p_favourite": ev["pb"]},
         "reliability": {"level": rel, "reasons": why}, "markets": markets,
         "decision": "BET" if best else "NO_BET", "chosen": best, "stake": stake,
         "data_quality": dq, "match_level_reasons": gates, "conflicts": conflict, "alternative_lines": alt,
         "winner_market": _winner_market(ev), "invalidation": _invalidation(best, markets, start_ts, now, max_age_s, odds_age_s),
         "best_alternative": _best_alt(markets, best),
-        "assumptions": {"haircut": haircut, "tax": tax, "push_refund": "повна ставка" if PUSH_REFUND_FULL else "ставка після податку", "z": z,
+        "assumptions": {"haircut": haircut, "haircut_no_prior": old["assumptions"]["haircut"] if old else None, "tax": tax, "push_refund": "повна ставка" if PUSH_REFUND_FULL else "ставка після податку", "z": z,
                         "max_odds_age_s": max_age_s, "min_lead_s": MIN_LEAD_S},
     }
 
@@ -255,8 +334,14 @@ def render(a):
     """Короткий текст висновку."""
     out = [f"{a['match']} | {a['day']} | {a['surface'] or 'покриття ?'} | фаворитка: {a['favourite']}"]
     m = a["model"]
+    sample = f"схожих матчів ≈{m['similar_matches']:.0f}" if not m["dog_prior"] else \
+        f"суміш з пріором, ефективна вибірка ≈{m['effective_sample']:.0f}"
     out.append(f"Модель: ≈{m['games_share']:.0%} геймів у фаворитки (песимістично {m['games_share_pessimistic']:.0%}), "
-               f"схожих матчів ≈{m['effective_sample']:.0f}, оцінка відбору {m['score']:.0f}/100, вердикт двигуна: {m['engine_verdict']}")
+               f"{sample}, оцінка відбору {m['score']:.0f}/100, вердикт двигуна: {m['engine_verdict']}")
+    old_cut = a["assumptions"].get("haircut_no_prior")
+    if old_cut is not None:
+        out.append(f"Пріор малознаної слабкої: по кожному ринку взято суворішу з двох оцінок — з пріором "
+                   f"(поправки −{a['assumptions']['haircut'] * 100:.0f} п.п.) або без нього (поправки −{old_cut * 100:.0f} п.п.)")
     out.append(f"Достовірність даних: {a['reliability']['level']}" + (" | " + "; ".join(a["reliability"]["reasons"]) if a["reliability"]["reasons"] else ""))
     w = a.get("winner_market")
     if w:
@@ -279,6 +364,9 @@ def render(a):
         for r in x["reasons"]:
             if r not in a["match_level_reasons"]:
                 out.append(f"      · {r}")
+        if x.get("p_source"):
+            out.append(f"      · взято оцінку {SOURCE_UA[x['p_source']]}: після поправок з пріором {x['p_adjusted_with_prior']:.1%}, "
+                       f"без пріора {x['p_adjusted_no_prior']:.1%}")
         mv = x.get("market_view")
         if mv:
             out.append(f"      · ринок без маржі: менше {mv['market_p']:.1%} (маржа {mv['margin']:.1%}); модель після поправок {x['p_win_adjusted']:.1%}")
@@ -287,7 +375,8 @@ def render(a):
     if not a["markets"]:
         out.append("Кефів не дано: нижче мінімальний кеф «від» по лініях. Ставка неможлива без ціни.")
         for l in a["alternative_lines"]:
-            out.append(f"  менше {l['line']:g}: {l['p_win']:.0%}, брати від {l['min_odds']:.2f}")
+            src = f" (оцінка {SOURCE_UA[l['p_source']]})" if l.get("p_source") else ""
+            out.append(f"  менше {l['line']:g}: {l['p_win']:.0%}, брати від {l['min_odds']:.2f}{src}")
     if a.get("best_alternative") and a["decision"] == "BET":
         al = a["best_alternative"]
         out.append(f"Найкращий інший ринок: {al['market']} @{al['odds']:.2f}, нижня межа EV {al['ev_lower_bound']:+.1%} ({al['decision']})")
@@ -372,6 +461,8 @@ def analyze_cmd(a):
                               "books": {q["book"]: res for q, _, res in runs}}, ensure_ascii=False, indent=1, default=str))
         else:
             print(_books.render(cmp))
+            if any(ev.get("no_prior") for _, ev, _ in runs):
+                print("Таблиця вище — рішення движка з пріором маловідомої слабкої; висновок нижче бере суворішу оцінку.")
             print(f"\nВИСНОВОК ДЛЯ {q_b['name'].upper()} (податок {q_b['tax']:.0%}):")
             print(render(res_b))
         return

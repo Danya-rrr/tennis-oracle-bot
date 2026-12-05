@@ -113,9 +113,12 @@ def _auto_run(a):
         fill_unknown = spent is None
         cost += spent or 0.0
     elif getattr(a, "fill_usd", 0) and a.fill_usd > 0 and token:
-        stale = getattr(a, "fill_stale_days", None)
-        names, est = _fill_pick(sch, a.fill_usd, min_share=getattr(a, "fill_min_share", None) or FILL_MIN_SHARE,
-                                stale_days=FILL_STALE_DAYS if stale is None else stale)
+        try:
+            names, est = _pick_for_fill(a, sch)
+        except NoCore as e:                          # без моделі нікого не відібрати: перебудова зараз, а не після добору
+            _rebuild_unusable(a, e)
+            pending_build = False
+            names, est = _pick_for_fill(a, sch)
         if names:
             print(f"+  Свіжі матчі гравчинь (пари з розривом, потім застарілі дані): {len(names)}, кошторис ≈ ${est:.2f}, "
                   f"стеля ${a.fill_usd:.2f}...")
@@ -135,9 +138,8 @@ def _auto_run(a):
         tg_send("ITF bot:\n" + "\n".join(notes))
     try:
         core_scan_cmd(a)
-    except NoCore:
-        print("Модель зібрана старою версією: перебудовую з Core Engine (кілька хвилин)...")
-        build(a.tendency_k, a.shift_scale)                # без Core Engine працювати неможливо
+    except NoCore as e:
+        _rebuild_unusable(a, e)
         core_scan_cmd(a)
     if two_pass:
         _remaining_gaps(a, sch)
@@ -146,6 +148,19 @@ def _auto_run(a):
               f"списати до ${a.fill_usd:.2f}: перевір console.apify.com -> Runs (стеля запиту результатів/розкладу ${cap:.2f})")
     else:
         print(f"\nВитрачено на Apify цього разу ≈ ${cost:.2f} (стеля запиту результатів/розкладу ${cap:.2f})")
+
+
+def _pick_for_fill(a: argparse.Namespace, sch: list[dict]) -> tuple[list[str], float]:
+    """Кого добирати в запуску без --research (apify._fill_pick з параметрами команди)."""
+    stale = getattr(a, "fill_stale_days", None)
+    return _fill_pick(sch, a.fill_usd, min_share=getattr(a, "fill_min_share", None) or FILL_MIN_SHARE,
+                      stale_days=FILL_STALE_DAYS if stale is None else stale)
+
+
+def _rebuild_unusable(a: argparse.Namespace, why: NoCore) -> None:
+    """Модель непридатна (немає Core Engine або пріора): без перебудови працювати неможливо, тому й з --no-build."""
+    print(f"{why}\nПеребудовую модель (кілька хвилин)...")
+    build(a.tendency_k, a.shift_scale)
 
 
 # ---------- двопрохідний запуск (--research) ----------
@@ -177,9 +192,8 @@ def _first_pass(a: argparse.Namespace, sch: list[dict], notes: list[str]) -> "_r
     try:
         try:
             res = _assess(a, sch)
-        except NoCore:
-            print("Модель зібрана старою версією: перебудовую з Core Engine (кілька хвилин)...")
-            build(a.tendency_k, a.shift_scale)
+        except NoCore as e:
+            _rebuild_unusable(a, e)
             res = _assess(a, sch)
         print("\n".join(_research.report_lines(res)))
     except (Exception, SystemExit) as e:

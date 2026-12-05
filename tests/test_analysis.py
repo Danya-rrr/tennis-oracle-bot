@@ -1,9 +1,13 @@
 """analysis.py: де-віг, аналітичне заключення (відмова за замовчуванням), свіжість кефів, суперечливі сигнали; фільтр застарілого розкладу; recheck скасовує сигнал."""
 import datetime, json, os, time, unittest
+from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, future_iso, run_cli
 from netfake import FakeNet
-from itfbot.analysis import MAX_ODDS_AGE_S, _z_one_sided, analyze_match, devig, render
+from itfbot.analysis import (
+    LEVEL_HAIRCUT, MAX_ODDS_AGE_S, MIN_EFF_SAMPLE, _z_one_sided, analyze_match, data_haircut, devig, render,
+)
+from itfbot.core import distributions as dist_mod
 from itfbot.core.match import _core_index, core_ctx, core_match
 from itfbot.integrations import oddspapi
 
@@ -42,6 +46,56 @@ class Devig(unittest.TestCase):
         self.assertAlmostEqual(_z_one_sided(1), 1.6449, places=3)
         self.assertLess(_z_one_sided(1), _z_one_sided(3))
         self.assertLess(_z_one_sided(3), _z_one_sided(10))
+
+
+class PriorInAnalysis(ModelCase):
+    """Пара з домішаним пріором слабкої: без ступенів за слабку, похибка — за ефективною вибіркою суміші."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        ctx = core_ctx()
+        cls.ev = core_match(ctx, FAV_B, "Nobody Anywhere", "Hard", ctx["day"] + 1, False, "ok", "ok", None,
+                            [("U", 17.5, 2.0)], 0.12, 1000.0, 0.5, 0.0)
+
+    def test_dog_steps_are_skipped_only_when_prior_applied(self):
+        self.assertEqual(data_haircut(80, 0, True), 0.0)
+        self.assertEqual(data_haircut(80, 29, True), 0.0)
+        self.assertEqual(data_haircut(5, 0, True), 0.06)                # поправка за невідому фаворитку лишається
+        self.assertEqual(self.ev["dog_prior"], "dog-2026-12-05")
+        plain = dict(self.ev, dog_prior=None, no_prior=None)
+        for level, base in ((25, 0.0), (75, LEVEL_HAIRCUT), (None, LEVEL_HAIRCUT)):
+            used = analyze_match(self.ev, odds_age_s=60, level=level)
+            old = analyze_match(plain, odds_age_s=60, level=level)
+            self.assertAlmostEqual(used["assumptions"]["haircut"], base, msg=level)
+            self.assertAlmostEqual(used["assumptions"]["haircut_no_prior"], base + 0.10, msg=level)
+            self.assertAlmostEqual(old["assumptions"]["haircut"], base + 0.10, msg=level)
+            self.assertIsNone(old["assumptions"]["haircut_no_prior"])
+            m = used["markets"][0]
+            self.assertAlmostEqual(m["p_win_adjusted"], min(m["p_adjusted_with_prior"], m["p_adjusted_no_prior"]))
+            self.assertEqual(m["p_source"], "no_prior" if m["p_adjusted_no_prior"] < m["p_adjusted_with_prior"] else "prior")
+        self.assertIn("суворішу з двох оцінок", render(used))
+        self.assertIn("взято оцінку", render(used))
+        self.assertNotIn("пріор", render(old).replace("пріоритет", ""))
+
+    def test_sampling_error_uses_effective_sample(self):
+        # імовірність задана вручну: поріг кефа тоді визначає саме похибка вибірки, а не поріг двигуна
+        ev = dict(self.ev, bets=[dict(self.ev["bets"][0], p=0.6, pl=0.6, pp=0.0, need=2.09)], lines=[(17.5, 0.6, 0.6, 2.09)],
+                  no_prior=None)
+        big = dict(ev, mk=dict(ev["mk"], n=5000.0, n_eff=5000.0))
+        small = dict(ev, mk=dict(ev["mk"], n=5000.0, n_eff=MIN_EFF_SAMPLE - 50.0))
+        a, b = (analyze_match(e, odds_age_s=60, level=25) for e in (big, small))
+        x, y = a["markets"][0], b["markets"][0]
+        n, z, p = MIN_EFF_SAMPLE - 50.0, b["assumptions"]["z"], y["p_win_adjusted"]
+        self.assertAlmostEqual(y["p_win_lower"], max(p - z * (p * (1 - p) / n) ** 0.5, 0.0))
+        self.assertLess(y["p_win_lower"], x["p_win_lower"])
+        self.assertGreater(y["min_odds_to_bet"], x["min_odds_to_bet"])
+        self.assertGreater(b["alternative_lines"][-1]["min_odds_to_bet"], a["alternative_lines"][-1]["min_odds_to_bet"])
+        self.assertEqual(b["reliability"]["level"], "недостатня")
+        self.assertIn("ефективна вибірка суміші з пріором мала (≈100)", b["reliability"]["reasons"])
+        self.assertEqual((b["model"]["effective_sample"], b["model"]["similar_matches"]), (100.0, 5000.0))
+        self.assertEqual((b["model"]["score"], b["model"]["engine_verdict"]), (a["model"]["score"], a["model"]["engine_verdict"]))
+        self.assertIn("ефективна вибірка ≈100", render(b))
 
 
 class AnalyzeMatch(ModelCase):
@@ -93,7 +147,10 @@ class AnalyzeMatch(ModelCase):
 
     def test_incomplete_player_data_lowers_the_lower_bound(self):
         known = analyze_match(self.ev([("U", 17.5, 2.0)]), odds_age_s=60, level=15)
-        ev2 = core_match(self.ctx, FAV_B, "Nobody Anywhere", "Hard", self.ctx["day"] + 1, False, "ok", "ok", None, [("U", 17.5, 2.0)], 0.12, 1000.0, 0.0, 0.0)
+        with mock.patch.object(dist_mod, "DOG_PRIOR", False):          # ступені за слабку діють лише там, де пріора немає
+            ctx = core_ctx()
+        _core_index(ctx)
+        ev2 = core_match(ctx, FAV_B, "Nobody Anywhere", "Hard", self.ctx["day"] + 1, False, "ok", "ok", None, [("U", 17.5, 2.0)], 0.12, 1000.0, 0.0, 0.0)
         unknown = analyze_match(ev2, odds_age_s=60, level=15)
         self.assertEqual(known["assumptions"]["haircut"], 0.0)
         self.assertGreater(unknown["assumptions"]["haircut"], 0.0)

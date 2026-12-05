@@ -3,7 +3,7 @@ import argparse, csv, datetime, http.client, json, math, os, re, sys, urllib.req
 
 from ..config import (APIFY_CAP_MARGIN, APIFY_MATCH_USD, APIFY_START_USD, CORE_MIN_SHARE, DATA_DIR, FAV_MIN_N, FILL_MIN_SHARE,
                       FILL_STALE_DAYS, HERE)
-from ..core.match import _core_index, core_ctx, core_match, core_resolve_fs
+from ..core.match import _core_index, core_ctx, core_match, core_resolve_fs, item_stage
 from ..core.state import NoCore, _me
 from .flashscore import import_flashscore_cmd
 from ..model import build_or_skip
@@ -228,14 +228,12 @@ def _fill_tier2(ev, stale_days):
 
 
 def _fill_pick(items, budget_usd, fresh_days=21, min_share=FILL_MIN_SHARE, *, stale_days=FILL_STALE_DAYS):
-    """Кого підтягувати. Перша черга: обидві гравчині з пар, де за базою вже видно розрив (частка геймів ≥ min_share),
+    """NoCore (модель треба перебудувати) не перехоплюється: що робити, вирішує той, хто викликає.
+    Кого підтягувати. Перша черга: обидві гравчині з пар, де за базою вже видно розрив (частка геймів ≥ min_share),
     спершу найбільший розрив. Друга черга, на залишок бюджету: гравчині із застарілими чи тонкими даними з пар, які після
     оновлення можуть стати кандидатами (_fill_tier2), спершу найбільша оптимістична частка; stale_days=0 вимикає її.
     Пропускає тих, кого підтягували за останні fresh_days днів. -> (імена з розкладу, кошторис $)."""
-    try:
-        ctx = core_ctx()
-    except NoCore:
-        return [], 0.0
+    ctx = core_ctx()
     _core_index(ctx)
     c = _sol_cache()
     today = datetime.date.today()
@@ -254,10 +252,11 @@ def _fill_pick(items, budget_usd, fresh_days=21, min_share=FILL_MIN_SHARE, *, st
         n2, s2 = core_resolve_fs(w_, ctx)
         if n1 == n2:
             continue
-        q = _truthy(it.get("isQualification")) or "qualif" in str(it.get("tournamentStage", "")).lower()
+        q, known = item_stage(it)
         _w, day, _wd = _item_when(it)
         try:
-            ev = core_match(ctx, n1, n2, _surf_norm(it.get("surface")), day, q, s1, s2, lvl=str(it.get("tournament", "")))
+            ev = core_match(ctx, n1, n2, _surf_norm(it.get("surface")), day, q, s1, s2, lvl=str(it.get("tournament", "")),
+                            stage_known=known)
         except SystemExit:
             continue
         if ev["share"] >= min_share:
@@ -291,8 +290,11 @@ def fill_cmd(a):
         if not os.path.exists(path):
             sys.exit(f"Немає розкладу {path}: спершу auto, або дай імена: {_me()} fill \"Bosio V.\" \"Konishi Silva J.\"")
         items = load_items(path)
-        names, est = _fill_pick(items, a.usd, a.fresh_days, getattr(a, "min_share", None) or FILL_MIN_SHARE,
-                                stale_days=getattr(a, "stale_days", FILL_STALE_DAYS))
+        try:
+            names, est = _fill_pick(items, a.usd, a.fresh_days, getattr(a, "min_share", None) or FILL_MIN_SHARE,
+                                    stale_days=getattr(a, "stale_days", FILL_STALE_DAYS))
+        except NoCore as e:
+            sys.exit(f"{e} Запусти один раз: {_me()} build")
     if not names:
         print("Нікого підтягувати: немає пар із розривом чи із застарілими даними, або всіх уже підтягнуто за останні дні.")
         return

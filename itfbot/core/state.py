@@ -8,7 +8,14 @@ from ..config import (
 
 
 class NoCore(Exception):
-    pass
+    """model.json не годиться для Core Engine: потрібен build. Текст винятку — причина одним реченням."""
+
+    def __init__(self, why: str = "У model.json ще немає Core Engine (модель зібрана старою версією).") -> None:
+        super().__init__(why)
+
+
+class NoPrior(NoCore):
+    """Пріор малознаної слабкої увімкнено, а в model.json його блоку немає або він іншої версії."""
 
 
 def _me():

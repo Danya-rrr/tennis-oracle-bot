@@ -1,19 +1,19 @@
 """core/distributions.py, core/scoring.py, dominance.py: розподіли, ринкові частоти, оцінка за категоріями, модель домінування."""
-import array
+import array, contextlib, csv, glob, io, os, random
 import unittest
 from unittest import mock
 
-from helpers import FAV_A, FAV_B, ModelCase, TmpCase, make_rows, write_db
+from helpers import COLS, FAV_A, FAV_B, ModelCase, TmpCase, make_rows, write_db
 from itfbot.core import distributions as dist_mod
 from itfbot.config import CAT_W, CB_N, CORE_HCP, CORE_LINES, FLAG_TXT
 from itfbot.core.distributions import (
     CoreCollector, _cls, _core_fit, _lm_p, _lm_z, _lo_step, _mkt_name, _mkt_p, _u_lo, core_bins_build, core_dist, core_market,
 )
-from itfbot.core.match import core_ctx
+from itfbot.core.match import core_ctx, item_stage
 from itfbot.core.scoring import _ftxt, core_score, core_total
 from itfbot.core.state import _side_full
 from itfbot.data import load_matches
-from itfbot.model import load_model
+from itfbot.model import build, load_model
 from itfbot.ratings import walk
 
 
@@ -182,8 +182,63 @@ class DogPriorPieces(unittest.TestCase):
     BASE = {(1, 7): _bin(1000, {15: 400, 21: 600}, 0.65), (0, 7): _bin(1000, {18: 1000}, 0.65)}
     CELL = {(1, 7): _bin(90, {13: 90}, 0.75)}
 
-    def test_switch_is_off_by_default(self):
-        self.assertFalse(dist_mod.DOG_PRIOR)
+    def test_switch_is_on_by_default(self):
+        self.assertTrue(dist_mod.DOG_PRIOR)                              # рішення власника 05.12.2026
+
+    def test_effective_size_of_nested_mixture_is_kish(self):
+        parts = [(0.5, 1000.0), (0.3, 90.0), (0.2, 20.0)]
+        inner = 0.5 / 1000 + 0.3 / 90 + 0.2 / 20                       # вага матчу з найвужчої клітинки
+        middle, outer = 0.5 / 1000 + 0.3 / 90, 0.5 / 1000
+        sq = 20 * inner ** 2 + 70 * middle ** 2 + 910 * outer ** 2
+        self.assertAlmostEqual(20 * inner + 70 * middle + 910 * outer, 1.0)
+        self.assertAlmostEqual(dist_mod._mix_n_eff(parts), 1.0 / sq)
+        self.assertAlmostEqual(dist_mod._mix_n_eff([(1.0, 777.0)]), 777.0)
+        rnd = random.Random(20261205)
+        for _ in range(300):
+            big = rnd.uniform(100.0, 5000.0)
+            small = rnd.uniform(0.5, big)
+            lam = rnd.random()
+            n = dist_mod._mix_n_eff([(1.0 - lam, big), (lam, small)])
+            self.assertTrue(small - 1e-6 <= n <= big + 1e-6, (big, small, lam, n))
+
+    def test_effective_size_only_for_really_mixed_distribution(self):
+        base = core_dist(self.BASE, 0.65, 1)
+        plain = dist_mod.core_dist_prior(self.BASE, {}, 0.65, 1, False, 0, "lo")
+        self.assertNotIn("n_eff", plain)
+        self.assertEqual(dist_mod.core_market(plain)["n_eff"], base["n"])
+        far = {"main": {(1, 0): _bin(90, {13: 90}, 0.52)}}                 # клітинка є, але не біля цієї частки геймів
+        self.assertEqual(dist_mod.core_dist_prior(self.BASE, far, 0.9, 1, False, 0, None),
+                         core_dist(self.BASE, 0.9, 1))
+        d = dist_mod.core_dist_prior(self.BASE, {"main": self.CELL}, 0.65, 1, False, 5, None)
+        cell = core_dist(self.CELL, 0.65, 1)
+        lam = cell["n"] / (cell["n"] + dist_mod.DP_K)
+        self.assertAlmostEqual(d["n_eff"], dist_mod._mix_n_eff([(1.0 - lam, base["n"]), (lam, cell["n"])]))
+        self.assertLess(d["n_eff"], d["n"])
+        self.assertEqual(dist_mod.core_market(d)["n_eff"], d["n_eff"])
+        self.assertEqual(dist_mod.core_market(d)["n"], base["n"])
+
+    def test_effective_size_never_exceeds_base_even_if_cell_is_larger(self):
+        narrow = {(1, 7): _bin(310, {15: 310}, 0.65)}
+        wide = {"main": {(1, 7): _bin(5000, {13: 5000}, 0.65)}}
+        d = dist_mod.core_dist_prior(narrow, wide, 0.65, 1, False, 0, None)
+        self.assertEqual(d["n_eff"], d["n"])
+
+    def test_level_cells_mid_and_hi_are_mixed_with_their_own_constant(self):
+        mid, hi = {(1, 7): _bin(60, {16: 60}, 0.7)}, {(1, 7): _bin(40, {19: 40}, 0.6)}
+        prior = {"main": self.CELL, "main|0": self.CELL, "main|0|mid": mid, "main|0|hi": hi}
+        base = core_dist(self.BASE, 0.65, 1)
+        n_cell = core_dist(self.CELL, 0.65, 1)["n"]
+        step = n_cell / (n_cell + dist_mod.DP_K)
+        for level, total, other, cell in (("mid", 16, 19, mid), ("hi", 19, 16, hi)):
+            d = dist_mod.core_dist_prior(self.BASE, prior, 0.65, 1, False, 0, level)
+            n = core_dist(cell, 0.65, 1)["n"]
+            lam = n / (n + 300.0)
+            self.assertAlmostEqual(d["T"][total], lam, msg=level)
+            self.assertNotIn(other, d["T"], level)
+            self.assertAlmostEqual(d["T"][15], (1 - lam) * (1 - step) ** 2 * base["T"][15], msg=level)
+            parts = [((1 - lam) * (1 - step) ** 2, base["n"]), ((1 - lam) * (1 - step) * step, n_cell),
+                     ((1 - lam) * step, n_cell), (lam, n)]
+            self.assertAlmostEqual(d["n_eff"], dist_mod._mix_n_eff(parts), msg=level)
 
     def test_cells_order_and_unknown_stage_or_level(self):
         keys = lambda *a: [k for k, _ in dist_mod._dp_cells(*a)]
@@ -214,7 +269,61 @@ class DogPriorPieces(unittest.TestCase):
         self.assertNotIn("P", d)
 
 
+class StageOfScheduleItem(unittest.TestCase):
+    def test_known_and_unknown_stage(self):
+        for item, want in (({}, (False, False)),
+                           ({"isQualification": None, "tournamentStage": None}, (False, False)),
+                           ({"isQualification": ""}, (False, False)),
+                           ({"isQualification": False}, (False, True)),
+                           ({"isQualification": True}, (True, True)),
+                           ({"isQualification": "true"}, (True, True)),
+                           ({"tournamentStage": "Main Draw"}, (False, True)),
+                           ({"tournamentStage": "Qualification"}, (True, True)),
+                           ({"source": "oddspapi", "isQualification": False}, (False, False)),
+                           ({"source": "oddspapi", "isQualification": True}, (True, True))):
+            self.assertEqual(item_stage(item), want, item)
+
+
 class DogPriorBuild(TmpCase):
+    def men_rows(self):
+        os.makedirs(self.path("data"), exist_ok=True)
+        with open(self.path("data", "atp_matches_2024.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, COLS)
+            w.writeheader()
+            w.writerows(make_rows(years=(2024,), n_players=40)[2024])
+
+    def unsuitable_women_rows(self):
+        rows = make_rows(years=(2024,), n_players=40)
+        for r in rows[2024]:
+            r["score"] = "6-1 RET"                                       # жоден матч не годиться для розподілів
+        write_db(self.path("data"), rows)
+
+    def test_build_without_suitable_women_matches(self):
+        for prepare in (self.men_rows, self.unsuitable_women_rows):
+            for f in glob.glob(self.path("data", "*.csv")):
+                os.remove(f)
+            prepare()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                build(64.0, 0.75)
+            self.assertIn("придатних матчів немає", out.getvalue())
+            ctx = core_ctx()
+            self.assertEqual(ctx["dog_prior"], {})
+
+    def test_level_groups_get_their_own_cells(self):
+        write_db(self.path("data"), make_rows(years=(2023, 2024), n_players=80))
+        cc = CoreCollector()
+        walk(load_matches(), cc.hook)
+        w = _core_fit(cc.XtX, cc.Xty, list(range(cc.K)))
+        count = lambda block, key: sum(bn[0] for bn in block["bins"].get(key, {}).values())
+        for code, level in ((2, "mid"), (3, "hi")):
+            with mock.patch.object(cc, "LG", array.array("B", [code] * len(cc.D))):
+                block = dist_mod.core_prior_build(cc, w)
+            levelled = [k for k in block["bins"] if k.count("|") == 2]
+            self.assertTrue(levelled and all(k.endswith("|" + level) for k in levelled), levelled)
+            for key in levelled:
+                self.assertEqual(count(block, key), count(block, key.rsplit("|", 1)[0]))
+
     def test_cells_use_only_class_one_rows_of_last_years(self):
         write_db(self.path("data"), make_rows(years=(2016, 2024), n_players=80))
         cc = CoreCollector()

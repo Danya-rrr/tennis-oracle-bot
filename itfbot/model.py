@@ -76,7 +76,8 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
     if core:
         s_ = core["state"]
         print(f"Core Engine: навчено на {core['n']} жіночих матчах{' рівня ITF' if core['itf_only'] else ''} | профілів {len(s_['prof'])}, "
-              f"активних гравчинь {s_['n_active']} | база до {_dstr(s_['day'])}" + (f" | дублікатів пропущено {s_['dups']}" if s_["dups"] else ""))
+              f"активних гравчинь {s_['n_active']} | база до {_dstr(s_['day']) if s_['day'] else '— (жіночих матчів немає)'}"
+              + (f" | дублікатів пропущено {s_['dups']}" if s_["dups"] else ""))
     else:
         print("Core Engine: замало жіночих матчів, блок не зібрано")
     mp, dp = model_path or MODEL_FILE, dq_path or DQ_FILE

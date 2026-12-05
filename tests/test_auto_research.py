@@ -9,7 +9,7 @@ from netfake import FakeNet, http_error
 from itfbot import auto, research
 from itfbot.integrations import apify
 from itfbot.config import FILL_MIN_SHARE, FILL_STALE_DAYS
-from itfbot.core.state import NoCore
+from itfbot.core.state import NoCore, NoPrior
 
 SCHEDULE = [{"tour": "ITF Women", "tournament": "W15 Town0", "surface": "Hard", "status": "scheduled",
              "homePlayer": h, "awayPlayer": w, "startTime": future_iso()}
@@ -249,6 +249,24 @@ class Failures(AutoResearchBase):
         m["build"].assert_called_once()
         m["sol_fill"].assert_called_once()
         self.assertEqual(self.log, ["import", "build-core", "fill", "scan", "sheet", "template"])
+
+
+class UnusableModelWithoutResearch(AutoResearchBase):
+    def test_model_is_rebuilt_before_picking_players_even_with_no_build(self):
+        for extra in ((), ("--no-build",)):
+            self.log.clear()
+            calls = []
+
+            def pick(*a, **k):
+                self.log.append("old-pick")
+                calls.append(1)
+                if len(calls) == 1:
+                    raise NoPrior("У model.json немає пріора малознаної слабкої.")
+                return ["Old P."], 0.15
+            code, out, err, m = self.run_auto("--fill-usd", "1", *extra, imported=3, fill_pick=mock.Mock(side_effect=pick))
+            self.assertEqual(code, 0, err + out)
+            self.assertIn("немає пріора", out)
+            self.assertEqual(self.log, ["import", "old-pick", "build-core", "old-pick", "fill", "scan"])
 
 
 class PaidRunFailures(AutoResearchBase):

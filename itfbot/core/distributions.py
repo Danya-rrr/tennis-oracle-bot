@@ -213,14 +213,15 @@ def core_dist(bins, u, cls):
     return out
 
 
-# ---------- пріор малознаної слабкої: стадія, кількість матчів, рівень (етап 3c, за перемикачем) ----------
+# ---------- пріор малознаної слабкої: стадія, кількість матчів, рівень (етап 3c) ----------
 # Клас даних 1 (слабка має менше 10 матчів, фаворитка від 10) змішує кваліфікацію з основною сіткою і дебютанток з тими,
 # хто має 3–9 матчів. Пріор домішує до цього розподілу розподіли вужчих клітинок того ж класу, від ширшої до вужчої:
 #   стадія -> стадія × кількість матчів слабкої (0 / 1–2 / 3–9) -> те саме × рівень турніру (W10–15 / W25–40 / W50+)
 # кожного разу D = λ·D_клітинки + (1 − λ)·D, λ = n / (n + K), n — схожих матчів клітинки біля тієї ж частки геймів.
 # Клітинки вчить build лише з останніх DP_YEARS років бази перед її кінцем (до відсічки): у старіших роках архіву ITF
 # кваліфікацій немає, тож «основна сітка» там означає інше. Конструкцію й сталі вибрано на 2022–2025 (spec.md).
-DOG_PRIOR = False                 # перемикач (вмикає лише власник): діє і на build (клітинки), і на core_match
+# увімкнено рішенням власника 05.12.2026; перемикач діє і на build (клітинки), і на core_ctx / core_match
+DOG_PRIOR = True
 DP_ID, DP_YEARS, DP_K, DP_K_LVL = "dog-2026-12-05", 5, 30.0, 300.0
 
 
@@ -240,8 +241,11 @@ def _dp_cells(stage: str, nd: int, level: str | None) -> list[tuple[str, float]]
 
 
 def core_prior_build(col: CoreCollector, w: list[float]) -> dict:
-    """Клітинки пріора з рядків класу 1 за останні DP_YEARS років колектора. -> блок core["dog_prior"] у model.json."""
+    """Клітинки пріора з рядків класу 1 за останні DP_YEARS років колектора. -> блок core["dog_prior"] у model.json.
+    Без жодного придатного матчу — той самий блок без клітинок (since = None)."""
     K, X, O, D = col.K, col.X, col.O, col.D
+    if not len(D):
+        return {"id": DP_ID, "since": None, "n": 0, "bins": {}}
     since = _date_shift(D[-1], -365 * DP_YEARS)
     cells, n = defaultdict(list), 0
     for i in range(len(D)):
@@ -279,20 +283,36 @@ def _dist_mix(a: dict, b: dict, lam: float) -> dict:
     return out
 
 
+def _mix_n_eff(parts: list[tuple[float, float]]) -> float:
+    """Ефективний розмір вибірки суміші Σ α_k·p_k за parts = [(α_k, n_k)], Σ α_k = 1. Клітинки пріора вкладені: матчі
+    вужчої входять у ширшу, тому cov(p_k, p_l) = σ² / max(n_k, n_l), і 1 / n_eff = ΣΣ α_k·α_l / max(n_k, n_l) (для
+    вкладених вибірок це формула Кіша з вагою матчу Σ α_k / n_k по клітинках, куди він входить). n_k — ті самі зважені
+    вікном кількості, що й d["n"]. Лише похибка вибірки: вибір ваг λ і зсув моделі сюди не входять."""
+    return 1.0 / sum(a * b / max(n, m) for a, n in parts for b, m in parts)
+
+
 def core_dist_prior(bins: dict, prior: dict | None, u: float, cls: int, qual: bool | None, nd: int,
                     level: str | None) -> dict | None:
     """core_dist, а для класу 1 при заданому пріорі (клітинка -> корзини) — з домішаними клітинками. qual: True =
     кваліфікація, False = основна сітка, None = невідомо; nd — матчів у слабкої; level — util.level_group турніру.
-    Без пріора і для інших класів повертає саме core_dist."""
+    Без пріора, для інших класів і коли жодної клітинки біля цієї частки немає, повертає саме core_dist. Лише в
+    домішаному результаті є ключ "n_eff" (_mix_n_eff, не більше "n"); "n" лишається кількістю схожих матчів вихідного
+    розподілу."""
     d = core_dist(bins, u, cls)
     if d is None or not prior or cls != 1:
         return d
     stage = "any" if qual is None else "qual" if qual else "main"
+    parts = [(1.0, d["n"])]
     for key, k in _dp_cells(stage, nd, level):
         cell = prior.get(key)
         c = core_dist(cell, u, 1) if cell else None
         if c:
-            d = _dist_mix(d, c, c["n"] / (c["n"] + k))
+            lam = c["n"] / (c["n"] + k)
+            d = _dist_mix(d, c, lam)
+            parts = [(a * (1.0 - lam), n) for a, n in parts] + [(lam, c["n"])]
+    if len(parts) > 1:
+        # клітинка могла взяти ширше вікно й мати більше матчів, ніж вихідний розподіл: суміш не вважаємо точнішою за нього
+        d["n_eff"] = min(_mix_n_eff(parts), d["n"])
     return d
 
 
@@ -319,7 +339,9 @@ def _mkt_name(kind, key):
 
 
 def core_market(d):
-    return {"pu": {L: _mkt_p(d, "U", L) for L in CORE_LINES}, "hc": {h: _mkt_p(d, "H", h) for h in CORE_HCP},
+    # n_eff — для похибки вибірки (analyze); відрізняється від n лише в суміші з пріором
+    return {"n_eff": d.get("n_eff", d["n"]),
+            "pu": {L: _mkt_p(d, "U", L) for L in CORE_LINES}, "hc": {h: _mkt_p(d, "H", h) for h in CORE_HCP},
             "s1": {k: d["S"].get(k, 0.0) for k in ("6-0", "6-1")}, "mean": sum(t * v for t, v in d["T"].items()),
             "pw": d["pw"], "sh": d["sh"], "n": d["n"], "pooled": d["pooled"], "d": d}
 
@@ -517,5 +539,6 @@ def core_finish(col):
     if DOG_PRIOR:                                 # вимкнений перемикач не змінює model.json
         out["dog_prior"] = core_prior_build(col, w)
         block = out["dog_prior"]
-        print(f"Пріор малознаної слабкої ({DP_ID}) увімкнено: {block['n']} матчів класу 1 від {block['since']}")
+        print(f"Пріор малознаної слабкої ({DP_ID}) увімкнено: {block['n']} матчів класу 1"
+              + (f" від {block['since']}" if block["since"] else " (придатних матчів немає)"))
     return out

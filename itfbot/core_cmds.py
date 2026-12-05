@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from .config import CORE_LINES, CORE_LOG, CORE_MIN_SCORE, CORE_RUNS, HERE, PRIO_DAYS, STALE_START_S
 from .core.match import (
     _conf_txt, _core_ctx_or_exit, _core_index, _db_warn, _is_sel, core_ctx, core_match,
-    core_print, core_resolve_any, core_resolve_fs,
+    core_print, core_resolve_any, core_resolve_fs, item_stage,
 )
 from .core.scoring import _ftxt
 from .core.state import NoCore, _dstr, _me
@@ -186,6 +186,7 @@ class Pair:
     when: str
     day: int
     ts: float | None                                                # час старту (UTC), якщо відомий
+    stage_known: bool = True                                        # False: джерело не знає, квала це чи основа
 
 
 @dataclass
@@ -278,9 +279,9 @@ def _pair(ctx: dict, it: dict, ts: float | None) -> Pair | None:
     n2, s2 = _resolve_sched(w, ctx)
     if n1 == n2:                         # два різні імені з розкладу зійшлись на одній гравчині бази: зіставлення хибне
         n1, n2, s1, s2 = h, w, "amb", "amb"
-    qual = _truthy(it.get("isQualification")) or "qualif" in str(it.get("tournamentStage", "")).lower()
+    qual, known = item_stage(it)
     when, day, _wd = _item_when(it)
-    return Pair(it, h, w, n1, n2, s1, s2, qual, when, day, ts)
+    return Pair(it, h, w, n1, n2, s1, s2, qual, when, day, ts, known)
 
 
 def _file_prices(p: Pair, odds_rows: list[dict]) -> Prices:
@@ -301,7 +302,8 @@ def _file_prices(p: Pair, odds_rows: list[dict]) -> Prices:
 def _evaluate(ctx: dict, p: Pair, prices: Prices, a: argparse.Namespace, meta: dict | None = None) -> dict:
     return core_match(ctx, p.n1, p.n2, _surf_norm(p.item.get("surface")), p.day, p.qual, p.s1, p.s2,
                       prices.odds12, prices.quoted,
-                      a.tax, getattr(a, "bankroll", None), a.min_share, getattr(a, "min_score", CORE_MIN_SCORE), meta)
+                      a.tax, getattr(a, "bankroll", None), a.min_share, getattr(a, "min_score", CORE_MIN_SCORE), meta,
+                      stage_known=p.stage_known)
 
 
 def _api_prices(ctx: dict, p: Pair, prices: Prices, op: dict, a: argparse.Namespace) -> Prices:
@@ -430,6 +432,8 @@ def _print_cards(top: list[dict], C: object, count: int) -> None:
     print("\nЯк перевірити кеф: відкрий матч у букмекера і введи те, що бачиш, наприклад:")
     print(f"  {_me()} card \"{e['n1']}\" \"{e['n2']}\"{surf}{qual}"
           " --odds1 1.55 --odds2 2.40 --lines \"15.5=2.11 14.5=1.90\" --bankroll 4500")
+    if not e.get("stage_known", True):
+        print("  Стадія в розкладі невідома: card без --qual рахує матч як основну сітку (з --qual — як кваліфікацію).")
 
 
 def _print_rejected(weak: list[dict], excluded: list[dict], min_score: float, limit: int) -> None:
@@ -480,5 +484,5 @@ def _append_run(found: int, evs: list[dict]) -> None:
 def core_cmd(a):
     try:
         core_scan_cmd(a)
-    except NoCore:
-        sys.exit(f"У model.json ще немає Core Engine (модель зібрана старою версією). Запусти один раз: {_me()} build")
+    except NoCore as e:
+        sys.exit(f"{e} Запусти один раз: {_me()} build")

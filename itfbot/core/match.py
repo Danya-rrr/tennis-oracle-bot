@@ -12,11 +12,11 @@ from .distributions import (
 )
 from . import markets as _markets
 from .scoring import _ftxt, core_score, core_total
-from .state import Core, NoCore, P_LAST, P_N, _dstr, _me, _side_full, core_x
+from .state import Core, NoCore, NoPrior, P_LAST, P_N, _dstr, _me, _side_full, core_x
 from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name
 from ..model import load_model
 from ..players import load_aliases
-from ..util import level_group
+from ..util import _truthy, level_group
 
 
 def core_ctx(model_path=None, dq_path=None):
@@ -31,7 +31,7 @@ def core_ctx(model_path=None, dq_path=None):
     return _ctx_from(d.get("core"), dq_raw, elo, tot, pt)
 
 
-def _bins_from(raw_bins):
+def _bins_from(raw_bins: dict) -> dict:
     """Корзини з model.json ('клас|біна' -> список) назад у ключі й числові гістограми core_dist."""
     bins = {}
     for k, bn in raw_bins.items():
@@ -42,11 +42,16 @@ def _bins_from(raw_bins):
     return bins
 
 
-def _prior_from(raw):
-    """Клітинки пріора малознаної слабкої або None: перемикач вимкнено, модель зібрана без них чи іншою версією."""
-    block = raw.get("dog_prior")
-    if not _dist.DOG_PRIOR or not block or block.get("id") != _dist.DP_ID:
+def _prior_from(raw: dict) -> dict | None:
+    """Клітинки пріора малознаної слабкої; None = перемикач вимкнено. Увімкнений перемикач і модель без блоку або з
+    іншою версією — NoPrior: мовчки рахувати без пріора не можна."""
+    if not _dist.DOG_PRIOR:
         return None
+    block = raw.get("dog_prior")
+    if not block:
+        raise NoPrior("У model.json немає пріора малознаної слабкої (модель зібрана без нього).")
+    if block.get("id") != _dist.DP_ID:
+        raise NoPrior(f"Пріор малознаної слабкої в model.json іншої версії ({block.get('id')}, потрібна {_dist.DP_ID}).")
     return {key: _bins_from(b) for key, b in block["bins"].items()}
 
 
@@ -112,16 +117,36 @@ def _db_warn(ctx, day, scan=False):
 def _core_ctx_or_exit():
     try:
         return core_ctx()
-    except NoCore:
-        sys.exit(f"У model.json ще немає Core Engine (модель зібрана старою версією). Запусти один раз: {_me()} build")
+    except NoCore as e:
+        sys.exit(f"{e} Запусти один раз: {_me()} build")
+
+
+def item_stage(it: dict) -> tuple[bool, bool]:
+    """Матч розкладу -> (кваліфікація, чи відома стадія). Стадія невідома, коли немає ні isQualification, ні
+    tournamentStage, а також у запасному розкладі OddsPapi без «qualif» у назві (там False означає лише «не сказано»).
+    Невідома стадія важить тільки для пріора слабкої: ознаки моделі й журнали бачать False, як і раніше."""
+    stage = str(it.get("tournamentStage") or "").strip()
+    flag = it.get("isQualification")
+    if _truthy(flag) or "qualif" in stage.lower():
+        return True, True
+    if str(it.get("source") or "") == "oddspapi":
+        return False, bool(stage)
+    return False, flag not in (None, "") or bool(stage)
+
+
+# поля оцінки без пріора, які core_match кладе в ev["no_prior"] для analyze (там береться суворіша з двох)
+NO_PRIOR_KEYS = ("mk", "ml", "share", "share_lo", "score", "verdict", "lines", "bets", "excl", "neg", "data", "conf")
 
 
 def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=None, quoted=None, tax=DEFAULT_TAX,
-               bankroll=None, min_share=CORE_MIN_SHARE, min_score=CORE_MIN_SCORE, meta=None, manual=False, lvl=None):
+               bankroll=None, min_share=CORE_MIN_SHARE, min_score=CORE_MIN_SCORE, meta=None, manual=False, lvl=None,
+               stage_known: bool = True):
     """Повна оцінка матчу n1 - n2. odds12 = (кеф на n1, кеф на n2); quoted = [(тип, ключ, кеф)], тип U/H/S.
     lvl — рівень турніру ('W15 Antalya', 25); без нього береться назва турніру з meta["t"], якщо є.
-    qual: True = кваліфікація, False = основна сітка, None = спосіб входу невідомий (важливо лише для пріора слабкої).
-    Нічого не друкує: повертає словник для показу і журналу."""
+    qual: True = кваліфікація, False = основна сітка. stage_known=False (або qual=None) — стадія невідома: пріор
+    слабкої бере клітинки «будь-яка стадія», решта (ознаки, ev["qual"]) бачить qual як є.
+    Нічого не друкує: повертає словник для показу і журналу. Якщо пріор щось домішав, у ["no_prior"] лежить та сама
+    оцінка без нього (NO_PRIOR_KEYS); решта полів — з пріором."""
     C, elo = ctx["C"], ctx["elo"]
     # Якщо база свіжа, дні рахуємо до дня матчу. Якщо стара, то перерву й навантаження міряємо до кінця бази:
     # інакше всі гравчині виглядали б так, ніби давно не грають, хоча база просто не знає їхніх свіжих матчів.
@@ -137,18 +162,26 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
     cls = _cls(F["n"], D["n"])
     prior = ctx.get("dog_prior") if cls == 1 else None
     level = level_group(lvl)
+    stage_known = stage_known and qual is not None
 
     def get(v):
-        return core_dist_prior(ctx["bins"], prior, v, cls, qual, D["n"], level)
+        return core_dist_prior(ctx["bins"], prior, v, cls, qual if stage_known else None, D["n"], level)
 
     dm = get(u)
     dl = _lo_step(get, u, F["var"], D["var"], dm["sh"]) if dm else None
     if dm is None or dl is None:
         sys.exit(f"У моделі немає розподілів з історії (замало матчів у базі). Спершу: {_me()} download, потім build")
     mk, ml = core_market(dm), core_market(dl)
+    mixed = "n_eff" in dm                    # пріор справді домішано в основний розподіл цієї пари
+    touched = mixed or "n_eff" in dl         # ... або хоча б у песимістичний
+    no_prior = None
+    if touched:
+        base = core_match(dict(ctx, dog_prior=None), n1, n2, surf, day, qual, st1, st2, odds12, quoted, tax, bankroll,
+                          min_share, min_score, meta, manual, lvl, stage_known)
+        no_prior = {k: base[k] for k in NO_PRIOR_KEYS}
     lm, lm_used = ctx.get("lm"), []
     # моделі ліній вчились без пріора: де він діє, усі лінії беруться з одного (змішаного) розподілу
-    if lm and not prior and cls != 2 and u >= LM_UMIN and any(lm["use"].values()):
+    if lm and not touched and cls != 2 and u >= LM_UMIN and any(lm["use"].values()):
         sg = 1.0 if fav1 else -1.0
         ulo = _u_lo(u, F["var"], D["var"])
         pu, pul = dict(mk["pu"]), dict(ml["pu"])
@@ -250,7 +283,7 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
             "lines": lines, "bets": bets, "best": best, "stake": stake, "cap": cap, "tax": tax, "bankroll": bankroll,
             "min_share": min_share, "min_score": min_score, "meta": meta or {},
             "psr_f": C.psr(F["r"]), "psr_d": C.psr(D["r"]), "lm_used": lm_used, "full": (fm, fl) if fm and fl else None,
-            "dog_prior": _dist.DP_ID if prior else None}
+            "dog_prior": _dist.DP_ID if mixed else None, "no_prior": no_prior, "stage_known": stage_known}
 
 
 def _is_sel(v):
@@ -349,9 +382,13 @@ def core_print(ev, C, full=True):
                 for fl in grp:
                     print(f"   {sign} {_ftxt(fl)}")
     src = "усіх типів пар" if mk["pooled"] else "того ж типу"
-    print(f"\nТОТАЛИ: частота в {mk['n']:.0f} схожих матчах {src} з історії. Три кефи на кожну лінію (податок {tax:.0%}):")
     if ev.get("dog_prior"):
-        print(f"   пріор малознаної слабкої ({ev['dog_prior']}): домішано матчі тієї ж стадії, досвіду слабкої і рівня")
+        print(f"\nТОТАЛИ: суміш частот: {mk['n']:.0f} схожих матчів {src} з історії і вужчі вибірки пріора; ефективна вибірка "
+              f"≈{mk['n_eff']:.0f}. Три кефи на кожну лінію (податок {tax:.0%}):")
+        same = "тієї ж стадії, досвіду слабкої і рівня" if ev["stage_known"] else "з тим самим досвідом слабкої і рівнем (стадія невідома)"
+        print(f"   пріор малознаної слабкої ({ev['dog_prior']}): домішано матчі {same}")
+    else:
+        print(f"\nТОТАЛИ: частота в {mk['n']:.0f} схожих матчах {src} з історії. Три кефи на кожну лінію (податок {tax:.0%}):")
     print("   справедливий = 1 / імовірність; беззбитковий = той самий з податком; «від» = мінімально прийнятний:")
     print(f"   очікуваний результат від +{CORE_MIN_EDGE:.0%} на ставку і не мінус у песимістичній оцінці.")
     if full:

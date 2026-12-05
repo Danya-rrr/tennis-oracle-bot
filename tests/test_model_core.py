@@ -1,14 +1,18 @@
 """Інтеграція: build -> model.json -> core_ctx -> core_match (оцінка матчу) на синтетичній базі."""
-import contextlib, datetime, io, json, math, random, unittest
+import argparse, contextlib, datetime, io, json, math, os, random, unittest
 from unittest import mock
 
-from helpers import FAV_A, FAV_B, ModelCase, TmpCase, make_rows, write_db
+from helpers import FAV_A, FAV_B, ModelCase, TmpCase, future_iso, make_rows, run_cli, write_db
 from test_leakage import spoil_from, weekly_rows
 from itfbot import model
 from itfbot.core import distributions as dist_mod
+from itfbot.analysis import analyze_match
 from itfbot.config import CF_NAMES, CORE_LINES, DEFAULT_TAX, MAX_STAKE_PCT, WIN_TAX_FROM
-from itfbot.core.match import _core_index, _db_gaps, _is_sel, core_ctx, core_match, core_resolve_any
-from itfbot.core.state import NoCore, _dord
+from itfbot.core_cmds import _scan_items
+from itfbot.integrations import oddspapi
+from itfbot.integrations.oddspapi import _op_watch_item
+from itfbot.core.match import _core_index, _db_gaps, _is_sel, core_ctx, core_match, core_print, core_resolve_any
+from itfbot.core.state import NoCore, NoPrior, _dord
 from itfbot.model import _deb_band, build, load_model
 
 DAY = _dord(20251230) + 5
@@ -259,17 +263,23 @@ def rows_with_newcomers(years=(2023, 2024, 2025), base=None):
 
 
 class DogPriorSwitch(TmpCase):
-    """Пріор малознаної слабкої за перемикачем distributions.DOG_PRIOR."""
+    """Пріор малознаної слабкої (перемикач distributions.DOG_PRIOR, увімкнений за замовчуванням)."""
 
     def build_pair(self):
         """-> (шлях моделі з вимкненим перемикачем, з увімкненим, dq.json)."""
         write_db(self.path("data"), rows_with_newcomers())
         off, on, dq = self.path("off.json"), self.path("on.json"), self.path("dq.json")
         with contextlib.redirect_stdout(io.StringIO()):
-            build(64.0, 0.75, model_path=off, dq_path=dq)
+            with mock.patch.object(dist_mod, "DOG_PRIOR", False):
+                build(64.0, 0.75, model_path=off, dq_path=dq)
             with mock.patch.object(dist_mod, "DOG_PRIOR", True):
                 build(64.0, 0.75, model_path=on, dq_path=dq)
         return off, on, dq
+
+    @staticmethod
+    def ctx(path, dq, on):
+        with mock.patch.object(dist_mod, "DOG_PRIOR", on):
+            return core_ctx(path, dq)
 
     @staticmethod
     def evaluate(ctx, pairs):
@@ -306,20 +316,26 @@ class DogPriorSwitch(TmpCase):
         block = d["core"].pop("dog_prior")
         self.assertEqual(json.dumps(d).encode(), off_bytes)             # решта model.json байт у байт та сама
         self.assertGreater(block["n"], 500)
-        ctx_off, ctx_stored = core_ctx(off, dq), core_ctx(on, dq)       # блок у моделі є, але перемикач вимкнено
+        ctx_off, ctx_stored = self.ctx(off, dq, False), self.ctx(on, dq, False)    # блок у моделі є, але перемикач вимкнено
         self.assertIsNone(ctx_stored["dog_prior"])
         pairs = self.pairs(ctx_off)
         for a, b in zip(self.evaluate(ctx_off, pairs), self.evaluate(ctx_stored, pairs)):
             self.assertEqual(self.plain(a), self.plain(b))
             self.assertIsNone(a["dog_prior"])
-        with mock.patch.object(dist_mod, "DOG_PRIOR", True):            # увімкнено, але модель зібрана без блока
-            self.assertIsNone(core_ctx(off, dq)["dog_prior"])
+        with self.assertRaises(NoPrior) as cm:                          # увімкнено, але модель зібрана без блока
+            self.ctx(off, dq, True)
+        self.assertIsInstance(cm.exception, NoCore)
+        self.assertIn("немає пріора", str(cm.exception))
+        d["core"]["dog_prior"] = dict(block, id="dog-old")
+        with open(on, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        with self.assertRaisesRegex(NoPrior, "іншої версії"):
+            self.ctx(on, dq, True)
+        self.assertIsNone(self.ctx(on, dq, False)["dog_prior"])
 
     def test_on_keeps_invariants_and_leaves_known_pairs_alone(self):
         off, on, dq = self.build_pair()
-        ctx_off = core_ctx(off, dq)
-        with mock.patch.object(dist_mod, "DOG_PRIOR", True):
-            ctx_on = core_ctx(on, dq)
+        ctx_off, ctx_on = self.ctx(off, dq, False), self.ctx(on, dq, True)
         pairs = self.pairs(ctx_off)
         base, new = self.evaluate(ctx_off, pairs), self.evaluate(ctx_on, pairs)
         swapped = self.evaluate(ctx_on, [(b, a, q, lvl) for a, b, q, lvl in pairs])
@@ -330,6 +346,8 @@ class DogPriorSwitch(TmpCase):
                 untouched += 1
                 continue
             self.assertEqual(e["dog_prior"], dist_mod.DP_ID)
+            self.assertTrue(0.0 < e["mk"]["n_eff"] <= e["mk"]["n"])
+            self.assertEqual(e["mk"]["n"], e0["mk"]["n"])
             changed += e["mk"]["pu"] != e0["mk"]["pu"]
             self.assertEqual((e["fav"], e["dog"]), (e0["fav"], e0["dog"]))
             self.assertEqual((s["fav"], s["dog"]), (e["fav"], e["dog"]))
@@ -367,6 +385,54 @@ class DogPriorSwitch(TmpCase):
         known = core_match(known_lm, FAV_B, FAV_A, "Hard", DAY)
         self.assertEqual(known["lm_used"], list(CORE_LINES))
 
+    def test_flag_lines_and_card_reflect_only_real_mixing(self):
+        _, on, dq = self.build_pair()
+        ctx = self.ctx(on, dq, True)
+        lm = {"b": {L: [0.0] * 8 for L in CORE_LINES}, "use": {L: True for L in CORE_LINES}}
+        pair = (FAV_B, "Nobody Anywhere", "Hard", DAY)
+        mixed = core_match(dict(ctx, lm=lm), *pair, lvl="W15 Town")
+        empty = core_match(dict(ctx, lm=lm, dog_prior={}), *pair, lvl="W15 Town")        # клітинок біля пари немає
+        self.assertEqual((mixed["dog_prior"], mixed["lm_used"]), (dist_mod.DP_ID, []))
+        self.assertEqual((empty["dog_prior"], empty["lm_used"]), (None, list(CORE_LINES)))
+        self.assertEqual(empty["mk"]["n_eff"], empty["mk"]["n"])
+        texts = []
+        for ev in (mixed, empty, core_match(ctx, *pair, stage_known=False)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                core_print(ev, ctx["C"])
+            texts.append(out.getvalue())
+        self.assertIn(f"ефективна вибірка ≈{mixed['mk']['n_eff']:.0f}", texts[0])
+        self.assertIn("тієї ж стадії", texts[0])
+        self.assertNotIn("пріор малознаної", texts[1])
+        self.assertNotIn("суміш", texts[1])
+        self.assertIn("стадія невідома", texts[2])
+
+    def test_unknown_stage_reaches_only_the_prior(self):
+        _, on, dq = self.build_pair()
+        ctx = self.ctx(on, dq, True)
+        pair = (FAV_B, "Nobody Anywhere", "Hard", DAY)
+        main, unknown, none = (core_match(ctx, *pair, False), core_match(ctx, *pair, False, stage_known=False),
+                               core_match(ctx, *pair, None))
+        self.assertEqual((unknown["qual"], unknown["stage_known"], main["stage_known"]), (False, False, True))
+        self.assertEqual(unknown["mk"]["pu"], none["mk"]["pu"])
+        self.assertNotEqual(unknown["mk"]["pu"], main["mk"]["pu"])
+        known = (FAV_B, FAV_A, "Hard", DAY)                              # без пріора невідома стадія нічого не змінює
+        a, b = core_match(ctx, *known, False), core_match(ctx, *known, False, stage_known=False)
+        self.assertEqual((a["mk"]["pu"], a["share"], a["score"]), (b["mk"]["pu"], b["share"], b["score"]))
+        _core_index(ctx)
+        item = {"tour": "ITF Women", "tournament": "W15 Town0", "surface": "Hard", "status": "scheduled",
+                "homePlayer": FAV_B, "awayPlayer": "Nobody Anywhere", "date": datetime.date.fromordinal(DAY).isoformat()}
+        opts = argparse.Namespace(tax=DEFAULT_TAX, bankroll=None, min_share=0.5, min_score=0.0)
+        for extra, stage in (({}, None), ({"source": "oddspapi", "isQualification": False}, None),
+                             ({"isQualification": False}, False), ({"isQualification": True}, True)):
+            got = _scan_items(ctx, [dict(item, **extra)], [], None, opts).evs[0]
+            want = core_match(ctx, *pair, stage, lvl="W15 Town0")
+            self.assertEqual(got["mk"]["pu"], want["mk"]["pu"], extra)
+            self.assertEqual(got["qual"], bool(stage), extra)
+            watch = _op_watch_item({"fix": {"id": 1, "p1": "a", "p2": "b", "day": 1}}, dict(item, **extra), "a", "b",
+                                   FAV_B, "Nobody Anywhere", "ok", "ok", got["qual"], DAY, "", got)
+            self.assertEqual((watch["q"], watch["qk"]), (bool(stage), stage is not None), extra)
+
     def test_cells_do_not_see_rows_after_cutoff(self):
         until = datetime.date(2024, 7, 1).isoformat()
 
@@ -383,6 +449,134 @@ class DogPriorSwitch(TmpCase):
         self.assertEqual(a, b)
         c = built(spoil_from(rows, "20240603"))                          # до відсічки: блок змінюється (тест чутливий)
         self.assertNotEqual(json.loads(a)["core"]["dog_prior"], json.loads(c)["core"]["dog_prior"])
+
+    def assert_not_softer(self, new, old, why):
+        """Висновок analyze з пріором проти висновку без нього на тих самих входах: ніщо не м'якше."""
+        no_lower = lambda a, b: self.assertTrue(a is None if b is None else a is None or a >= b - 1e-9, (why, a, b))
+        rank = ("висока", "середня", "низька", "недостатня").index
+        self.assertGreaterEqual(rank(new["reliability"]["level"]), rank(old["reliability"]["level"]), why)
+        self.assertEqual(len(new["markets"]), len(old["markets"]), why)
+        for x, y in zip(new["markets"], old["markets"]):
+            for key in ("p_win", "p_win_adjusted", "p_win_lower", "ev", "ev_pessimistic", "ev_adjusted", "ev_lower_bound",
+                        "kelly_fraction"):
+                self.assertLessEqual(x[key], y[key] + 1e-9, (why, x["market"], key))
+            no_lower(x["min_odds"], y["min_odds"])
+            no_lower(x["min_odds_to_bet"], y["min_odds_to_bet"])
+            self.assertTrue(y["eligible"] or not x["eligible"], (why, x["market"], y["reasons"]))
+        before = {a["line"]: a for a in old["alternative_lines"]}
+        for a in new["alternative_lines"]:
+            self.assertIn(a["line"], before, why)
+            self.assertLessEqual(a["p_win_adjusted"], before[a["line"]]["p_win_adjusted"] + 1e-9, why)
+            no_lower(a["min_odds"], before[a["line"]]["min_odds"])
+            no_lower(a["min_odds_to_bet"], before[a["line"]]["min_odds_to_bet"])
+        if new["decision"] == "BET":
+            self.assertEqual(old["decision"], "BET", why)
+            self.assertLessEqual(new["stake"], old["stake"] + 1e-9, why)
+
+    @staticmethod
+    def random_quotes(rnd):
+        pool = [("U", L) for L in CORE_LINES] + [("U", 16.0), ("U", 19.0), ("H", 5.5), ("H", 7.0), ("S", "6-1")]
+        return [(kind, key, round(rnd.uniform(1.2, 6.0), 2)) for kind, key in rnd.sample(pool, rnd.randint(0, 4))]
+
+    def test_analyze_is_never_softer_than_without_prior(self):
+        _, on, dq = self.build_pair()
+        ctx_on, ctx_off = self.ctx(on, dq, True), self.ctx(on, dq, False)
+        rnd = random.Random(20261206)
+        lm = {"b": {L: [rnd.gauss(0.0, 1.0) for _ in range(8)] for L in CORE_LINES}, "use": {L: True for L in CORE_LINES}}
+        mixed = 0
+        for i, (a, b, qual, lvl) in enumerate(self.pairs(ctx_off, 300)):
+            quoted, odds12 = self.random_quotes(rnd), rnd.choice((None, (1.1, 6.0), (1.5, 2.4)))
+            use = lm if i % 5 == 0 else None
+            e, e0 = (core_match(dict(c, lm=use), a, b, "Hard", DAY, qual, "ok", "ok", odds12, quoted, 0.12, 1000.0, 0.0, 0.0,
+                                lvl=lvl) for c in (ctx_on, ctx_off))
+            kw = {"odds_age_s": 60, "level": rnd.choice((15, 35, 75, None)),
+                  "over": {L: round(rnd.uniform(1.1, 4.0), 2) for L in CORE_LINES} if i % 2 else None}
+            x, y = analyze_match(e, **kw), analyze_match(e0, **kw)
+            if e["no_prior"] is None:                                      # пара без пріора: висновок той самий
+                self.assertEqual(x, y, (a, b))
+                continue
+            mixed += 1
+            for key, value in e["no_prior"].items():
+                self.assertEqual(value, e0[key], (a, b, key))
+            self.assert_not_softer(x, y, (a, b, qual, lvl))
+        self.assertGreater(mixed, 100)
+
+    def test_analyze_is_never_softer_on_random_probabilities(self):
+        """Випадкові ймовірності обох оцінок: тут є й ставки, і випадки, де без пріора заважає лише ринок чи вердикт."""
+        _, on, dq = self.build_pair()
+        ctx = self.ctx(on, dq, True)
+        rnd = random.Random(20261207)
+        quoted = [("U", 16.5, 2.0), ("U", 17.0, 2.0), ("H", 6.5, 2.0)]
+        base = core_match(ctx, FAV_B, "Nobody Anywhere", "Hard", DAY, False, "ok", "ok", None, quoted, 0.12, 1000.0, 0.0, 0.0)
+        bets_old = bets_new = 0
+        for i in range(1500):
+            def variant():
+                bets = []
+                p0 = rnd.uniform(0.45, 0.99)
+                for kind, key, _o in quoted:
+                    o, pp = round(rnd.uniform(1.3, 4.0), 2), 0.0 if key % 1 else rnd.uniform(0.0, 0.08)
+                    p = min(p0 + rnd.uniform(-0.05, 0.05), 1.0 - pp)
+                    pl = max(p - rnd.uniform(0.0, 0.1), 0.03)
+                    eff = o * 0.88
+                    bets.append({"kind": kind, "key": key, "odds": o, "p": p, "pl": pl, "pp": pp, "ppl": pp,
+                                 "be": (1.0 - pp * 0.88) / eff, "e": p * eff + pp * 0.88 - 1.0,
+                                 "el": pl * eff + pp * 0.88 - 1.0, "need": rnd.choice((None, rnd.uniform(1.1, 3.0)))})
+                lines = [(L, min(p0 + j / 100, 1.0), p0 - 0.05, rnd.choice((None, rnd.uniform(1.1, 3.0))))
+                         for j, L in enumerate(CORE_LINES)]
+                return bets, lines
+            bets, lines = variant()
+            old_bets, old_lines = variant()
+            old_bets = [dict(o, odds=b["odds"], e=o["p"] * b["odds"] * 0.88 + o["pp"] * 0.88 - 1.0,
+                             el=o["pl"] * b["odds"] * 0.88 + o["pp"] * 0.88 - 1.0) for b, o in zip(bets, old_bets)]
+            verdicts = ("КАНДИДАТ", "КАНДИДАТ", "КАНДИДАТ", "СЛАБКИЙ")
+            n = rnd.uniform(100.0, 5000.0)
+            none = {"excl": [], "neg": [], "data": []}
+            old = dict(base["no_prior"], **none, bets=old_bets, lines=old_lines, verdict=rnd.choice(verdicts),
+                       conf=rnd.choice(("висока", "середня", "низька")), mk=dict(base["no_prior"]["mk"], n=n, n_eff=n))
+            e = dict(base, **none, bets=bets, lines=lines, verdict=rnd.choice(verdicts), conf=old["conf"],
+                     D=dict(base["D"], n=rnd.choice((3, 5, 40))), F=dict(base["F"], n=50), no_prior=old,
+                     mk=dict(base["mk"], n=n, n_eff=rnd.uniform(50.0, n)))
+            plain = dict(e, **old, dog_prior=None, no_prior=None)
+            kw = {"odds_age_s": 60, "level": rnd.choice((15, 75)),
+                  "over": {16.5: round(rnd.uniform(1.2, 3.0), 2)} if i % 2 else None}
+            x, y = analyze_match(e, **kw), analyze_match(plain, **kw)
+            self.assert_not_softer(x, y, i)
+            bets_old += y["decision"] == "BET"
+            bets_new += x["decision"] == "BET"
+        self.assertGreater(bets_new, 20)
+        self.assertGreater(bets_old, bets_new)
+
+
+class UnusablePriorCommands(TmpCase):
+    """Модель без блоку пріора при увімкненому перемикачі: команди відмовляють і кажуть зробити build."""
+
+    def setUp(self):
+        super().setUp()
+        write_db(self.path("data"), make_rows(years=(2024,), n_players=40))
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(dist_mod, "DOG_PRIOR", False):
+            build(64.0, 0.75)
+        item = {"tour": "ITF Women", "tournament": "W15 Town0", "status": "scheduled", "homePlayer": FAV_A,
+                "awayPlayer": FAV_B, "startTime": future_iso()}
+        with open(self.path("schedule.json"), "w", encoding="utf-8") as f:
+            json.dump([item], f)
+
+    def test_commands_ask_for_build(self):
+        for argv in (("card", FAV_A, FAV_B), ("analyze", FAV_A, FAV_B), ("core",), ("research",), ("fill",)):
+            code, out, err = run_cli(*argv)
+            self.assertNotEqual(code, 0, argv)
+            self.assertIn("немає пріора", err, argv)
+            self.assertIn("build", err, argv)
+        self.assertFalse(os.path.exists(self.path("predictions.csv")))
+
+    def test_recheck_asks_for_build_before_any_request(self):
+        start = datetime.datetime.now(datetime.timezone.utc).timestamp() + 3600
+        with open(oddspapi.OP_WATCH_FILE, "w", encoding="utf-8") as f:
+            json.dump({"1": {"fid": 1, "start": start, "day": datetime.date.today().toordinal()}}, f)
+        with mock.patch.object(oddspapi, "_op_budget_today", lambda: 5):
+            code, _out, err = run_cli("recheck")
+        self.assertNotEqual(code, 0)
+        self.assertIn("немає пріора", err)
+        self.assertIn("build", err)
 
 
 class Resolve(ModelCase):

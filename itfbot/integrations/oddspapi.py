@@ -6,8 +6,8 @@ from .. import matchgate as _gate
 from .. import matchid as _matchid
 from ..config import CORE_LINES, DECISION_BOOK, DECISION_EXCLUDED_BOOKS, FAIR_PRICE_BOOK, HERE
 from ..core.distributions import _mkt_name
-from ..core.match import _core_index, core_ctx, core_match
-from ..core.state import _dstr
+from ..core.match import _core_index, core_ctx, core_match, item_stage
+from ..core.state import NoCore, _dstr, _me
 from ..scope import classify_draw
 from .telegram import _mark, tg_send
 from ..util import _surf_norm, atomic_write
@@ -733,7 +733,7 @@ def _start_ts(it):
 def _op_watch_item(g, it, h, w_, n1, n2, s1, s2, q, day, when, ev):
     f = g["fix"]
     return {"fid": f["id"], "p1": f["p1"], "p2": f["p2"], "fday": f["day"], "swap": bool(g.get("swap")),
-            "h": h, "w": w_, "n1": n1, "n2": n2, "s1": s1, "s2": s2, "q": bool(q), "surf": _surf_norm(it.get("surface")),
+            "h": h, "w": w_, "n1": n1, "n2": n2, "s1": s1, "s2": s2, "q": bool(q), "qk": item_stage(it)[1], "surf": _surf_norm(it.get("surface")),
             "day": day, "start": _start_ts(it) or f.get("ts"), "when": when, "t": str(it.get("tournament", "")), "score": round(ev["score"], 1),
             "best": bool(ev["best"]), "book": g.get("book", ""), "lines": {f"{k:g}": v for k, v in (g.get("all") or {}).items()},
             "checked": "" if g.get("skip") else datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "rechecked": ""}
@@ -784,7 +784,10 @@ def recheck_cmd(a):
     if budget < 1:
         print(f"OddsPapi: денний бюджет запитів вичерпано ({_op_usage(day=True)} сьогодні, {_op_usage()} з {OP_MONTH_CAP} за місяць).")
         return
-    ctx = core_ctx()
+    try:
+        ctx = core_ctx()
+    except NoCore as e:
+        sys.exit(f"{e} Запусти один раз: {_me()} build")
     _core_index(ctx)
     books, notes = decision_books(a.oddspapi_books)
     for n_ in notes:
@@ -808,7 +811,8 @@ def recheck_cmd(a):
         if g is None:
             continue
         ev = core_match(ctx, w["n1"], w["n2"], w["surf"], w["day"], w["q"], w["s1"], w["s2"], g["odds12"], g["quoted"],
-                        a.tax, a.bankroll, a.min_share, a.min_score, {"when": w["when"], "t": w["t"], "src": g["book"]})
+                        a.tax, a.bankroll, a.min_share, a.min_score, {"when": w["when"], "t": w["t"], "src": g["book"]},
+                        stage_known=w.get("qk", True))
         was = w.get("lines") or {}
         now_l = {f"{k:g}": v for k, v in (g.get("all") or {}).items()}
         moves = [f"<{L} {was[L]:.2f}→{now_l[L]:.2f}" for L in sorted(now_l, key=float) if L in was and abs(was[L] - now_l[L]) > 0.005]
