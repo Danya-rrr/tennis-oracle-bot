@@ -10,7 +10,7 @@ from itfbot.integrations.apify import _fill_pick, _fill_tier2, _sol_save_odds
 
 class ApifyBase(ModelCase):
     def setUp(self):
-        for f in glob.glob(self.path("data", "*_fs_*")) + glob.glob(self.path("data", "sol_raw_*")) + \
+        for f in glob.glob(self.path("data", "*_fs_*")) + glob.glob(self.path("data", "sol_*_*")) + \
                 [self.path("data", ".fs_seen"), self.path("data", ".sol_players.json"), self.path("odds_history.csv"),
                  self.path(".apify_token"), self.path("schedule.json")]:
             if os.path.exists(f):
@@ -67,6 +67,42 @@ class Fill(ApifyBase):
         with FakeNet(h):
             code, out, err = run_cli("fill", "Heddar H.", "--yes", "--no-build")
         self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(self.path("data", ".sol_players.json")))
+
+    def run_with_broken(self, status, target, error):
+        """fill --yes на заглушці, де крок після оплати падає. -> (код, помилки)."""
+        open(self.path(".apify_token"), "w").write("tok")
+        item = {"status": "finished", "format": "SINGLES", "sets": [[6, 1], [6, 2]], "winner": 1, "player1": "Heddar H.",
+                "player2": "Blinkova A.", "gender": "WOMEN", "tournament": "W15 Foo", "startTime": "2026-11-12T10:00:00",
+                "matchId": "sol2"}
+
+        def h(url, data, headers):
+            if "/runs" in url and data is not None:
+                return {"data": {"id": "r1", "status": status, "defaultDatasetId": "d1", "usageTotalUsd": 0.03}}
+            if "datasets/d1/items" in url:
+                return [item]
+            raise AssertionError(url)
+        with FakeNet(h), mock.patch.object(apify, target, mock.Mock(side_effect=error)):
+            code, _out, err = run_cli("fill", "Heddar H.", "--yes", "--no-build")
+        return code, err
+
+    def test_failure_after_paid_run_keeps_players_fresh_and_tells_how_to_import(self):
+        for target, error in (("_sol_save_odds", PermissionError("excel")),
+                              ("import_flashscore_cmd", SystemExit("model.json пошкоджено")),
+                              ("import_flashscore_cmd", OSError("disk"))):
+            self.setUp()
+            code, err = self.run_with_broken("SUCCEEDED", target, error)
+            self.assertNotEqual(code, 0, target)
+            self.assertIn("Heddar H.", json.load(open(self.path("data", ".sol_players.json"), encoding="utf-8")))
+            saved, = glob.glob(self.path("data", "sol_fs_*.json"))
+            self.assertIn(f"import-flashscore data/{os.path.basename(saved)}", err)
+            self.assertEqual(len(glob.glob(self.path("data", "sol_raw_*.json"))), 1)
+        code, _out, err = run_cli("import-flashscore", saved)               # збережений файл імпортується без оплати
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(glob.glob(self.path("data", "*_fs_*.csv"))), 1)
+
+    def test_failure_after_failed_run_does_not_mark_players(self):
+        self.assertNotEqual(self.run_with_broken("FAILED", "import_flashscore_cmd", OSError("disk"))[0], 0)
         self.assertFalse(os.path.exists(self.path("data", ".sol_players.json")))
 
     def test_fill_pick_orders_by_gap_and_skips_recent(self):

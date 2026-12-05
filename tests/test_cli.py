@@ -31,7 +31,7 @@ class Dispatcher(unittest.TestCase):
 
     def test_help_for_every_command(self):
         cmds = commands_from_help()
-        self.assertEqual(len(cmds), 26, cmds)
+        self.assertEqual(len(cmds), 28, cmds)
         for c in cmds:
             code, out, err = run_cli(c, "--help")
             self.assertEqual(code, 0, (c, err))
@@ -173,7 +173,7 @@ _PROCESS_START = __import__("time").time()
 class NoSideEffectsInRepo(unittest.TestCase):
     def test_tests_did_not_create_state_files_in_project_root(self):
         """Файл, що лежав у корені ще до запуску тестів (напр. справжній ключ власника), не є побічним ефектом: перевіряється лише створене/змінене під час прогону."""
-        for f in ("model.json", "positions.csv", "core_log.csv", "schedule.json", "live_log.csv", "picks_log.csv", "aliases.csv", "bets.csv",
+        for f in ("model.json", "positions.csv", "core_log.csv", "schedule.json", "research.csv", "research_add.csv", "live_log.csv", "picks_log.csv", "aliases.csv", "bets.csv",
                   ".apify_token", ".telegram_token", ".oddspapi_key", "data"):
             path = os.path.join(ROOT, f)
             self.assertFalse(os.path.exists(path) and os.path.getmtime(path) >= _PROCESS_START - 1, f"тест залишив {f} у корені проєкту")

@@ -1,8 +1,10 @@
-"""Щоденний запуск auto: результати -> огляд учорашніх прогнозів -> розклад (Apify або OddsPapi) -> прогнози."""
+"""Щоденний запуск auto: результати -> огляд учорашніх прогнозів -> розклад (Apify або OddsPapi) -> прогнози.
+З --research прогнози йдуть двома проходами: відбір пар -> добір даних про гравчинь -> звичайна оцінка."""
 import argparse, csv, datetime, glob, json, os, re, unicodedata
 
+from . import research as _research
 from .config import APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, FILL_STALE_DAYS, HERE
-from .core.state import NoCore
+from .core.state import NoCore, _me
 from .core_cmds import core_scan_cmd
 from .integrations.apify import (
     ITF_W, _apify_run, _apify_token, _fill_pick, apify_cap,
@@ -42,6 +44,7 @@ def _auto_run(a):
     cap = apify_cap(a.max_results)              # стеля одного запиту результатів/розкладу (T-002)
     pending_build = False
     notes = []
+    two_pass = getattr(a, "research", False)      # --research: добір за першим проходом (research.py)
     if not a.no_results:
         print(f"1/3 Результати ({', '.join(a.results_days)})...")
         try:
@@ -67,12 +70,15 @@ def _auto_run(a):
             except CitoError as e:
                 notes.append(f"⚠ Результаты Cito не получены ({str(e)[:150]}).")
                 print("   " + notes[-1])
-        if added and getattr(a, "fill_usd", 0) > 0:
+        if added and getattr(a, "fill_usd", 0) > 0 and not two_pass:
             pending_build = True
             print("2/3 Нові матчі є; модель перебудую один раз, після підтягування гравчинь.")
         elif added:
             print("2/3 Перебудова моделі (кілька хвилин)...")
-            build_or_skip(a)
+            if two_pass:                       # до першого проходу: відбір пар має йти по свіжій базі
+                _build_or_note(a, notes)
+            else:
+                build_or_skip(a)
         else:
             print("2/3 Нових матчів немає, модель не чіпаю.")
     if not a.no_results:                       # огляд — у запуску з результатами (вранці); вечірній --no-results його не повторює
@@ -101,9 +107,15 @@ def _auto_run(a):
         except SystemExit:
             notes.append("⚠ Подтягивание игроков пропущено: нет ключа Apify (.apify_token).")
             print("   " + notes[-1])
-    if getattr(a, "fill_usd", 0) and a.fill_usd > 0 and token:
+    fill_unknown = False                          # --research: добір упав, і скільки за нього списано, невідомо
+    if two_pass:
+        spent = _research_stage(a, sch, token, notes)
+        fill_unknown = spent is None
+        cost += spent or 0.0
+    elif getattr(a, "fill_usd", 0) and a.fill_usd > 0 and token:
+        stale = getattr(a, "fill_stale_days", None)
         names, est = _fill_pick(sch, a.fill_usd, min_share=getattr(a, "fill_min_share", None) or FILL_MIN_SHARE,
-                                stale_days=getattr(a, "fill_stale_days", FILL_STALE_DAYS))
+                                stale_days=FILL_STALE_DAYS if stale is None else stale)
         if names:
             print(f"+  Свіжі матчі гравчинь (пари з розривом, потім застарілі дані): {len(names)}, кошторис ≈ ${est:.2f}, "
                   f"стеля ${a.fill_usd:.2f}...")
@@ -127,7 +139,124 @@ def _auto_run(a):
         print("Модель зібрана старою версією: перебудовую з Core Engine (кілька хвилин)...")
         build(a.tendency_k, a.shift_scale)                # без Core Engine працювати неможливо
         core_scan_cmd(a)
-    print(f"\nВитрачено на Apify цього разу ≈ ${cost:.2f} (стеля запиту результатів/розкладу ${cap:.2f})")
+    if two_pass:
+        _remaining_gaps(a, sch)
+    if fill_unknown:
+        print(f"\nВитрати на Apify цього разу НЕВІДОМІ: ≈ ${cost:.2f} за результати й розклад плюс добір гравчинь, який міг "
+              f"списати до ${a.fill_usd:.2f}: перевір console.apify.com -> Runs (стеля запиту результатів/розкладу ${cap:.2f})")
+    else:
+        print(f"\nВитрачено на Apify цього разу ≈ ${cost:.2f} (стеля запиту результатів/розкладу ${cap:.2f})")
+
+
+# ---------- двопрохідний запуск (--research) ----------
+# Жоден крок добору не зупиняє щоденний запуск: прогнози й Telegram мають дійти. Тому тут перехоплюється і SystemExit.
+def _why(e: BaseException, limit: int | None = 150, *secrets: str) -> str:
+    """Причина відмови для notes; limit=None — повністю. redact до обрізання: обрізаний ключ не впізнати."""
+    return redact(e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}", *secrets)[:limit]
+
+
+def _note(notes: list[str], text: str) -> None:
+    notes.append(text)
+    print("   " + text)
+
+
+def _build_or_note(a: argparse.Namespace, notes: list[str]) -> None:
+    try:
+        build_or_skip(a)
+    except (Exception, SystemExit) as e:
+        _note(notes, f"⚠ Модель не перестроилась ({_why(e)}). Прогнозы — по прежней модели.")
+
+
+def _assess(a: argparse.Namespace, sch: list[dict]) -> "_research.Research":
+    return _research.assess_schedule(sch, min_share=a.min_share, min_score=a.min_score)
+
+
+def _first_pass(a: argparse.Namespace, sch: list[dict], notes: list[str]) -> "_research.Research | None":
+    """Прохід 1: відбір пар для добору, без журналів, Telegram і OddsPapi. None = не вдався."""
+    print("Прохід 1 з 2: відбір пар для добору даних (без журналів, Telegram і OddsPapi)...")
+    try:
+        try:
+            res = _assess(a, sch)
+        except NoCore:
+            print("Модель зібрана старою версією: перебудовую з Core Engine (кілька хвилин)...")
+            build(a.tendency_k, a.shift_scale)
+            res = _assess(a, sch)
+        print("\n".join(_research.report_lines(res)))
+    except (Exception, SystemExit) as e:
+        _note(notes, f"⚠ Первый проход не удался ({_why(e)}). Добора по нему нет, прогнозы — обычным проходом.")
+        return None
+    return res
+
+
+def _research_stage(a: argparse.Namespace, sch: list[dict], token: str | None, notes: list[str]) -> float | None:
+    """Прохід 1 і платний добір за ним (замість _fill_pick); з новими матчами — build.
+    -> витрачено на Apify, $; None — добір упав і витрати невідомі."""
+    if getattr(a, "fill_min_share", None) is not None or getattr(a, "fill_stale_days", None) is not None:
+        print("⚠ З --research параметри --fill-min-share і --fill-stale-days не діють: "
+              "кого добирати, вирішує прохід 1.")
+    res = _first_pass(a, sch, notes)
+    budget = getattr(a, "fill_usd", 0) or 0
+    if budget <= 0:
+        print("+  Без --fill-usd платного добору немає: лише два проходи і research.csv.")
+        return 0.0
+    if res is None or not token:                  # причину вже записано в notes
+        return 0.0
+    try:
+        names, est = _research.fill_list(res, budget)
+    except (Exception, SystemExit) as e:
+        _note(notes, f"⚠ Подтягивание игроков не запускалось: список не составлен ({_why(e)}).")
+        return 0.0
+    if not names:
+        print("+  Платно добирати нікого (немає пробілів, замалий бюджет або вже підтягнуто).")
+        return 0.0
+    return _research_fill(a, names, est, token, notes)
+
+
+def _research_fill(a: argparse.Namespace, names: list[str], est: float, token: str, notes: list[str]) -> float | None:
+    """Платний добір цих гравчинь і build, якщо з'явились матчі. -> витрачено, $; None — невідомо."""
+    shown = ", ".join(names[:12]) + (" …" if len(names) > 12 else "")
+    print(f"+  Добір за проходом 1: гравчинь {len(names)} ({shown}), кошторис ≈ ${est:.2f}, стеля ${a.fill_usd:.2f}...")
+    try:
+        added, usd = sol_fill(names, token, a.fill_usd, quiet=True)
+    except (Exception, SystemExit) as e:
+        # Звідси не видно, на якому кроці впало, тому завжди попереджаємо про можливу оплату. Причину не обрізаємо:
+        # у ній apify._AMBIGUOUS_RUN або команда import-flashscore для вже оплаченого файлу.
+        _note(notes, f"⚠ Подтягивание игроков не удалось. Платный запуск Apify мог состояться и деньги списаны "
+                     f"(до ${a.fill_usd:.2f}): проверь console.apify.com -> Runs, прежде чем запускать снова. "
+                     f"Прогнозы — по модели без этого добора. Причина: {_why(e, None, token)}")
+        return None
+    if added:
+        print("   Перебудова моделі після добору (кілька хвилин)...")
+        _build_or_note(a, notes)
+    else:
+        print("   Нових матчів добір не дав, модель не чіпаю.")
+    return usd
+
+
+def _remaining_gaps(a: argparse.Namespace, sch: list[dict]) -> None:
+    """Після проходу 2: у research.csv лишаються тільки незакриті пробіли; якщо вони є, один рядок у Telegram."""
+    sheet = os.path.basename(_research.RESEARCH_FILE)
+    try:
+        res = _assess(a, sch)
+        left = len(_research.sheet_rows(res))
+    except (Exception, SystemExit) as e:
+        print(f"⚠ {sheet} не обновлён: повторная оценка не удалась ({_why(e)}).")
+        return
+    written = True
+    try:
+        _research.write_sheet(res)
+    except Exception as e:                        # найчастіше OSError: файл відкритий в Excel
+        written = False
+        print(f"⚠ {sheet} не записан (открыт в Excel?): {_why(e)}. После закрытия: {_me()} research")
+    try:
+        _research.ensure_template()
+    except Exception as e:
+        print(f"⚠ Шаблон {os.path.basename(_research.ADD_TEMPLATE)} не создан: {_why(e)}")
+    if written:
+        print(f"Добір даних: гравчинь з незакритими пробілами: {left} ({sheet}).")
+    if left and getattr(a, "telegram", False):
+        tail = f"Список — в {sheet}." if written else f"{sheet} не обновлён (открыт в Excel?)."
+        tg_send(f"ITF bot: пробелы в данных остались у игроков: {left}. {tail}")
 
 
 def _review_yesterday(a, notes):

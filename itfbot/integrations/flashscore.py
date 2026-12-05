@@ -100,15 +100,23 @@ def _fuzzy_dup(by_sets, score, day, wn, ln, same):
     return any(abs(day - d) <= 3 and same(wn, w) and same(ln, l) for d, w, l in by_sets.get(key, ()))
 
 
-def import_flashscore_cmd(a):
-    path = a.file
+def _read_results(path: str) -> list[dict]:
     if not os.path.exists(path):
         sys.exit(f"Файлу {path} немає")
     if path.lower().endswith(".json"):
-        items = load_items(path)
-    else:
-        with open(path, newline="", encoding="utf-8") as f:
-            items = list(csv.DictReader(f))
+        return load_items(path)
+    with open(path, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def import_flashscore_cmd(a):
+    """a.file — JSON або CSV зі скрапера. Необов'язкові (research-add): a.items — уже готові матчі замість файлу,
+    a.tag — мітка в назві нового CSV ('fs' -> wta_matches_fs_<дата>.csv; має починатись з 'fs': так load_matches знає,
+    що дата точна); a.manual — імена вже строго зіставлені (тут не вгадуються), а раунд береться з roundCode."""
+    items = getattr(a, "items", None)
+    if items is None:
+        items = _read_results(a.file)
+    tag, manual = getattr(a, "tag", "fs"), getattr(a, "manual", False)
     os.makedirs(DATA_DIR, exist_ok=True)
     idxs, have_model = {}, os.path.exists(MODEL_FILE)
     if have_model:
@@ -165,8 +173,8 @@ def import_flashscore_cmd(a):
         wn, ln = (home, away) if win == "home" else (away, home)
         tour_s = (str(it.get("tour", "")) + " " + str(it.get("tournamentCategory", ""))).lower()
         key = "W" if "women" in tour_s or re.match(r"^\s*w\d", str(it.get("tournament", "")).lower()) else "M"
-        idx = idxs.get(key, {})
-        abbr = sum(1 for x in (wn, ln) if _fs_parse_name(x)[1])     # повні імена (Cito, OddsPapi) зіставляти не треба
+        idx = {} if manual else idxs.get(key, {})
+        abbr = 0 if manual else sum(1 for x in (wn, ln) if _fs_parse_name(x)[1])   # повні імена зіставляти не треба
         wn, r1 = _fs_resolve(wn, idx) if idx else (wn, False)
         ln, r2 = _fs_resolve(ln, idx) if idx else (ln, False)
         resolved += r1 + r2; total_names += abbr
@@ -180,7 +188,8 @@ def import_flashscore_cmd(a):
             st["вже є під іншим написанням імен"] += 1; continue
         sf = str(it.get("surface", "")).lower()
         surf = "Clay" if "clay" in sf else "Grass" if "grass" in sf else "Carpet" if "carpet" in sf else "Hard" if "hard" in sf else ""
-        out[key].append([d, it.get("tournament", ""), _fs_level(it), surf, wn, ln, score, 3, "", "", "Q" if _truthy(it.get("isQualification")) else "", mid])
+        rnd = it["roundCode"] if manual else "Q" if _truthy(it.get("isQualification")) else ""
+        out[key].append([d, it.get("tournament", ""), _fs_level(it), surf, wn, ln, score, 3, "", "", rnd, mid])
         st["додано"] += 1
         if mid:
             seen.add(mid)
@@ -192,7 +201,7 @@ def import_flashscore_cmd(a):
         pref = "wta" if key == "W" else "atp"
         n = 0
         while True:
-            fn = os.path.join(DATA_DIR, f"{pref}_matches_fs_{stamp}{'' if n == 0 else '_' + str(n)}.csv")
+            fn = os.path.join(DATA_DIR, f"{pref}_matches_{tag}_{stamp}{'' if n == 0 else '_' + str(n)}.csv")
             if not os.path.exists(fn):
                 try:
                     with atomic_new_csv(fn, header, len(rows)) as w:      # .part -> перевірка -> публікація без перезапису

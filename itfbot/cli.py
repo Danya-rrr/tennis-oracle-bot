@@ -5,11 +5,13 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   auto          - ЩОДЕННА КОМАНДА: результати -> огляд учорашніх прогнозів -> розклад -> прогнози на сьогодні/завтра:
                   імовірність «менше» 13.5–18.5 з поправкою (itfbot/calibration.py) і чесний кеф; --telegram надсилає все в чат.
                   Без коштів на Apify результати пропускаються, а розклад береться з OddsPapi (--schedule-source oddspapi — одразу)
+                  --research: два проходи з добором даних про гравчинь пар вище середнього (research.csv)
   pred-review   - огляд прогнозів (predictions.csv) проти факту: за день (учора) і накопичена калібровка
   core          - те саме по вже збереженому розкладу (schedule.json), без Apify; --odds файл.csv для кефів пачкою
   card          - картка одного матчу: профілі, PSR, оцінка по 10 категоріях, прогноз з поправкою; --quote — кефи кількох контор
   analyze       - заключення по матчу без ставок: ймовірності, ринок без маржі, EV з похибкою, мінімальний кеф, умови відмови
   recheck       - ще раз запитати кефи кандидатів, що стартують у найближчі години
+  research      - без мережі: пари вище середнього в розкладі й пробіли даних про гравчинь -> research.csv
 
 ЖУРНАЛИ:
   core-review   - журнал відбору core_log.csv проти факту (відібрані й відхилені)
@@ -22,6 +24,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   cito          - результати ITF Women з Cito API (безкоштовний ключ); auto робить це щодня, якщо є .cito_key
   fill          - свіжі матчі гравчинь-кандидаток (Apify, платно) разом з кефами на тотал; auto --fill-usd 1 робить це щодня
   import-flashscore - додати результати зі скрапера (з кваліфікацією) у базу
+  research-add  - додати в базу матчі, внесені вручну (CSV); після цього потрібен build
   find / alias  - знайти гравчиню за частиною імені / прив'язати написання з букмекера до імені в базі
   data-quality  - покриття бази за місяцями й оцінка історії гравчинь
 
@@ -62,6 +65,7 @@ from .journals.predictions import pred_review_cmd
 from .model import build
 from .players import alias_cmd
 from .preflight import preflight_cmd
+from .research import FRESH_DAYS, research_add_cmd, research_cmd
 
 
 # ---------- спільні групи аргументів ----------
@@ -109,12 +113,19 @@ def _add_auto(sub):
                    help="apify = повний розклад Flashscore ($0.004 за матч; якщо Apify недоступний, сам переходить на OddsPapi); "
                         "oddspapi = 1 безкоштовний запит, але не всі турніри")
     p.add_argument("--fill-usd", type=float, default=0.0, dest="fill_usd",
-                   help="підтягнути свіжі матчі гравчинь із пар з розривом, потім із застарілими даними, не більше стільки $ за запуск (напр. 1.0)")
-    p.add_argument("--fill-min-share", type=float, default=FILL_MIN_SHARE, dest="fill_min_share",
-                   help=f"підтягувати лише пари, де фаворитці очікувано не менше цієї частки геймів (за замовч. {FILL_MIN_SHARE})")
-    p.add_argument("--fill-stale-days", type=int, default=FILL_STALE_DAYS, dest="fill_stale_days",
-                   help=f"на залишок бюджету fill: гравчині, чий останній матч у базі старший за стільки днів або з < 10 матчами, "
-                        f"з пар, що можуть стати кандидатами (за замовч. {FILL_STALE_DAYS}; 0 = вимкнути)")
+                   help="підтягнути свіжі матчі гравчинь із пар з розривом, потім із застарілими даними, "
+                        "не більше стільки $ за запуск (напр. 1.0); з --research добираються пробіли пар з першого проходу")
+    p.add_argument("--fill-min-share", type=float, dest="fill_min_share",
+                   help="підтягувати лише пари, де фаворитці очікувано не менше цієї частки геймів "
+                        f"(за замовч. {FILL_MIN_SHARE}); з --research не діє")
+    p.add_argument("--fill-stale-days", type=int, dest="fill_stale_days",
+                   help="на залишок бюджету fill: гравчині, чий останній матч у базі старший за стільки днів "
+                        "або з < 10 матчами, з пар, що можуть стати кандидатами "
+                        f"(за замовч. {FILL_STALE_DAYS}; 0 = вимкнути); з --research не діє")
+    p.add_argument("--research", action="store_true",
+                   help="два проходи: відбір пар вище середнього -> добір даних про їхніх гравчинь "
+                        "(платно лише з --fill-usd) -> переоцінка; у журнали й Telegram іде тільки другий прохід, "
+                        "незакриті пробіли -> research.csv")
     _build_args(p)
     p.add_argument("--min-share", type=float, default=0.64, dest="min_share")
     p.add_argument("--min-score", type=float, default=CORE_MIN_SCORE, dest="min_score")
@@ -183,6 +194,17 @@ def _add_recheck(sub):
     _money_args(p)
     _threshold_args(p)
     p.add_argument("--telegram", action="store_true", help="надіслати знайдені ставки в Telegram")
+
+
+def _add_research(sub):
+    p = _command(sub, "research", research_cmd, help="пари вище середнього і пробіли даних про гравчинь (без мережі)")
+    p.add_argument("file", nargs="?", help="JSON розкладу; за замовчуванням schedule.json від останнього auto")
+    _threshold_args(p)
+    p.add_argument("--usd", type=float, default=1.0, help="бюджет для кошторису платного добору, $ (нічого не запускає)")
+    p.add_argument("--fresh-days", type=int, default=FRESH_DAYS, dest="fresh_days",
+                   help="не пропонувати гравчинь, яких підтягували за стільки днів")
+    p = _command(sub, "research-add", research_add_cmd, help="додати в базу матчі з ручного CSV")
+    p.add_argument("file", help="CSV: date,tournament,surface,winner,loser,score,round[,qual,new] (шаблон research_add.csv)")
 
 
 # ---------- журнали ----------
@@ -277,7 +299,8 @@ def _add_checks(sub):
 def build_parser():
     ap = argparse.ArgumentParser(description="ITF value bot (Core Engine)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for add in (_add_auto, _add_core, _add_card, _add_analyze, _add_recheck, _add_journals, _add_data, _add_checks):
+    for add in (_add_auto, _add_core, _add_card, _add_analyze, _add_recheck, _add_research, _add_journals, _add_data,
+                _add_checks):
         add(sub)
     return ap
 

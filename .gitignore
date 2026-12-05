@@ -24,6 +24,8 @@ __pycache__/
 /core_runs.csv
 /predictions.csv
 /positions.csv
+/research.csv
+/research_add*.csv
 /live_log.csv
 /picks_log.csv
 /odds_history.csv

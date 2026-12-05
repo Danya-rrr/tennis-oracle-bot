@@ -7,7 +7,7 @@ from ..core.match import _core_index, core_ctx, core_match, core_resolve_fs
 from ..core.state import NoCore, _me
 from .flashscore import import_flashscore_cmd
 from ..model import build_or_skip
-from ..util import _item_when, _surf_norm, _truthy, load_items, redact
+from ..util import _item_when, _surf_norm, _truthy, atomic_write, load_items, redact
 
 
 APIFY_BASE = os.environ.get("APIFY_BASE", "https://api.apify.com/v2").rstrip("/")
@@ -115,6 +115,19 @@ def _sol_cache():
         return {}
 
 
+def _sol_mark(names: list[str]) -> None:
+    """Запам'ятовує, коли цих гравчинь підтягнуто. Незаписаний кеш не зупиняє імпорт оплачених матчів."""
+    c = _sol_cache()
+    today = datetime.date.today().isoformat()
+    for nm in names:
+        c[nm] = today
+    try:
+        with atomic_write(SOL_CACHE, "w", encoding="utf-8") as f:
+            json.dump(c, f, ensure_ascii=False)
+    except OSError as e:
+        print(f"⚠ Кеш гравчинь не записано ({e}): наступний fill може запропонувати їх знову.")
+
+
 def _sol_to_fs(it):
     """Рядок актора -> формат імпорту з Flashscore (той самий, що в auto), щоб пройти те саме зіставлення імен і відсів дублів."""
     st = str(it.get("status") or "").lower()
@@ -179,20 +192,23 @@ def sol_fill(names, token, max_usd, years=None, quiet=False):
     with open(os.path.join(DATA_DIR, f"sol_raw_{stamp}.json"), "w", encoding="utf-8") as f:
         json.dump(items, f, ensure_ascii=False)
     conv = [x for x in (_sol_to_fs(it) for it in items) if x]
-    n_odds = _sol_save_odds(items)
     fn = os.path.join(DATA_DIR, f"sol_fs_{stamp}.json")
     with open(fn, "w", encoding="utf-8") as f:
         json.dump(conv, f, ensure_ascii=False)
-    print(f"   отримано матчів {len(items)}, витрачено ≈ ${usd:.2f}; кефів на тотал записано {n_odds} (odds_history.csv)"
-          + (f"; статус запуску {run.get('status')}" if run.get("status") != "SUCCEEDED" else ""))
-    added = (import_flashscore_cmd(argparse.Namespace(file=fn)) or 0) if conv else 0
-    if run.get("status") == "SUCCEEDED":     # збій/обрив запуску: гравчині не «свіжі», інакше _fill_pick пропустить їх на 21 день
-        c = _sol_cache()
-        today = datetime.date.today().isoformat()
-        for nm in names:
-            c[nm] = today
-        with open(SOL_CACHE, "w", encoding="utf-8") as f:
-            json.dump(c, f, ensure_ascii=False)
+    # Оплачені відповіді вже на диску: кеш пишеться тут, щоб збій далі не змусив платити за тих самих гравчинь удруге.
+    # Збій чи обрив запуску: гравчині не «свіжі», інакше _fill_pick пропустить їх на 21 день.
+    if run.get("status") == "SUCCEEDED":
+        _sol_mark(names)
+    try:
+        n_odds = _sol_save_odds(items)
+        status = f"; статус запуску {run.get('status')}" if run.get("status") != "SUCCEEDED" else ""
+        print(f"   отримано матчів {len(items)}, витрачено ≈ ${usd:.2f}; "
+              f"кефів на тотал записано {n_odds} (odds_history.csv){status}")
+        added = (import_flashscore_cmd(argparse.Namespace(file=fn)) or 0) if conv else 0
+    except (Exception, SystemExit) as e:
+        why = e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+        sys.exit(redact(f"Імпорт не вдався, вдруге не плати: {_me()} import-flashscore data/{os.path.basename(fn)} , "
+                        f"потім build. Причина: {why}. Витрачено ≈ ${usd:.2f}. Сира відповідь (з кефами): data/sol_raw_{stamp}.json", token))
     return added, usd
 
 
