@@ -12,7 +12,6 @@
 #   bash vps_bot.sh status                                             # останні запуски, прогнози, crontab
 #
 # Ключі (.apify_token, .telegram_token, .telegram_chat, .oddspapi_key, .cito_key) скрипт не читає й не переносить: їх кладеш руками (docs/DEPLOY.md, крок 3).
-# Блок cron контуру A (# >>> tracka) цей скрипт не чіпає; обидва працюють під тим самим замком /tmp/itf.lock.
 set -euo pipefail
 ROOT="${ITF_ROOT:-$HOME/itf_bot}"
 BK_DIR="$HOME/itf_bot_backups"
@@ -33,7 +32,7 @@ unpack_code() {
   chmod +x "$ROOT/tools/vps_bot.sh" 2>/dev/null || true
 }
 
-locked() {        # під замком cron (той самий, що в запусків auto і контуру A): не міняти код посеред запуску
+locked() {        # під замком cron (той самий, що в запусків auto): не міняти код посеред запуску
   exec 9>"$LOCK"
   flock -w 1800 9 || die "замок $LOCK зайнятий понад 30 хв (іде запуск?) — повтори пізніше"
   "$@"
@@ -120,7 +119,7 @@ CRON_TZ=Europe/Warsaw
   [ "$EVENING" = on ] && BLOCK="$BLOCK
 0 20  * * * $R $L $P auto --no-results --days tomorrow$S$FE$B --telegram >> auto.log 2>&1"
   BLOCK="$BLOCK
-0 6   * * 1 $R tar czf $BK_DIR/state_\$(date +\%F).tgz \$(ls predictions.csv core_log.csv core_runs.csv positions.csv aliases.csv identity_log.jsonl model.json 2>/dev/null) && find $BK_DIR -name 'state_*.tgz' -mtime +60 -delete
+0 6   * * 1 $R tar czf $BK_DIR/state_\$(date +\%F).tgz \$(ls predictions.csv core_log.csv core_runs.csv positions.csv aliases.csv match_xref.jsonl model.json 2>/dev/null) && find $BK_DIR -name 'state_*.tgz' -mtime +60 -delete
 5 6   * * 1 $R [ \$(stat -c\%s auto.log 2>/dev/null || echo 0) -gt 20000000 ] && mv -f auto.log auto.log.1
 # <<< itf-bot"
   printf '%s\n%s\n' "$BASE" "$BLOCK" | crontab -

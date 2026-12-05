@@ -22,14 +22,14 @@ def http_error(url, code, body=""):
 
 
 def account_body(used=0, limit=250, plan="free", active=True):
-    """Відповідь OddsPapi /v4/account у фактичній формі (B5): subscriptions[].is_active / request_limit / request_count."""
+    """Відповідь OddsPapi /v4/account у фактичній формі: subscriptions[].is_active / request_limit / request_count."""
     return {"subscriptions": [{"is_active": active, "request_limit": limit, "request_count": used, "plan": plan,
                                "bookmakers": {"superbet.pl": {"has_live_odds": False}, "pinnacle": {"has_live_odds": False}}}]}
 
 
 class FakeNet:
     """handler(url, data, headers) -> тіло (str/bytes/obj) або викидає виняток. Усі виклики лишаються в self.calls.
-    Безкоштовний OddsPapi /v4/account (звірка квоти перед платними запитами, B5.1) за замовчуванням відповідає щедрою квотою й пишеться
+    Безкоштовний OddsPapi /v4/account (звірка квоти перед платними запитами) за замовчуванням відповідає щедрою квотою й пишеться
     окремо в self.account_calls, щоб не змінювати підрахунок викликів у старих тестах. account=None: /v4/account іде в handler, як усе інше."""
 
     def __init__(self, handler, account=(0, 250)):

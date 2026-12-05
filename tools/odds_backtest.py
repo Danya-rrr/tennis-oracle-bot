@@ -28,7 +28,7 @@ from itfbot.analysis import analyze_match                                    # n
 
 BOOK_COL = {"Superbet.pl": "superbet.pl", "eFortuna.pl": "efortuna.pl", "Betclic.pl": "betclic.pl"}   # назви в odds_history -> USER_BOOKS
 BEST = "best"
-RULES = ("core", "analyze")      # core — рішення двигуна (core_match); analyze — офіційне рішення analyze/comp-decide (поправки, межа похибки, розрив з ринком)
+RULES = ("core", "analyze")      # core — рішення двигуна (core_match); analyze — офіційне рішення analyze (поправки, межа похибки, розрив з ринком)
 
 
 def level_of(tournament):

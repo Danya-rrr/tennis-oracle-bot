@@ -29,7 +29,7 @@ OP_TENNIS, OP_BOOKS, OP_MAX, OP_PAUSE = 12, DECISION_BOOK, 25, 1.2
 OP_HIST_PAUSE = 5.5              # ліміт частоти /v4/historical-odds: 5 с між запитами (документація)
 OP_REF_BOOKS = (FAIR_PRICE_BOOK,)    # справедлива ціна й CLV: пишеться в журнал кефів окремо, у відбір кандидатів і ціни ставки не входить
 OP_MONTH_CAP = 240           # ВНУТРІШНЯ безпечна стеля проєкту на місяць (безкоштовний ключ: 250); --oddspapi-month-cap. Діє разом із реальним лімітом провайдера
-# ---- Облік квоти (B5.1). Документація OddsPapi «Requests & Quota»: кожен виклик платного ендпоінта = 1 запит незалежно від відповіді;
+# ---- Облік квоти. Документація OddsPapi «Requests & Quota»: кожен виклик платного ендпоінта = 1 запит незалежно від відповіді;
 # /v4/historical-odds і /v4/account безкоштовні. Джерело істини — /v4/account (request_count, request_limit); локальний лічильник лише доповнює його.
 OP_FREE_PATHS = frozenset(("historical-odds", "account"))   # безкоштовність визначає шлях, а не прапорець виклику
 OP_LOCK_FILE = os.path.join(HERE, "oddspapi_usage.lock")   # блокування між процесами для читання-резерву-запису лічильника
@@ -132,7 +132,7 @@ def _safe_cap(s):
 
 def _op_account_fetch():
     """Безкоштовний /v4/account (у квоту не рахується). -> {limit, used, plan, live_odds_books, superbet_live}. Будь-яка неточність -> QuotaUnavailable.
-    Поля взято з фактичної відповіді (B5): subscriptions[].is_active, request_limit, request_count, plan, bookmakers.<slug>.has_live_odds."""
+    Поля взято з фактичної відповіді: subscriptions[].is_active, request_limit, request_count, plan, bookmakers.<slug>.has_live_odds."""
     import time as _t
     import urllib.parse as _up
     key = _op_key()
