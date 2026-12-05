@@ -306,7 +306,9 @@ def _evaluate(ctx: dict, p: Pair, prices: Prices, a: argparse.Namespace, meta: d
 
 def _api_prices(ctx: dict, p: Pair, prices: Prices, op: dict, a: argparse.Namespace) -> Prices:
     """Кефи з OddsPapi беремо лише для матчів, які вже пройшли відбір без кефів: так ощадимо запити."""
-    if not _is_sel(_evaluate(ctx, p, Prices(None, []), a)["verdict"]):
+    # рівень турніру той самий, що й у підсумковій оцінці: інакше на межі вердикту матч лишався б без кефів
+    meta = {"t": str(p.item.get("tournament", ""))}
+    if not _is_sel(_evaluate(ctx, p, Prices(None, []), a, meta)["verdict"]):
         return prices
     it = p.item
     match = _match_info([(p.n1, p.n2), (p.h, p.w)], str(it.get("tournament", "")), _truthy(it.get("isQualification")),

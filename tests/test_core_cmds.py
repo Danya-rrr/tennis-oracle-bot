@@ -266,6 +266,18 @@ class CoreScanOddsPapi(CoreBase):
         start = datetime.datetime.fromisoformat(self.starts[0]).replace(tzinfo=datetime.timezone.utc)
         self.assertEqual(w["start"], start.timestamp())
 
+    def test_preselection_for_paid_request_uses_tournament_level(self):
+        real, seen = core_cmds.core_match, []
+
+        def spy(*args, **kw):
+            seen.append(args[14] if len(args) > 14 else kw.get("meta"))   # 14 = meta
+            return real(*args, **kw)
+
+        with mock.patch.object(core_cmds, "core_match", spy):
+            self.scan(1)
+        self.assertEqual(len(seen), 2)                                                  # передвідбір і підсумкова оцінка
+        self.assertEqual([(m or {}).get("t") for m in seen], ["W15 Town0", "W15 Town0"])
+
     def test_exhausted_request_budget_marks_candidate_as_not_asked(self):
         out, odds_calls, watch = self.scan(2, "--oddspapi-max", "1")
         self.assertEqual(len(odds_calls), 1)                                           # другий кандидат платного запиту не отримує
