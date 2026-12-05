@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REVIEWED = {
     "itfbot/auto.py:_auto_run": "data/fs_raw_*.json — сирий JSON; schedule.json (atomic_write)",
     "itfbot/cli.py:<module>": "os.open(os.devnull) в обробнику BrokenPipe",
-    "itfbot/core_cmds.py:core_scan_cmd": "core_runs.csv у корені",
+    "itfbot/core_cmds.py:_append_run": "core_runs.csv у корені",
     "itfbot/data.py:download": "data/*.csv з архіву Sackmann (atomic_write)",
     "itfbot/integrations/apify.py:_actor_run": "data/.cp_last_run (номер запуску)",
     "itfbot/integrations/apify.py:_sol_save_odds": "odds_history.csv у корені",

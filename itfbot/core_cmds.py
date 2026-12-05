@@ -1,6 +1,7 @@
 """Команди Core Engine: card, core (відбір по розкладу)."""
-import csv, datetime, os, re, sys, time
+import argparse, csv, datetime, os, re, sys, time
 from collections import defaultdict
+from dataclasses import dataclass
 
 from .config import CORE_LINES, CORE_LOG, CORE_MIN_SCORE, CORE_RUNS, HERE, PRIO_DAYS, STALE_START_S
 from .core.match import (
@@ -170,167 +171,307 @@ def _resolve_sched(name, ctx):
     return nm, st
 
 
-def core_scan_cmd(a):
+@dataclass
+class Pair:
+    """Матч із розкладу після зіставлення імен з базою."""
+    item: dict
+    h: str                                                          # імена, як у розкладі
+    w: str
+    n1: str                                                         # імена в базі
+    n2: str
+    s1: str                                                         # статус зіставлення
+    s2: str
+    qual: bool
+    when: str
+    day: int
+    ts: float | None                                                # час старту (UTC), якщо відомий
+
+
+@dataclass
+class Prices:
+    """Кефи матчу: з файлу або OddsPapi. src: '' | 'budget' | '?' | контора."""
+    odds12: tuple | None
+    quoted: list
+    src: str = ""
+    api: dict | None = None                                         # відповідь OddsPapi, якщо запитували
+
+
+@dataclass
+class Scan:
+    stats: dict[str, int]
+    evs: list[dict]
+    watch: list
+
+
+def core_scan_cmd(a: argparse.Namespace) -> None:
     """Щоденний відбір: розклад -> усі матчі оцінені за методологією, кандидати з мінімальними кефами, все в журнал."""
     ctx = core_ctx()
-    C = ctx["C"]
-    items = getattr(a, "items", None)
-    if items is None:
-        path = getattr(a, "file", None) or os.path.join(HERE, "schedule.json")
-        if not os.path.exists(path):
-            sys.exit(f"Немає файлу розкладу {path}. Його створює команда auto; або дай свій JSON: {_me()} core файл.json")
-        items = load_items(path)
-    orows = []
-    if getattr(a, "odds", None):
-        if not os.path.exists(a.odds):
-            sys.exit(f"Файлу кефів {a.odds} немає")
-        with open(a.odds, newline="", encoding="utf-8") as f:
-            orows = list(csv.DictReader(f))
+    items = _load_schedule(a)
+    odds_rows = _load_odds_rows(a)
     _core_index(ctx)
-    tax, bankroll = a.tax, getattr(a, "bankroll", None)
-    min_share, min_score = a.min_share, getattr(a, "min_score", CORE_MIN_SCORE)
-    st, evs = defaultdict(int), []
-    op, watch_new = None, []
+    op = None
     if getattr(a, "oddspapi", False):
         days = [d for d in (_item_when(it)[1] for it in items) if d]
         op = oddspapi_prepare(min(days), max(days), a) if days else None
-    for it in items:
-        st["усього"] += 1
-        if _truthy(it.get("isDoubles")):
-            st["парні"] += 1
-            continue
-        if str(it.get("status", "")).lower() not in ("scheduled", "live", ""):
-            st["не майбутні"] += 1
-            continue
-        ts_ = _start_ts(it)
-        if str(it.get("status", "")).lower() == "live" or (ts_ is not None and ts_ < time.time() - STALE_START_S):
-            st["вже стартували або розклад застарів"] += 1           # відбір лише прематч; 12 год запасу, бо час старту на ITF оцінковий
-            continue
-        tour_s = (str(it.get("tour", "")) + " " + str(it.get("tournamentCategory", ""))).lower()
-        if not ("women" in tour_s or re.match(r"^\s*w\d", str(it.get("tournament", "")).lower())):
-            st["не жіночі"] += 1
-            continue
-        h, w_ = str(it.get("homePlayer", "")).strip(), str(it.get("awayPlayer", "")).strip()
-        if not h or not w_:
-            continue
-        n1, s1 = _resolve_sched(h, ctx)
-        n2, s2 = _resolve_sched(w_, ctx)
-        if n1 == n2:                         # два різні імені з розкладу зійшлись на одній гравчині бази: зіставлення хибне
-            n1, n2, s1, s2 = h, w_, "amb", "amb"
-        q = _truthy(it.get("isQualification")) or "qualif" in str(it.get("tournamentStage", "")).lower()
-        when, day, _wd = _item_when(it)
-        odds12, quoted = None, []
-        if orows:
-            r, swap = _odds_for(orows, _tokset(h) | _tokset(n1), _tokset(w_) | _tokset(n2))
-            if r:
-                o1, o2 = _fnum(r.get("odds1")), _fnum(r.get("odds2"))
-                odds12 = (o2, o1) if swap else (o1, o2)
-                for L in CORE_LINES:
-                    o = _fnum(r.get(f"u{L:g}"))
-                    if o:
-                        quoted.append(("U", L, o))
-        src, g = "", None
-        if op and not quoted:            # кефи з OddsPapi беремо лише для матчів, які вже пройшли відбір: так ощадимо запити
-            ev0 = core_match(ctx, n1, n2, _surf_norm(it.get("surface")), day, q, s1, s2, None, [], tax, bankroll, min_share, min_score)
-            if _is_sel(ev0["verdict"]):
-                g = oddspapi_quotes(op, day, _start_ts(it),
-                                    match=_match_info([(n1, n2), (h, w_)], str(it.get("tournament", "")), _truthy(it.get("isQualification")),
-                                                      (str(it.get("tournamentStage", "")), str(it.get("tournamentCategory", ""))), it.get("matchId"), _start_ts(it)))
-                if g and g.get("skip"):
-                    src = "budget"
-                elif g and (g["quoted"] or g["odds12"]):
-                    quoted, odds12, src = g["quoted"], odds12 or g["odds12"], g["book"]
-                elif g:
-                    src = "?"
-        ev = core_match(ctx, n1, n2, _surf_norm(it.get("surface")), day, q, s1, s2, odds12, quoted, tax, bankroll,
-                        min_share, min_score, {"when": when, "t": str(it.get("tournament", "")), "src": src, "ts": ts_})
-        if g and _is_sel(ev["verdict"]):
-            watch_new.append(_op_watch_item(g, it, h, w_, n1, n2, s1, s2, q, day, when, ev))
-        evs.append(ev)
-        st[ev["verdict"]] += 1
+    scan = _scan_items(ctx, items, odds_rows, op, a)
     today = datetime.date.today().toordinal()
-    print(f"Core Engine: розклад {dict(st)}")
-    _op_report(op)
-    for r_ in (op or {}).get("review", [])[:10]:
-        print("  ⚠ потребує ручної перевірки (кефів не взято, сигналу не буде): " + r_)
-    if watch_new:
-        _op_watch_save(watch_new)
+    _print_scan_head(scan, op)
+    if scan.watch:
+        _op_watch_save(scan.watch)
     _db_warn(ctx, today, scan=True)
-    order = lambda e: (0 if e["wd"] in PRIO_DAYS else 1, -e["score"])
-    top = sorted([e for e in evs if _is_sel(e["verdict"])], key=order)
+    top, weak, excluded = _split_verdicts(scan.evs)
+    _print_predictions(top, a.tax)
+    _print_doubles(top, a.tax)
+    _print_day_cap(top, getattr(a, "bankroll", None))
+    _print_cards(top, ctx["C"], getattr(a, "cards", 3))
+    _print_rejected(weak, excluded, getattr(a, "min_score", CORE_MIN_SCORE), getattr(a, "show_unknown", 10))
+    if not getattr(a, "no_log", False) and scan.evs:
+        _write_journals(scan)
+    print("Оцінка 0–100 показує відповідність гіпотезі, а не ймовірність. "
+          "Ставка має сенс, лише коли кеф контори після податку вищий за чесний.")
+    if getattr(a, "telegram", False):
+        ok, msg = tg_send_many(_tg_messages(scan.stats, top, len(weak), len(excluded), ctx, a.tax, today))
+        print(("✔ " if ok else "✘ ") + msg)
+
+
+def _load_schedule(a: argparse.Namespace) -> list[dict]:
+    """Матчі з a.items (auto) або з JSON-файлу розкладу."""
+    items = getattr(a, "items", None)
+    if items is not None:
+        return items
+    path = getattr(a, "file", None) or os.path.join(HERE, "schedule.json")
+    if not os.path.exists(path):
+        sys.exit(f"Немає файлу розкладу {path}. Його створює команда auto; або дай свій JSON: {_me()} core файл.json")
+    return load_items(path)
+
+
+def _load_odds_rows(a: argparse.Namespace) -> list[dict]:
+    if not getattr(a, "odds", None):
+        return []
+    if not os.path.exists(a.odds):
+        sys.exit(f"Файлу кефів {a.odds} немає")
+    with open(a.odds, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def _skip_reason(it: dict, ts: float | None) -> str | None:
+    """Назва лічильника, якщо матч із розкладу не оцінюється; None = оцінювати."""
+    status = str(it.get("status", "")).lower()
+    if status not in ("scheduled", "live", ""):
+        return "не майбутні"
+    if status == "live" or (ts is not None and ts < time.time() - STALE_START_S):
+        # відбір лише прематч; 12 год запасу, бо час старту на ITF оцінковий
+        return "вже стартували або розклад застарів"
+    tour = (str(it.get("tour", "")) + " " + str(it.get("tournamentCategory", ""))).lower()
+    if not ("women" in tour or re.match(r"^\s*w\d", str(it.get("tournament", "")).lower())):
+        return "не жіночі"
+    return None
+
+
+def _pair(ctx: dict, it: dict, ts: float | None) -> Pair | None:
+    """Імена з розкладу -> база; None, якщо якогось імені немає."""
+    h, w = str(it.get("homePlayer", "")).strip(), str(it.get("awayPlayer", "")).strip()
+    if not h or not w:
+        return None
+    n1, s1 = _resolve_sched(h, ctx)
+    n2, s2 = _resolve_sched(w, ctx)
+    if n1 == n2:                         # два різні імені з розкладу зійшлись на одній гравчині бази: зіставлення хибне
+        n1, n2, s1, s2 = h, w, "amb", "amb"
+    qual = _truthy(it.get("isQualification")) or "qualif" in str(it.get("tournamentStage", "")).lower()
+    when, day, _wd = _item_when(it)
+    return Pair(it, h, w, n1, n2, s1, s2, qual, when, day, ts)
+
+
+def _file_prices(p: Pair, odds_rows: list[dict]) -> Prices:
+    if not odds_rows:
+        return Prices(None, [])
+    r, swap = _odds_for(odds_rows, _tokset(p.h) | _tokset(p.n1), _tokset(p.w) | _tokset(p.n2))
+    if not r:
+        return Prices(None, [])
+    o1, o2 = _fnum(r.get("odds1")), _fnum(r.get("odds2"))
+    quoted = []
+    for L in CORE_LINES:
+        o = _fnum(r.get(f"u{L:g}"))
+        if o:
+            quoted.append(("U", L, o))
+    return Prices((o2, o1) if swap else (o1, o2), quoted)
+
+
+def _evaluate(ctx: dict, p: Pair, prices: Prices, a: argparse.Namespace, meta: dict | None = None) -> dict:
+    return core_match(ctx, p.n1, p.n2, _surf_norm(p.item.get("surface")), p.day, p.qual, p.s1, p.s2,
+                      prices.odds12, prices.quoted,
+                      a.tax, getattr(a, "bankroll", None), a.min_share, getattr(a, "min_score", CORE_MIN_SCORE), meta)
+
+
+def _api_prices(ctx: dict, p: Pair, prices: Prices, op: dict, a: argparse.Namespace) -> Prices:
+    """Кефи з OddsPapi беремо лише для матчів, які вже пройшли відбір без кефів: так ощадимо запити."""
+    if not _is_sel(_evaluate(ctx, p, Prices(None, []), a)["verdict"]):
+        return prices
+    it = p.item
+    match = _match_info([(p.n1, p.n2), (p.h, p.w)], str(it.get("tournament", "")), _truthy(it.get("isQualification")),
+                        (str(it.get("tournamentStage", "")), str(it.get("tournamentCategory", ""))),
+                        it.get("matchId"), _start_ts(it))
+    g = oddspapi_quotes(op, p.day, _start_ts(it), match=match)
+    if g and g.get("skip"):
+        return Prices(prices.odds12, prices.quoted, "budget", g)
+    if g and (g["quoted"] or g["odds12"]):
+        return Prices(prices.odds12 or g["odds12"], g["quoted"], g["book"], g)
+    return Prices(prices.odds12, prices.quoted, "?" if g else "", g)
+
+
+def _scan_items(ctx: dict, items: list[dict], odds_rows: list[dict], op: dict | None, a: argparse.Namespace) -> Scan:
+    scan = Scan(defaultdict(int), [], [])
+    for it in items:
+        scan.stats["усього"] += 1
+        if _truthy(it.get("isDoubles")):
+            scan.stats["парні"] += 1
+            continue
+        ts = _start_ts(it)
+        reason = _skip_reason(it, ts)
+        if reason:
+            scan.stats[reason] += 1
+            continue
+        p = _pair(ctx, it, ts)
+        if p is None:
+            continue
+        prices = _file_prices(p, odds_rows)
+        if op and not prices.quoted:
+            prices = _api_prices(ctx, p, prices, op, a)
+        meta = {"when": p.when, "t": str(it.get("tournament", "")), "src": prices.src, "ts": ts}
+        ev = _evaluate(ctx, p, prices, a, meta)
+        if prices.api and _is_sel(ev["verdict"]):
+            scan.watch.append(_op_watch_item(prices.api, it, p.h, p.w, p.n1, p.n2, p.s1, p.s2, p.qual,
+                                             p.day, p.when, ev))
+        scan.evs.append(ev)
+        scan.stats[ev["verdict"]] += 1
+    return scan
+
+
+def _split_verdicts(evs: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """(відібрані: спершу дні пріоритету, далі за оцінкою; не пройшли; виключені)."""
+    top = sorted([e for e in evs if _is_sel(e["verdict"])],
+                 key=lambda e: (0 if e["wd"] in PRIO_DAYS else 1, -e["score"]))
     weak = sorted([e for e in evs if e["verdict"] in ("СЛАБКИЙ", "НЕ ПРОЙШОВ")], key=lambda e: -e["score"])
-    out = [e for e in evs if e["verdict"] == "ВИКЛЮЧЕНО"]
+    return top, weak, [e for e in evs if e["verdict"] == "ВИКЛЮЧЕНО"]
+
+
+def _print_scan_head(scan: Scan, op: dict | None) -> None:
+    print(f"Core Engine: розклад {dict(scan.stats)}")
+    _op_report(op)
+    for r in (op or {}).get("review", [])[:10]:
+        print("  ⚠ потребує ручної перевірки (кефів не взято, сигналу не буде): " + r)
+
+
+def _print_predictions(top: list[dict], tax: float) -> None:
     print(f"\n=== ПРОГНОЗИ: {len(top)} матчів «сильна проти слабкої» (★ = день пріоритету Нд–Ср) ===")
-    print("    «16.5: меньше 61% от 1.92» — вероятность тотала меньше 16.5 (с поправкой по результатам 2026) и минимальный кэф конторы")
-    print(f"    (налог {tax:.0%} учтён); ★ = кэф 1.43–2.00; «больше» на истории не проверено; «ЛАЙВ» — «меньше» по счёту 1-го сета")
+    print("    «16.5: меньше 61% от 1.92» — вероятность тотала меньше 16.5 "
+          "(с поправкой по результатам 2026) и минимальный кэф конторы")
+    print(f"    (налог {tax:.0%} учтён); ★ = кэф 1.43–2.00; «больше» на истории не проверено; "
+          "«ЛАЙВ» — «меньше» по счёту 1-го сета")
     for i, e in enumerate(top, 1):
-        m = e["meta"]
-        star = "★" if e["wd"] in PRIO_DAYS else " "
-        print(f"{i:>2}. {star} {e['score']:>3.0f} | {m['when']} | {str(m['t'])[:24]}{' [КВАЛ]' if e['qual'] else ''} | {e['fav']} — {e['dog']}")
-        note = " | ⚠ суперниці немає в базі, перевір її на Flashscore" if e["D"]["n"] == 0 else ""
-        print(f"        ≈{e['share']:.0%} геймів у фаворитки, виграє ≈{min(e['mk']['pw'], 0.99):.0%}, у середньому {e['mk']['mean']:.1f} геймів"
-              f" | {_conf_txt(e['conf'])}{note}")
-        for ln in _cal.brief(e, tax) + full_short(e, tax):
-            print("        " + ln)
-        if m.get("src") == "?":
-            print("        кефи: у вибраних контор на цей матч немає ні тоталів геймів, ні кефа на перемогу")
-        elif m.get("src") == "budget":
-            print("        кефи: зараз не запитано (денний бюджет), recheck перевірить ближче до старту")
+        _print_prediction(i, e, tax)
     if not top:
         print("  (немає: сьогодні пар «сильна проти слабкої» з потрібним розривом база не бачить)")
+
+
+def _print_prediction(i: int, e: dict, tax: float) -> None:
+    m = e["meta"]
+    star = "★" if e["wd"] in PRIO_DAYS else " "
+    qual = " [КВАЛ]" if e["qual"] else ""
+    print(f"{i:>2}. {star} {e['score']:>3.0f} | {m['when']} | {str(m['t'])[:24]}{qual} | {e['fav']} — {e['dog']}")
+    note = " | ⚠ суперниці немає в базі, перевір її на Flashscore" if e["D"]["n"] == 0 else ""
+    print(f"        ≈{e['share']:.0%} геймів у фаворитки, виграє ≈{min(e['mk']['pw'], 0.99):.0%}, "
+          f"у середньому {e['mk']['mean']:.1f} геймів"
+          f" | {_conf_txt(e['conf'])}{note}")
+    for ln in _cal.brief(e, tax) + full_short(e, tax):
+        print("        " + ln)
+    if m.get("src") == "?":
+        print("        кефи: у вибраних контор на цей матч немає ні тоталів геймів, ні кефа на перемогу")
+    elif m.get("src") == "budget":
+        print("        кефи: зараз не запитано (денний бюджет), recheck перевірить ближче до старту")
+
+
+def _print_doubles(top: list[dict], tax: float) -> None:
     ds = _multis.doubles(top, tax, ok=lambda e: _mark(e, tax) != "⚪")
     if ds:
         print(f"\n=== ЕКСПРЕСИ: {len(ds)} (2 матчі; ноги лише з порад вище, мітка не ⚪) ===")
         for ln in _multis.text(ds, tax, lambda e: f"{e['meta']['when']} {e['fav']} — {e['dog']}"):
             print("  " + ln)
-    if bankroll:
-        byday = defaultdict(float)
-        for e in top:
-            if e["stake"]:
-                byday[e["day"]] += e["stake"]
-        for d_, s_ in sorted(byday.items()):
-            if s_ > DAY_CAP_PCT * bankroll:
-                print(f"  ⚠ Порад на {_dstr(d_)[:5]} набралось на {s_:.0f} zł ({s_ / bankroll:.1%} банку). Денна стеля {DAY_CAP_PCT:.0%} = {DAY_CAP_PCT * bankroll:.0f} zł: "
-                      f"бери найкращі або зменш кожну ставку в {s_ / (DAY_CAP_PCT * bankroll):.1f} раза.")
-    k = getattr(a, "cards", 3)
-    for e in top[:k]:
+
+
+def _print_day_cap(top: list[dict], bankroll: float | None) -> None:
+    """Попередження, якщо сума порад на день перевищує денну стелю."""
+    if not bankroll:
+        return
+    byday = defaultdict(float)
+    for e in top:
+        if e["stake"]:
+            byday[e["day"]] += e["stake"]
+    cap = DAY_CAP_PCT * bankroll
+    for day, total in sorted(byday.items()):
+        if total > cap:
+            print(f"  ⚠ Порад на {_dstr(day)[:5]} набралось на {total:.0f} zł ({total / bankroll:.1%} банку). "
+                  f"Денна стеля {DAY_CAP_PCT:.0%} = {cap:.0f} zł: "
+                  f"бери найкращі або зменш кожну ставку в {total / cap:.1f} раза.")
+
+
+def _print_cards(top: list[dict], C: object, count: int) -> None:
+    """Повні картки перших count матчів і приклад команди card для перевірки кефа."""
+    for e in top[:count]:
         core_print(e, C)
-    if top:
-        e = top[0]
-        print("\nЯк перевірити кеф: відкрий матч у букмекера і введи те, що бачиш, наприклад:")
-        print(f"  {_me()} card \"{e['n1']}\" \"{e['n2']}\"" + (f" --surface {e['surf']}" if e["surf"] else "") + (" --qual" if e["qual"] else "") +
-              " --odds1 1.55 --odds2 2.40 --lines \"15.5=2.11 14.5=1.90\" --bankroll 4500")
+    if not top:
+        return
+    e = top[0]
+    surf = f" --surface {e['surf']}" if e["surf"] else ""
+    qual = " --qual" if e["qual"] else ""
+    print("\nЯк перевірити кеф: відкрий матч у букмекера і введи те, що бачиш, наприклад:")
+    print(f"  {_me()} card \"{e['n1']}\" \"{e['n2']}\"{surf}{qual}"
+          " --odds1 1.55 --odds2 2.40 --lines \"15.5=2.11 14.5=1.90\" --bankroll 4500")
+
+
+def _print_rejected(weak: list[dict], excluded: list[dict], min_score: float, limit: int) -> None:
     if weak:
-        print(f"\n=== НЕ ПРОЙШЛИ ВІДБІР: {len(weak)} (усі збережено в журналі, щоб потім перевірити, чи фільтри не відсікають цінне) ===")
-        for e in weak[:getattr(a, "show_unknown", 10)]:
-            why = f"оцінка {e['score']:.0f} < {min_score:.0f}" if e["verdict"] == "СЛАБКИЙ" else f"розрив малий: ≈{e['share']:.0%} геймів"
+        print(f"\n=== НЕ ПРОЙШЛИ ВІДБІР: {len(weak)} "
+              "(усі збережено в журналі, щоб потім перевірити, чи фільтри не відсікають цінне) ===")
+        for e in weak[:limit]:
+            if e["verdict"] == "СЛАБКИЙ":
+                why = f"оцінка {e['score']:.0f} < {min_score:.0f}"
+            else:
+                why = f"розрив малий: ≈{e['share']:.0%} геймів"
             print(f"  {e['score']:>3.0f} | {e['meta']['when']} | {e['fav']} — {e['dog']} | {why}")
-    if out:
-        print(f"\n=== ВИКЛЮЧЕНІ: {len(out)} ===")
-        for e in out[:getattr(a, "show_unknown", 10)]:
+    if excluded:
+        print(f"\n=== ВИКЛЮЧЕНІ: {len(excluded)} ===")
+        for e in excluded[:limit]:
             print(f"  {e['meta']['when']} | {e['n1']} — {e['n2']} | " + "; ".join(_ftxt(fl) for fl in e["excl"]))
-    if not getattr(a, "no_log", False) and evs:
-        try:
-            core_log(evs)
-        except LockTimeout as e:                   # журнал довго тримає інша команда: прогнози все одно мають дійти в Telegram
-            print(f"⚠ {os.path.basename(CORE_LOG)} не записано: {e}")
-        new = not os.path.exists(CORE_RUNS)
-        with open(CORE_RUNS, "a", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            if new:
-                w.writerow(["run_ts", "found", "analyzed", "selected"])
-            w.writerow([datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), st["усього"], len(evs), sum(1 for e in evs if _is_sel(e["verdict"]))])
-        try:
-            n_new, n_upd = _pred.record(evs)
-        except LockTimeout as e:
-            n_new = n_upd = 0
-            print(f"⚠ {os.path.basename(_pred.PRED_LOG)} не записано: {e}")
-        print(f"\nУ журнал {os.path.basename(CORE_LOG)} записано {len(evs)} матчів (відібрані й відхилені); прогнози в "
-              f"{os.path.basename(_pred.PRED_LOG)}: нових {n_new}, оновлено {n_upd}. Після матчів: {_me()} pred-review")
-    print("Оцінка 0–100 показує відповідність гіпотезі, а не ймовірність. Ставка має сенс, лише коли кеф контори після податку вищий за чесний.")
-    if getattr(a, "telegram", False):
-        ok, msg = tg_send_many(_tg_messages(st, top, len(weak), len(out), ctx, tax, today))
-        print(("✔ " if ok else "✘ ") + msg)
+
+
+def _write_journals(scan: Scan) -> None:
+    """core_log.csv, core_runs.csv і predictions.csv. Зайнятий журнал не зупиняє відбір."""
+    try:
+        core_log(scan.evs)
+    # журнал довго тримає інша команда: прогнози все одно мають дійти в Telegram
+    except LockTimeout as e:
+        print(f"⚠ {os.path.basename(CORE_LOG)} не записано: {e}")
+    _append_run(scan.stats["усього"], scan.evs)
+    try:
+        n_new, n_upd = _pred.record(scan.evs)
+    except LockTimeout as e:
+        n_new = n_upd = 0
+        print(f"⚠ {os.path.basename(_pred.PRED_LOG)} не записано: {e}")
+    print(f"\nУ журнал {os.path.basename(CORE_LOG)} записано {len(scan.evs)} матчів "
+          "(відібрані й відхилені); прогнози в "
+          f"{os.path.basename(_pred.PRED_LOG)}: нових {n_new}, оновлено {n_upd}. Після матчів: {_me()} pred-review")
+
+
+def _append_run(found: int, evs: list[dict]) -> None:
+    """Рядок про запуск у core_runs.csv."""
+    new = not os.path.exists(CORE_RUNS)
+    with open(CORE_RUNS, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["run_ts", "found", "analyzed", "selected"])
+        selected = sum(1 for e in evs if _is_sel(e["verdict"]))
+        w.writerow([datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), found, len(evs), selected])
 
 
 def core_cmd(a):
