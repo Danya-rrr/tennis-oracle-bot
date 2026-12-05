@@ -1,5 +1,5 @@
 """Рівень турніру в моделі (T-026): розбір рівня, дві ознаки в core_x, передача з назви турніру, рівень у свіжих імпортах."""
-import unittest
+import random, unittest
 
 from helpers import FAV_A, FAV_B, ModelCase
 from itfbot.config import CF_NAMES
@@ -54,6 +54,24 @@ class Features(ModelCase):
         ab, ba = self.x(FAV_A, FAV_B, "W100 X"), self.x(FAV_B, FAV_A, "W100 X")
         for u, v in zip(ab, ba):
             self.assertAlmostEqual(u, -v, places=9)
+
+    def test_antisymmetric_in_qualifying_at_low_and_high_level(self):
+        from itfbot.core.state import core_x
+        C, elo, day = self.ctx["C"], self.ctx["elo"], self.ctx["day"] + 1
+        i_qual = CF_NAMES.index("PSR у кваліфікації")
+        rnd = random.Random(20261205)
+        names = sorted(C.prof)
+        pairs = [(FAV_A, FAV_B), (FAV_B, "Nobody Anywhere")] + [tuple(rnd.sample(names, 2)) for _ in range(100)]
+        for lvl, i_lvl in (("W15 X", CF_NAMES.index("PSR × W10–15")), ("W100 X", CF_NAMES.index("PSR × W50+"))):
+            for n, (a, b) in enumerate(pairs):
+                surf = ("Clay", "Hard", "Grass", "")[n % 4]
+                ab = core_x(C, elo, a, b, surf, day, True, None, lvl)[0]
+                ba = core_x(C, elo, b, a, surf, day, True, None, lvl)[0]
+                if n == 0:                          # ознаки квалифікації і рівня справді ненульові, інакше перевірка порожня
+                    self.assertNotEqual(ab[i_qual], 0.0, lvl)
+                    self.assertNotEqual(ab[i_lvl], 0.0, lvl)
+                for name, u, v in zip(CF_NAMES, ab, ba):
+                    self.assertAlmostEqual(u, -v, places=9, msg=f"{name}: {a} / {b}, {surf}, {lvl}")
 
     def test_core_match_takes_level_from_tournament_name(self):
         from itfbot.core.match import core_match

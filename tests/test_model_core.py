@@ -1,5 +1,5 @@
 """Інтеграція: build -> model.json -> core_ctx -> core_match (оцінка матчу) на синтетичній базі."""
-import contextlib, io, json, math, unittest
+import contextlib, io, json, math, random, unittest
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, make_rows, write_db
 from itfbot import model
@@ -182,6 +182,58 @@ class CoreMatch(ModelCase):
         h9 = self.ev(quoted=[("H", 9.5, 2.0)])["bets"][0]["p"]
         self.assertGreaterEqual(h6, hp)
         self.assertGreaterEqual(hp, h9)
+
+
+class ForcedLineModels(ModelCase):
+    """Зажим при примусово ввімкнених моделях ліній. Лише лінії .5: цілі лінії з моделями ліній чекають рішення власника."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.ctx = core_ctx()
+
+    def ev(self, lm, a=FAV_A, b=FAV_B, surf="Hard", day=DAY, **kw):
+        quoted = [("U", L, 2.0) for L in CORE_LINES]
+        return core_match(dict(self.ctx, lm=lm), a, b, surf, day, quoted=quoted, **kw)
+
+    def check(self, e, msg=""):
+        mk, ml = e["mk"]["pu"], e["ml"]["pu"]
+        for pu in (mk, ml):
+            ps = [pu[L] for L in CORE_LINES]
+            self.assertEqual(ps, sorted(ps), msg)
+        for L, p, pl, _ in e["lines"]:
+            self.assertTrue(0.0 <= ml[L] <= mk[L] <= 1.0, msg)
+            self.assertEqual((p, pl), (mk[L], ml[L]), msg)
+        for bet in e["bets"]:
+            self.assertEqual((bet["p"], bet["pl"]), (mk[bet["key"]], ml[bet["key"]]), msg)
+            self.assertLessEqual(bet["el"], bet["e"], msg)
+
+    def test_order_violating_coefficients_are_clamped(self):
+        # вільний член спадає з лінією (порушує порядок); від'ємний нахил за часткою геймів робить песимістичну вищою за основну
+        lm = {"b": {L: [2.0 - i, -1.0] + [0.0] * 6 for i, L in enumerate(CORE_LINES)}, "use": {L: True for L in CORE_LINES}}
+        e = self.ev(lm)
+        self.assertEqual(e["lm_used"], list(CORE_LINES))
+        self.check(e)
+        top = e["mk"]["pu"][CORE_LINES[0]]
+        self.assertEqual(set(e["mk"]["pu"].values()), {top})            # зажим порядку ліній спрацював
+        self.assertEqual(set(e["ml"]["pu"].values()), {top})            # зажим песимістичної спрацював
+
+    def test_random_coefficients_keep_order_and_pessimistic_bound(self):
+        rnd = random.Random(20261205)
+        names = sorted(self.ctx["C"].prof)
+        applied = 0
+        for i in range(400):
+            use = {L: rnd.random() < 0.7 for L in CORE_LINES}
+            use[rnd.choice(CORE_LINES)] = True
+            lm = {"b": {L: [rnd.gauss(0.0, 2.0) for _ in range(8)] for L in CORE_LINES}, "use": use}
+            a, b = (FAV_A, FAV_B) if i % 4 == 0 else rnd.sample(names, 2)
+            surf, qual = rnd.choice(("Clay", "Hard", "Grass")), rnd.random() < 0.5
+            e = self.ev(lm, a, b, surf, qual=qual)
+            if e["lm_used"]:                        # моделі ліній діють лише за достатнього розриву і відомої фаворитки
+                applied += 1
+                self.assertEqual(e["lm_used"], [L for L in CORE_LINES if use[L]])
+                self.check(e, f"ітерація {i}: {a} / {b}, {surf}, qual={qual}")
+        self.assertGreater(applied, 100)
 
 
 class Resolve(ModelCase):
