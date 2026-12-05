@@ -228,23 +228,13 @@ def _truthy(x):
 
 
 # літери, які NFKD не розкладає: без заміни вони випадають з імені ('Sørensen' -> 'srensen'). Ключі — малі літери, після lower().
-# Для matchid і predictions. _FOLD нижче (norm_name -> реєстр гравчинь identity) вужча й навмисно окрема: її вихід може бути в ключах.
+# Для matchid і predictions.
 _LATIN = str.maketrans({"ø": "o", "đ": "d", "ð": "d", "æ": "ae", "œ": "oe", "ß": "ss", "þ": "th", "ı": "i", "ħ": "h", "ł": "l"})
 
 
 def _ascii(s):
     import unicodedata
     return "".join(c for c in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(c)).replace("ł", "l").replace("Ł", "L")
-
-
-def _fs_when(it):
-    """Час початку за Варшавою (UTC+1 взимку, +2 влітку — беремо локальний час комп'ютера)."""
-    stt = str(it.get("startTime") or "")
-    try:
-        dt = datetime.datetime.strptime(stt[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).astimezone()
-        return dt.strftime("%a %d.%m %H:%M")
-    except ValueError:
-        return str(it.get("date") or "")
 
 
 def _days(d):
@@ -333,13 +323,3 @@ def _fnum(x):
         return v if v > 1.0 else None
     except (TypeError, ValueError):
         return None
-
-
-_FOLD = str.maketrans({"ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ø": "o", "Ø": "O", "ß": "ss", "ı": "i"})     # літери, які NFKD не розкладає
-
-
-def norm_name(s):
-    """Ім'я без діакритики, регістру й розділових знаків: 'Zoë Ż-Kowalska' -> 'zoe z kowalska'."""
-    t = unicodedata.normalize("NFKD", (s or "").translate(_FOLD))
-    t = "".join(c for c in t if not unicodedata.combining(c)).lower()
-    return " ".join(re.sub(r"[^a-z0-9а-яіїєґ ]+", " ", t).split())

@@ -1,13 +1,9 @@
-"""Data-Aware Decision Engine: стани покриття, оцінка історії гравчині, правила статусів, інтеграція в analyze/comp-decide/report, відсутність витоку."""
+"""Data-Aware Decision Engine: стани покриття, оцінка історії гравчині, правила статусів, інтеграція в analyze, відсутність витоку."""
 import calendar, copy, json, os, time, unittest
 from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, future_iso, make_rows, run_cli, write_db
-from itfbot import competition as C
-from itfbot import oddsbook as O
 from itfbot import dataquality as DQ
-from itfbot import dq_walkforward as DW
-from itfbot import walkforward
 from itfbot.analysis import analyze_match, render
 from itfbot.core.match import _core_index, core_ctx, core_match
 from itfbot.data import load_matches
@@ -270,84 +266,6 @@ class AnalyzeIntegration(ModelCase):
         self.assertIn("ДАНІ:", out)
         code, out, _ = run_cli("analyze", FAV_A, FAV_B, "--lines", "17.5=2.0", "--odds-age-min", "1", "--level", "25", "--json")
         self.assertIn("data_quality", json.loads(out))
-
-
-class CompetitionIntegration(ModelCase):
-    def setUp(self):
-        if os.path.exists(C.COMP_LOG):
-            os.remove(C.COMP_LOG)
-
-    def test_comp_decide_records_status_and_reasons_separately_from_probability(self):
-        run_cli("comp-start", "--bankroll", "1000")
-        start_iso = future_iso()
-        t, st = time.time(), calendar.timegm(time.strptime(start_iso, "%Y-%m-%dT%H:%M:%S"))
-        for line, odds in (("17.5", 2.0), ("18.5", 9.0)):
-            O.add_obs(FAV_A, FAV_B, start_iso[:10], "superbet.pl", "U", line, "under", odds, t - 60, st, "oddspapi", now=t - 59)           # кеф Superbet у книзі
-        code, out, err = run_cli("comp-decide", "--draw", "main", FAV_A, FAV_B, "--surface", "Hard", "--lines", "17.5=2.0 18.5=9.0", "--odds-age-min", "1", "--start", start_iso, "--level", "25")
-        self.assertEqual(code, 0, err)
-        preds = [r["data"] for r in C.read_ledger(C.COMP_LOG) if r["type"] == "pred"]
-        self.assertEqual(len(preds), 2)
-        for p in preds:
-            self.assertIn(p["data_status"], (DQ.ELIGIBLE, DQ.CAUTION, DQ.INSUFFICIENT))
-            self.assertEqual(p["data_rules"], DQ.RULES_VERSION)
-            self.assertIsInstance(p["data_reasons"], list)
-            self.assertIn("p_win", p)
-            self.assertIn("ev", p)
-            if p["data_status"] == DQ.INSUFFICIENT:
-                self.assertEqual(p["stake"], 0.0)
-        code, out, _ = run_cli("comp-report")
-        self.assertIn("Якість даних", out)
-
-    def test_old_ledger_records_without_status_still_report(self):
-        C.append_record("start", {"name": "t", "initial_bankroll": 1000.0, "book": "PZBuk", "tax": 0.12, "push_refund": "after_tax", "from": "", "to": ""})
-        C.record_prediction("m", "Ann A", "Bea B", "2030-03-17", 4_000_000_000.0, [{"kind": "U", "key": "16.5", "odds": 2.0, "p_win": 0.6, "p_push": 0.0, "ev": 0.1,
-                                                                             "ev_low": 0.0, "stake": 0.0, "odds_source": "book"}], "Ann A", 25, now=1.0)
-        txt = C.render_report(C.read_ledger())
-        self.assertIn("не записано (старий журнал)", txt)
-
-    def test_report_has_data_quality_section(self):
-        code, out, err = run_cli("report")
-        self.assertEqual(code, 0, err)
-        self.assertIn("7. ЯКІСТЬ ДАНИХ ДЛЯ РІШЕНЬ", out)
-
-
-class WalkForwardNoLeak(TmpCase):
-    def test_statuses_of_rows_do_not_depend_on_later_matches_and_blocked_share_is_valid(self):
-        write_db(self.path("data"), make_rows((2022, 2023, 2024, 2025)))
-        import itfbot.data as dm
-        with mock.patch.object(dm, "DATA_DIR", self.path("data")):
-            matches = load_matches(identity=False)
-        folds = [(20250101, 20250701)]
-
-        def go(ms):
-            ms = copy.deepcopy(ms)
-            col = walkforward.collect(ms, [], True)
-            return DW.annotate(ms, walkforward.run_walkforward(col, folds))
-        base = go(matches)
-        changed = copy.deepcopy(matches)
-        for m in changed:
-            if m["date"] >= 20250701:
-                m["w"], m["l"] = m["l"], m["w"]
-                m["rd"] = "Q1"
-        alt = go(changed)
-        self.assertGreater(len(base), 300)
-        self.assertEqual(len(base), len(alt))
-        for a, b in zip(base, alt):
-            self.assertEqual({k: v["status"] for k, v in a["dq"].items()}, {k: v["status"] for k, v in b["dq"].items()})
-            self.assertEqual(a["dq_dog"], b["dq_dog"])
-        t = DW.variant_table(base)
-        self.assertEqual(t["production"]["kept_share"], 1.0)
-        for v in ("base", "base_eligible", "strict", "soft"):
-            if not t[v].get("skipped"):
-                self.assertLessEqual(t[v]["n"], t["production"]["n"])
-        self.assertLessEqual(t["strict"]["n"], t["base_eligible"]["n"] if not t["strict"].get("skipped") else 10 ** 9)
-
-    def test_allowed_is_monotone(self):
-        r = {"dq": {rs: {"status": DQ.CAUTION} for rs in DQ.RULESETS}}
-        self.assertTrue(DW.allowed(r, "production") and DW.allowed(r, "base") and DW.allowed(r, "soft"))
-        self.assertFalse(DW.allowed(r, "base_eligible") or DW.allowed(r, "strict"))
-        r["dq"]["base"]["status"] = DQ.INSUFFICIENT
-        self.assertFalse(DW.allowed(r, "base"))
 
 
 if __name__ == "__main__":

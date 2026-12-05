@@ -12,7 +12,7 @@ from .integrations.cito import CitoError, cito_daily
 from .integrations.flashscore import import_flashscore_cmd
 from .integrations.telegram import tg_send
 from .journals import predictions as _pred
-from .model import ModelFrozen, build, build_or_skip
+from .model import build, build_or_skip
 from .util import atomic_write, journal_lock, redact
 
 
@@ -125,10 +125,7 @@ def _auto_run(a):
         core_scan_cmd(a)
     except NoCore:
         print("Модель зібрана старою версією: перебудовую з Core Engine (кілька хвилин)...")
-        try:
-            build(a.tendency_k, a.shift_scale)            # без Core працювати неможливо: заморожування -> зупинка (§3.6, п. 5)
-        except ModelFrozen as e:
-            raise SystemExit(f"{e}. Без Core Engine робота неможлива")
+        build(a.tendency_k, a.shift_scale)                # без Core Engine працювати неможливо
         core_scan_cmd(a)
     print(f"\nВитрачено на Apify цього разу ≈ ${cost:.2f} (стеля запиту результатів/розкладу ${cap:.2f})")
 

@@ -5,63 +5,30 @@ from collections import defaultdict
 from .config import DQ_FILE, MODEL_FILE, TENDENCY_K
 from .core.distributions import CoreCollector, core_finish
 from .core.state import _dstr
+from .cutoff import until_filter
 from .data import load_matches
 from .dataquality import build_block as build_dq_block
-from .dominance import DOM_NAMES, DomCollector, _pu_from_dist, _state_label
+from .dominance import DOM_NAMES, DomCollector, _state_label
 from .ratings import Elo, Totals, walk
 from .util import atomic_write
 
 
-class ModelIntegrityError(Exception):
-    """Файл моделі чи dq відсутній, пошкоджений або не збігається з очікуваним SHA (контур A: відмова до розбору)."""
-
-
-class ModelFrozen(Exception):
-    """Перебудова робочої моделі заборонена: заморожування ON або його стан INCONSISTENT (план §3.2, §3.6)."""
-
-    def __init__(self, st):
-        self.status, self.reasons = st["status"], st["reasons"]
-        super().__init__(f"model.json заморожено (стан {st['status']})" + (": " + "; ".join(st["reasons"]) if st["reasons"] else "")
-                         + ("" if st["status"] == "ON" else ". Перевірка: model-freeze / model-verify"))
-
-
-def _freeze_state():
-    from .expguard import freeze_state            # пізній імпорт: expguard не імпортує model, циклу немає
-    return freeze_state()
-
-
 def build_or_skip(a, out=print):
-    """Точки виклику build у auto/apify (план §3.6): --no-build -> пропуск; заморожування ON -> «пропущено» і робота далі;
-    INCONSISTENT -> зупинка (стан заморожування невідомий). -> True, якщо модель перебудовано."""
+    """Перебудова після нових результатів (auto, cito, fill), якщо не задано --no-build. -> True, якщо перебудовано."""
     if getattr(a, "no_build", False):
         out("   --no-build: модель не перебудовую")
         return False
-    try:
-        build(a.tendency_k, a.shift_scale)
-        return True
-    except ModelFrozen as e:
-        if e.status == "ON":
-            out("   Модель заморожено (model-freeze): перебудову пропущено")
-            return False
-        raise SystemExit(str(e))
+    build(a.tendency_k, a.shift_scale)
+    return True
 
 
-def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None, data_dir=None, identity=True):
-    """Збірка model.json і dq.json. Без нових аргументів — рівно як до контуру A (ті самі файли, ті самі рядки).
-    Контур A (план §3.3, §3.4): model_path/dq_path — куди писати (версії реєстру; MODEL_FILE не чіпається); data_dir — тека
-    знімка даних (RA11); until — ретроспективна відсічка 'РРРР-ММ-ДД' (класи L §3.3, турнір цілком, строго L < until);
-    identity — як у load_matches. -> статистика відсічки (для реєстру) або None без until.
-    Ціль — робоча модель (model_path і dq_path не задано): при заморожуванні ON або INCONSISTENT — ModelFrozen ДО читання даних."""
-    if model_path is None and dq_path is None:
-        fs = _freeze_state()
-        if fs["status"] != "OFF":
-            raise ModelFrozen(fs)
+def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
+    """Збірка model.json і dq.json з data/. model_path/dq_path — куди писати замість робочих файлів; until ('РРРР-ММ-ДД') —
+    відсічка без витоку (cutoff.py) для бектесту на реальних кефах."""
     wo = []
-    matches = load_matches(wo_out=wo, identity=identity, data_dir=data_dir)
-    cut = None
+    matches = load_matches(wo_out=wo)
     if until is not None:
-        from .k4match import until_filter
-        cut = until_filter(until, data_dir=data_dir)
+        cut = until_filter(until)
         matches = [m for m in matches if cut["keep"](m)]
         wo[:] = [x for x in wo if cut["keep_wo"](x)]
     if not matches:
@@ -120,13 +87,8 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None, da
     n_tot = sum(1 for m in matches if m["total"] is not None and not m["ret"])
     print(f"Матчів: {len(matches)} (з повним рахунком для тоталів: {n_tot}) | гравців: {len(elo.r)}")
     print("Модель збережена:", mp)
-    if cut is None:
-        return None
-    return {"until": until, "rows": cut["rows"], "matches_used": len(matches), "wo_used": len(wo),
-            "db_end": max(m["date"] for m in matches)}
 
 
-_DEB = {}
 _CORE_RAW = None             # блок Core Engine з model.json (заповнює load_model)
 _DQ_RAW = None               # блок якості даних (покриття бази, історії гравчинь); None у старих model.json
 DEB_EXP, DEB_NEW = 30, 2     # "досвідчена" = від 30 матчів у базі; "новачка" = не більше 2
@@ -154,98 +116,30 @@ def _deb_table(matches):
             "wr": {p: round(w[p] / n[p], 3) for p in n if n[p] >= DEB_EXP}}
 
 
-def _deb_lookup(tour, known, new_n):
-    """(розподіл геймів, скільки матчів у вибірці, як часто досвідчена вигравала) або None."""
-    wr = (_DEB.get("wr") or {}).get(known)
-    if wr is None:
-        return None
-    key = f"{tour}|{_deb_band(wr)}|{0 if new_n == 0 else 1}"
-    h = (_DEB.get("hist") or {}).get(key)
-    if not h or sum(h.values()) < 150:
-        return None
-    z = sum(h.values())
-    ww = _DEB["wins"][key]
-    return {int(t): c / z for t, c in h.items()}, z, ww[0] / ww[1], wr
-
-
-def _pick_line(d, target=0.62):
-    """Найнижча лінія, де Under заходить не рідше target."""
-    for L in (13.5, 14.5, 15.5, 16.5, 17.5, 18.5, 19.5, 20.5, 21.5):
-        if _pu_from_dist(d, L) >= target:
-            return L
-    return None
-
-
-def _read_dq(path=None, strict=False):
-    """Без аргументів — як до контуру A (відсутній чи пошкоджений dq.json -> None). strict=True (версії реєстру,
-    заморожування; N12) — відмова ModelIntegrityError замість мовчазного None."""
-    p = path or DQ_FILE
+def _read_dq():
+    """Відсутній чи пошкоджений dq.json -> None: прогноз працює й без оцінки якості даних."""
     try:
-        with open(p) as f:
+        with open(DQ_FILE) as f:
             return json.load(f)
-    except (OSError, ValueError) as e:
-        if strict:
-            raise ModelIntegrityError(f"{os.path.basename(p)}: файл якості даних відсутній або пошкоджений ({e.__class__.__name__})")
+    except (OSError, ValueError):
         return None
 
 
-def read_model(model_path, dq_path, expect=None):
-    """Контур A: обидва файли читаються як байти ОДИН раз; SHA рахується з тих самих байтів і (якщо expect = {model_sha256,
-    dq_sha256}) звіряється ДО розбору JSON. Відсутній, пошкоджений або інший файл — ModelIntegrityError. Глобальний стан
-    модуля не змінюється (основна модель і тінь M0 в одному процесі не заважають одна одній).
-    -> {"model": dict, "dq": dict, "model_sha256", "dq_sha256"}."""
-    import hashlib
-    out = {}
-    for key, p in (("model", model_path), ("dq", dq_path)):
-        try:
-            with open(p, "rb") as f:
-                b = f.read()
-        except OSError as e:
-            raise ModelIntegrityError(f"{key}: файл {os.path.basename(str(p))} недоступний ({e.__class__.__name__})")
-        sha = hashlib.sha256(b).hexdigest()
-        if expect is not None and expect.get(f"{key}_sha256") != sha:
-            raise ModelIntegrityError(f"{key}: SHA-256 {sha[:16]}… не збігається з очікуваним {str(expect.get(f'{key}_sha256'))[:16]}…; розбір не виконано")
-        try:
-            out[key] = json.loads(b.decode("utf-8"))
-        except ValueError:
-            raise ModelIntegrityError(f"{key}: файл {os.path.basename(str(p))} пошкоджено (не JSON)")
-        out[f"{key}_sha256"] = sha
-    if not isinstance(out["model"], dict) or not all(k in out["model"] for k in ("elo", "totals")):
-        raise ModelIntegrityError("model: файл не від цієї версії бота (немає elo/totals)")
-    return out
+def read_model(model_path):
+    """-> (elo, totals, pt, увесь розібраний словник). Глобальний стан модуля не змінюється."""
+    with open(model_path) as f:
+        d = json.load(f)
+    return Elo.load(d["elo"]), Totals.load(d["totals"]), d.get("pt", {}), d
 
 
-def load_model(path=None, dq_path=None, expect=None):
-    """Без аргументів — як до контуру A (model.json, dq.json; dq необов'язковий). З явними шляхами (версії реєстру) —
-    перевірене завантаження read_model: обидва файли обов'язкові, SHA до розбору."""
-    global _DEB, _CORE_RAW, _DQ_RAW
-    if path is not None or dq_path is not None or expect is not None:
-        r = read_model(path or MODEL_FILE, dq_path or DQ_FILE, expect)
-        d = r["model"]
-        try:
-            elo, tot, pt = Elo.load(d["elo"]), Totals.load(d["totals"]), d.get("pt", {})
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise ModelIntegrityError("model: структура не від цієї версії бота")
-        _DEB, _CORE_RAW, _DQ_RAW = d.get("deb") or {}, d.get("core"), r["dq"]
-        return elo, tot, pt
-    fs = _freeze_state()
-    if fs["status"] == "INCONSISTENT":
-        sys.exit("Стан заморожування моделі невідомий (INCONSISTENT): " + "; ".join(fs["reasons"]) + ". Робота зупинена")
-    if fs["status"] == "ON":                      # обидва файли — байтами, SHA з model_freeze.json/реєстру ДО розбору
-        fz = fs["freeze"]
-        try:
-            return load_model(MODEL_FILE, DQ_FILE, {"model_sha256": fz["model_sha256"], "dq_sha256": fz["dq_sha256"]})
-        except ModelIntegrityError as e:
-            sys.exit(f"Заморожена модель {fz.get('label')}: {e}. Робота зупинена")
+def load_model():
+    global _CORE_RAW, _DQ_RAW
     if not os.path.exists(MODEL_FILE):
         sys.exit("Немає моделі. Спочатку: python3 itf_bot.py build")
     try:
-        with open(MODEL_FILE) as f:
-            d = json.load(f)
-        elo, tot, pt = Elo.load(d["elo"]), Totals.load(d["totals"]), d.get("pt", {})
+        elo, tot, pt, d = read_model(MODEL_FILE)
     except (ValueError, KeyError, TypeError, AttributeError):
         sys.exit("model.json пошкоджено або не від цієї версії бота. Перебудуй: python3 itf_bot.py build")
-    _DEB = d.get("deb") or {}
     _CORE_RAW = d.get("core")
     _DQ_RAW = _read_dq()
     return elo, tot, pt

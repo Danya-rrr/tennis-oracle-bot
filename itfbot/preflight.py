@@ -2,16 +2,15 @@
 
 Ключі лише перевіряються на наявність (змінна середовища або непорожній файл), їхній вміст не читається й не друкується.
 Нічого не імітує: якщо ключа немає, так і пишеться, а реальні запити (`--probe-odds`, `--probe-tg`) виконуються лише на прохання
-й лише для сервісів, у яких ключ є. Apify-запити платні, тому перевіряються окремо командою `fill`/`backfill` з кошторисом, не тут.
+й лише для сервісів, у яких ключ є. Apify-запити платні, тому перевіряються окремо командою `fill` з кошторисом, не тут.
 """
 import datetime, glob, os, time
 
-from . import competition
 from .config import DATA_DIR, HERE, MODEL_FILE
 from .data import load_matches
 
 KEYS = (
-    ("Apify (результати, розклад)", "APIFY_TOKEN", ".apify_token", "auto, fill, backfill: без нього бот не бачить нових матчів і розкладу"),
+    ("Apify (результати, розклад)", "APIFY_TOKEN", ".apify_token", "auto, fill: без нього бот не бачить нових матчів і розкладу"),
     ("OddsPapi (кефи польських контор)", "ODDSPAPI_KEY", ".oddspapi_key", "auto/card/recheck --oddspapi: без нього кефи вводяться вручну"),
     ("Telegram: токен бота", "TELEGRAM_TOKEN", ".telegram_token", "сповіщення про відбір і скасування сигналів"),
     ("Telegram: номер чату", "TELEGRAM_CHAT", ".telegram_chat", "куди надсилати (tg-test --find-chat покаже)"),
@@ -69,28 +68,13 @@ def collect():
     rows.append(f"  {'✔' if ma is not None and ma < 14 else '✘'} model.json: " + (f"{ma:.1f} дн. тому" if ma is not None else "немає"))
     if ma is None:
         problems.append("model.json немає: python3 itf_bot.py build")
-    from .expguard import freeze_state
-    fz = freeze_state()                           # план §3.6: preflight показує стан заморожування робочої моделі
-    rows.append(f"  {'✘' if fz['status'] == 'INCONSISTENT' else '✔'} заморожування model.json: {fz['status']}"
-                + (f" ({fz['freeze'].get('label')})" if fz["status"] == "ON" and fz.get("freeze") else ""))
-    if fz["status"] == "INCONSISTENT":
-        problems.append("стан заморожування моделі невідомий: " + "; ".join(fz["reasons"]))
     sched = os.path.join(HERE, "schedule.json")
     sa = _age(sched)
     rows.append(f"  {'✔' if sa is not None and sa < 1 else '·'} schedule.json: " + (f"{sa * 24:.0f} год тому" if sa is not None else "немає (створює auto)"))
     rows.append("ЖУРНАЛИ (стан, не код):")
-    for fn in ("core_log.csv", "positions.csv", "odds_oddspapi.csv", "competition_log.jsonl"):
+    for fn in ("core_log.csv", "positions.csv", "predictions.csv", "odds_oddspapi.csv"):
         p = os.path.join(HERE, fn)
         rows.append(f"  {'✔' if os.path.exists(p) else '·'} {fn}" + (f" ({os.path.getsize(p)} байт)" if os.path.exists(p) else ""))
-    try:
-        recs = competition.read_ledger()
-        ok, msg = competition.verify_ledger(recs)
-        rules = competition.get_rules(recs)
-        rows.append(f"  {'✔' if ok else '✘'} змагання: {'розпочато' if rules else 'не розпочато (comp-start)'}; {msg}")
-        if not ok:
-            problems.append("журнал змагання пошкоджено: " + msg)
-    except ValueError as e:
-        problems.append("журнал змагання не читається: " + str(e))
     return rows, problems
 
 
@@ -100,7 +84,7 @@ UNVERIFIED = (
     "  · збіг імен гравчинь між Apify, OddsPapi і базою на реальних даних (тезки, транслітерація, подвійні прізвища)",
     "  · наявність ринків тотал/фора/1-й сет у конкретних польських контор для ITF W15–W35 (кваліфікацію Apify не віддає)",
     "  · затримки відповідей, ліміти запитів (OddsPapi: безкоштовний ключ ≈250/міс.), повторні спроби при 429/5xx",
-    "  · правила розрахунку контори: повернення на цілих лініях, зняття гравчині, база податку 10 % (docs/BOOKMAKERS_AND_DATA.md)",
+    "  · правила розрахунку контори: повернення на цілих лініях, зняття гравчині, база податку 10 % (spec.md)",
 )
 
 

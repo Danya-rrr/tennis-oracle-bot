@@ -6,7 +6,6 @@ from unittest import mock
 from helpers import ROOT, ModelCase, TmpCase
 from netfake import FakeNet, account_body, http_error
 
-from itfbot import b5
 from itfbot.integrations import oddspapi as OP
 from itfbot.util import file_lock
 
@@ -281,19 +280,6 @@ class Concurrency(QuotaBase):
 
 
 class AllPathsShareOneGuard(QuotaBase):
-    def test_14_b5_and_production_share_accounting(self):
-        self.api["used"] = 50
-        with self.net():
-            OP._op_get("fixtures", sportId=12)                         # «production»
-            acc = b5.account()
-        self.assertEqual((acc["effective_used"], acc["local_used"], acc["used"]), (51, 1, 50))
-        self.assertEqual(b5._budget(acc, 500), 240 - 51)
-        self.acc_mode = "neterr"
-        with self.net():
-            acc = b5.account()
-        self.assertIn("error", acc)
-        self.assertEqual(b5._budget(acc, 5), 0)                          # без запасного режиму за локальним лічильником
-
     def test_15_auto_core_card_path_cannot_bypass(self):
         """auto -> core_scan_cmd і core/card --oddspapi -> oddspapi_prepare / oddspapi_quotes -> _op_board -> _op_get."""
         self.api["used"] = 240
@@ -309,23 +295,6 @@ class AllPathsShareOneGuard(QuotaBase):
             self.assertIsNone(OP._op_board(op, {"id": "f1", "p1": "A", "p2": "B", "day": 739000}, False))
         self.assertIn("стеля", op["err"])
         self.assertEqual(paid_calls(net), [])
-
-    def test_tools_route_paid_requests_through_guard(self):
-        self.api["used"] = 240
-        for name, call in (("oddspapi_history_check", lambda m: m.get("fixtures", sportId=12)),
-                           ("oddspapi_probe", lambda m: m.get("odds", fixtureId="a"))):
-            spec = importlib.util.spec_from_file_location("tool_" + name, os.path.join(ROOT, "tools", name + ".py"))
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            with self.net() as net:
-                try:
-                    r = call(mod)
-                    self.assertIsNone(r[0])
-                    self.assertIn("стеля", r[1])
-                except Exception as e:                                 # probe: власний виняток ApiErr
-                    self.assertIn("квота", str(e))
-            self.assertEqual(paid_calls(net), [], name)
-
 
 class RecheckGuard(ModelCase):
     def test_16_recheck_cannot_bypass(self):

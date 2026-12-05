@@ -192,34 +192,3 @@ class LoadMatches(TmpCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class LoadMatchesDataDir(TmpCase):
-    """RA11 (рішення власника 19.11.2026): лише необов'язковий data_dir; поведінка за замовчуванням незмінна."""
-
-    def _db(self, d):
-        from helpers import make_rows, write_db
-        write_db(d, make_rows((2024,), n_players=40, tournaments=2, per_t=8))
-
-    def test_default_equals_explicit_data_dir(self):
-        from itfbot import data
-        self._db(self.path("data"))
-        wo1, wo2 = [], []
-        a = load_matches(wo_out=wo1)
-        b = load_matches(wo_out=wo2, data_dir=data.DATA_DIR)
-        self.assertEqual(a, b)
-        self.assertEqual(wo1, wo2)
-        self.assertGreater(len(a), 0)
-
-    def test_other_dir_reads_only_that_dir_and_gives_same_rows_for_same_files(self):
-        import shutil
-        self._db(self.path("data"))
-        other = self.path("snap")
-        os.makedirs(other)
-        for n in os.listdir(self.path("data")):
-            shutil.copy(self.path("data", n), os.path.join(other, n))
-        self.assertEqual(load_matches(data_dir=other), load_matches())
-        empty = self.path("empty")
-        os.makedirs(empty)
-        self.assertEqual(load_matches(data_dir=empty), [])
-

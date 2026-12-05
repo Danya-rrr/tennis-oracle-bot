@@ -6,7 +6,7 @@ from .. import model
 from ..config import DATA_DIR, MODEL_FILE
 from ..data import load_matches
 from ..model import load_model
-from ..util import _ascii, _days, _truthy, load_items, same_player
+from ..util import _ascii, _days, _truthy, atomic_new_csv, load_items, same_player
 
 
 def _fs_parse_name(name):
@@ -184,33 +184,24 @@ def import_flashscore_cmd(a):
         st["додано"] += 1
         if mid:
             seen.add(mid)
-    from .. import expguard
-    from ..util import atomic_new_csv
     stamp = datetime.date.today().strftime("%Y%m%d")
     header = ["tourney_date", "tourney_name", "tourney_level", "surface", "winner_name", "loser_name", "score", "best_of", "winner_rank", "loser_rank", "round", "match_id"]
-    try:
-        with expguard.import_scope("import-flashscore") as ctx:       # блокування, imports_log.jsonl, під час експерименту — класифікація M7
-            for key, rows in out.items():
-                if not rows:
-                    continue
-                pref = "wta" if key == "W" else "atp"
-                n = 0
-                while True:
-                    fn = os.path.join(DATA_DIR, f"{pref}_matches_fs_{stamp}{'' if n == 0 else '_' + str(n)}.csv")
-                    if not os.path.exists(fn):
-                        expguard.guard_write("import", fn)
-                        try:
-                            with atomic_new_csv(fn, header, len(rows)) as w:      # .part -> перевірка -> публікація без перезапису
-                                w.writerows(rows)
-                            break
-                        except FileExistsError:
-                            pass
-                    n += 1
-                expguard.register_new_file(ctx, fn, len(rows))
-                print("Записано:", fn, f"({len(rows)} матчів)")
-    except expguard.ExperimentGuard as e:
-        print("ІМПОРТ НЕ ВИКОНАНО (захист експерименту):", e)
-        return 0
+    for key, rows in out.items():
+        if not rows:
+            continue
+        pref = "wta" if key == "W" else "atp"
+        n = 0
+        while True:
+            fn = os.path.join(DATA_DIR, f"{pref}_matches_fs_{stamp}{'' if n == 0 else '_' + str(n)}.csv")
+            if not os.path.exists(fn):
+                try:
+                    with atomic_new_csv(fn, header, len(rows)) as w:      # .part -> перевірка -> публікація без перезапису
+                        w.writerows(rows)
+                    break
+                except FileExistsError:
+                    pass
+            n += 1
+        print("Записано:", fn, f"({len(rows)} матчів)")
     with open(seen_path, "w") as f:
         f.write("\n".join(sorted(seen)))
     print("Підсумок:", ", ".join(f"{k} {v}" for k, v in st.items()))

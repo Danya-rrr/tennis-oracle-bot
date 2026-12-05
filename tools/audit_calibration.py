@@ -13,9 +13,8 @@ from collections import defaultdict
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from itfbot import config                                  # noqa: E402
 from itfbot.config import CORE_HCP, CORE_LINES, NO         # noqa: E402
-from itfbot.core.distributions import CoreCollector, _cls, _core_fit, _mkt_p, _mkt_push, core_bins_build, core_dist, core_market   # noqa: E402
+from itfbot.core.distributions import CoreCollector, _cls, _core_fit, _mkt_p, _mkt_push, core_bins_build, core_dist   # noqa: E402
 from itfbot.core import markets as _markets                 # noqa: E402
 from itfbot.data import load_matches                       # noqa: E402
 from itfbot.ratings import walk                            # noqa: E402

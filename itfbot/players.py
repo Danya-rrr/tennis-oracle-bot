@@ -14,10 +14,8 @@ def load_aliases():
 
 
 def append_alias(alias, target, path=None):
-    """Єдиний записувач aliases.csv (план §3.10): під час експерименту лише за дозволом дії alias."""
-    from . import expguard
+    """Єдиний записувач aliases.csv."""
     path = path or ALIASES_FILE
-    expguard.guard_write("alias", path)
     new = not os.path.exists(path)
     with open(path, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)

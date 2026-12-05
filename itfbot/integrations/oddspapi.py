@@ -1,7 +1,7 @@
 """OddsPapi: кефи букмекерів для кандидатів, recheck."""
 import csv, datetime, http.client, json, os, re, sys, urllib.request, urllib.error, urllib.parse
 
-from .. import clv as _clv
+from ..betting import devig, margin
 from .. import matchgate as _gate
 from .. import matchid as _matchid
 from ..config import CORE_LINES, DECISION_BOOK, DECISION_EXCLUDED_BOOKS, FAIR_PRICE_BOOK, HERE
@@ -10,7 +10,7 @@ from ..core.match import _core_index, core_ctx, core_match
 from ..core.state import _dstr
 from ..scope import classify_draw
 from .telegram import _mark, tg_send
-from ..util import _surf_norm, _tokset, atomic_write
+from ..util import _surf_norm, atomic_write
 from ..util import decode_secret as _op_decode_key
 
 
@@ -490,36 +490,13 @@ def oddspapi_prepare(day_from, day_to, a):
         p1, p2 = str(_op_fx(f, "participant1Name") or ""), str(_op_fx(f, "participant2Name") or "")
         if "itf" in cat and "women" in cat and p1 and p2 and "/" not in p1 and "/" not in p2:
             tname = str(_op_fx(f, "tournamentName") or "")
-            fx.append({"id": _op_fx(f, "fixtureId"), "p1": p1, "p2": p2, "t1": _tokset(p1), "t2": _tokset(p2), "day": _op_day(f), "ts": _op_ts(f),
+            fx.append({"id": _op_fx(f, "fixtureId"), "p1": p1, "p2": p2, "day": _op_day(f), "ts": _op_ts(f),
                        "tname": tname, "draw": classify_draw(None, tname, cat)[0]})
     if not any(v["fam"] == "tot" for v in mk.values()):
         print("⚠ OddsPapi: у каталозі ринків не знайдено тоталу геймів. Продовжую без кефів.")
         return None
     return {"mk": mk, "fx": fx, "books": books, "left": min(int(getattr(a, "oddspapi_max", None) or OP_MAX), _op_budget_today()),
             "asked": 0, "found": 0, "low": 0, "nofix": 0, "skipped": 0, "err": "", "amb": 0, "rej": 0, "verified": 0, "review": []}
-
-
-MAX_START_GAP_S = 6 * 3600       # час старту в розкладі і в OddsPapi не може розходитись більше ніж на 6 год: інакше це інший матч тезок
-
-
-def _op_find(op, t1, t2, day, ts=None):
-    """УСТАРІЛЕ, для рішень НЕ використовується (B2): спільного слова імені на кожну сторону замало для ідентичності матчу
-    (приклад: «Maria Lopez — Ana Park» збігалась із «Maria Garcia — Ana Kim»). Лишено як евристику кандидатів і для сумісності тестів;
-    живий потік зіставляє через matchgate.match_fixture (matchid.evaluate). -> (матч, чи сторони навпаки) або None."""
-    best, score, tie = None, 0, False
-    for f in op["fx"]:
-        if f["day"] is not None and day is not None and abs(f["day"] - day) > 1:
-            continue
-        if ts is not None and f.get("ts") is not None and abs(f["ts"] - ts) > MAX_START_GAP_S:
-            continue
-        for swap, a_, b_ in ((False, f["t1"], f["t2"]), (True, f["t2"], f["t1"])):
-            k1, k2 = len(t1 & a_), len(t2 & b_)
-            if k1 and k2:
-                if k1 + k2 > score:
-                    best, score, tie = (f, swap), k1 + k2, False
-                elif k1 + k2 == score and best[0] is not f:
-                    tie = True
-    return None if tie else best
 
 
 def _op_price(market, oid):
@@ -548,11 +525,11 @@ def _xref_view(op):
     return op["_xref"]
 
 
-def oddspapi_quotes(op, t1, t2, day, ts=None, match=None):
+def oddspapi_quotes(op, day, ts=None, match=None):
     """Кефи на матч: один запит. -> None (матчу немає, неоднозначно, відхилено або помилка) або словник:
     {"quoted": [("U", лінія, кеф)], "odds12", "book", "all", "fix", "swap", "skip" (бюджет вичерпано), "others", "gate"}.
     match = {"names": [(п1, п2), ...] (повне ім'я з бази першим), "tournament", "stage_flag", "stage_texts", "key": (джерело, id)}: без нього матч не
-    зіставляється (fail-closed: токени t1/t2 лишено лише для сумісності підпису). Далі йдуть тільки EXACT і VERIFIED; AMBIGUOUS іде в чергу
+    зіставляється (fail-closed). Далі йдуть тільки EXACT і VERIFIED; AMBIGUOUS іде в чергу
     ручної перевірки (op["review"]), REJECTED відкидається; запит кефів у обох випадках НЕ виконується."""
     if not match or not match.get("names"):
         op["amb"] += 1
@@ -617,20 +594,14 @@ def _op_book_full(mk, books, slug):
     return (under, ml, over) if (under or ml) else None
 
 
-def _op_book(mk, books, slug):
-    """Тотали «менше» {лінія: кеф} і кефи на перемогу (1, 2) однієї контори, або None (сумісна форма _op_book_full)."""
-    r = _op_book_full(mk, books, slug)
-    return (r[0], r[1]) if r else None
-
-
 def _op_fair(under, over):
     """Справедлива ціна Pinnacle за спільними лініями (обидва боки одного ринку): {лінія: {...}}. Цілі лінії мають push: p_under без нього наближена (push_possible)."""
     fair = {}
     for L in sorted(set(under or {}) & set(over or {})):
         pair = [under[L], over[L]]
         try:
-            fair[L] = {"pin_under": under[L], "pin_over": over[L], "p_under_prop": _clv.devig(pair, "proportional")[0],
-                       "p_under_power": _clv.devig(pair, "power")[0], "margin": _clv.margin(pair), "push_possible": float(L) == int(L)}
+            fair[L] = {"pin_under": under[L], "pin_over": over[L], "p_under_prop": devig(pair, "proportional")[0],
+                       "p_under_power": devig(pair, "power")[0], "margin": margin(pair), "push_possible": float(L) == int(L)}
         except ValueError:
             continue
     return fair

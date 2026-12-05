@@ -1,6 +1,6 @@
 """Інфраструктура ідентичності матчів: внутрішній match_uid і журнал відповідностей зовнішніх ідентифікаторів `match_xref.jsonl`.
 
-Окремо від реєстру ідентичності ГРАВЦІВ (identity.py): тут лише матчі. Журнал лише для дописування (ledger.py, ланцюг SHA-256).
+Тут лише матчі, не гравчині. Журнал лише для дописування (ledger.py, ланцюг SHA-256).
 
 Рівні відповідності (level):
   exact     однозначний збіг: обидві гравчині, старт (±START_TOL_S), турнір (спільне місце), стать/рівень; рівно один кандидат.
@@ -8,7 +8,7 @@
   verified  підтверджено людиною (resolve confirm).
   fuzzy     частковий збіг або бракує свідчень (немає турніру, інші ініціали, час поза допуском, кілька кандидатів). Лише для огляду.
   none      збігу немає.
-У EV, CLV і рішення допускаються ТІЛЬКИ exact і verified (decision_grade). fuzzy і none не допускаються ніколи.
+Далі за конвеєром (matchgate) допускаються ТІЛЬКИ exact і verified.
 
 Правила автоматики:
   - ніколи не зливати матчі лише за іменами: потрібні ще час і турнір (місце), а стать/рівень і етап не повинні суперечити;
@@ -28,17 +28,10 @@ XREF_FILE = os.path.join(HERE, "match_xref.jsonl")
 START_TOL_S = 3600
 MOVE_MAX_S = 3 * 86400          # зсув старту до трьох діб ще розглядається як можливе перенесення (лише для перегляду)
 EXACT, VERIFIED, FUZZY, NONE = "exact", "verified", "fuzzy", "none"
-LEVELS = (EXACT, VERIFIED, FUZZY, NONE)
-DECISION_LEVELS = frozenset((EXACT, VERIFIED))
 
 _STOP = frozenset("itf women woman men man womens mens w m singles single qualification qualifying qual main draw final semi semifinal semifinals quarter quarterfinal "
                   "quarterfinals round of first second third pre prequalifying open cup tournament atp wta challenger utr tour pro the de la di".split())
 _PLACE_STOP = _STOP | frozenset("r32 r16 r64 r128 sf qf f".split())
-
-
-def decision_grade(level):
-    """Чи рівень допускається в EV, CLV і рішення."""
-    return level in DECISION_LEVELS
 
 
 def _fold_key(s):
@@ -303,28 +296,7 @@ def resolve(rid, action, uid=None, path=None, note=None, now=None):
     raise ValueError("action: confirm або reject")
 
 
-def link_external(uid, source, source_id, level, evidence, path=None, now=None):
-    """Додає ще один зовнішній id до вже відомого матчу (наприклад Flashscore із метаданих Apify). Ідемпотентно.
-    -> 'linked' | 'known' | 'conflict'. Чужий id (прив'язаний до іншого матчу) не переприв'язується: пишеться conflict."""
-    path = path or XREF_FILE
-    now = time.time() if now is None else now
-    if level not in LEVELS:
-        raise ValueError("level")
-    view = build_view(_ledger.read_ledger(path))
-    key = (str(source), str(source_id))
-    if uid not in view["uids"]:
-        raise ValueError("невідомий match_uid")
-    cur = view["links"].get(key)
-    if cur == uid:
-        return "known"
-    if cur is not None:
-        _append(path, "conflict", {"source": key[0], "source_id": key[1], "uid": cur, "reason": "id_other_match", "desc": {"claimed_uid": uid}}, now)
-        return "conflict"
-    _append(path, "link", {"uid": uid, "source": key[0], "source_id": key[1], "level": level, "evidence": list(evidence or [])}, now)
-    return "linked"
-
-
-# ---------- споживачі ----------
+# ---------- читання ----------
 def lookup(source, source_id, path=None, view=None):
     """-> (match_uid, level) або (None, 'none')."""
     v = view or load(path)
@@ -332,38 +304,6 @@ def lookup(source, source_id, path=None, view=None):
     if uid is None:
         return None, NONE
     return uid, v["uids"][uid]["links"][(str(source), str(source_id))]["level"]
-
-
-def uid_for_decision(source, source_id, path=None, view=None):
-    """match_uid лише для рівня exact/verified; інакше None (fuzzy і none для рішень не існують)."""
-    uid, lvl = lookup(source, source_id, path, view)
-    return uid if decision_grade(lvl) else None
-
-
-def external_ids(uid, path=None, view=None):
-    v = view or load(path)
-    u = v["uids"].get(uid)
-    return {} if u is None else {k: dict(val) for k, val in u["links"].items()}
-
-
-def decision_obs(observations, source="oddspapi", path=None, view=None):
-    """Залишає лише спостереження книги кефів, чий fixture_id прив'язаний до match_uid рівня exact/verified.
-    -> (прийняті, відхилені: {'no_fixture_id': n, 'not_linked': n, 'not_decision_grade': n}). Нічого не змінює; у виробничий потік не підключено."""
-    v = view or load(path)
-    keep, rej = [], {"no_fixture_id": 0, "not_linked": 0, "not_decision_grade": 0}
-    for o in observations:
-        fid = o.get("fixture_id")
-        if not fid:
-            rej["no_fixture_id"] += 1
-            continue
-        uid, lvl = lookup(source, fid, view=v)
-        if uid is None:
-            rej["not_linked"] += 1
-        elif not decision_grade(lvl):
-            rej["not_decision_grade"] += 1
-        else:
-            keep.append(o)
-    return keep, rej
 
 
 def summary(path=None, view=None):

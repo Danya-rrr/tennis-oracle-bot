@@ -4,7 +4,6 @@
 xref_tool.py - допоміжні дії над match_xref.jsonl без мережі й без запитів до платних сервісів.
 
   python tools/xref_tool.py oddspapi FIXTURES.json [--xref ШЛЯХ]      зареєструвати матчі з уже збереженого списку fixtures OddsPapi
-  python tools/xref_tool.py apify КАТАЛОГ_ЗАПУСКУ [--xref ШЛЯХ] [--meta ШЛЯХ]   метадані збереженого запуску Apify + реєстрація матчів
   python tools/xref_tool.py report [--xref ШЛЯХ]                      підсумок і відкриті перегляди
   python tools/xref_tool.py confirm RID MATCH_UID [--xref ШЛЯХ]       підтвердити збіг вручну (рівень verified)
   python tools/xref_tool.py reject RID [--xref ШЛЯХ]                  це окремий матч (новий match_uid)
@@ -17,7 +16,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from itfbot import apify_meta, matchid  # noqa: E402
+from itfbot import matchid  # noqa: E402
 
 
 def _ts(s):
@@ -26,10 +25,9 @@ def _ts(s):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["oddspapi", "apify", "report", "confirm", "reject"])
+    ap.add_argument("cmd", choices=["oddspapi", "report", "confirm", "reject"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--xref")
-    ap.add_argument("--meta")
     a = ap.parse_args()
     if a.cmd == "oddspapi":
         fx = json.load(open(a.args[0], encoding="utf-8"))
@@ -43,8 +41,6 @@ def main():
             r = matchid.register(d, path=a.xref)
             cnt[r["action"]] = cnt.get(r["action"], 0) + 1
         print(cnt)
-    elif a.cmd == "apify":
-        print(apify_meta.import_saved(a.args[0], meta_path=a.meta, xref_path=a.xref))
     elif a.cmd == "report":
         v = matchid.load(a.xref)
         print(matchid.summary(view=v))

@@ -10,7 +10,6 @@ from itfbot.core.match import core_ctx
 from itfbot.core.scoring import _ftxt, core_score, core_total
 from itfbot.core.state import _dord, _side_full
 from itfbot.data import load_matches
-from itfbot.dominance import dom_share
 from itfbot.model import load_model
 from itfbot.ratings import walk
 
@@ -207,16 +206,6 @@ class ScoringAndDominance(ModelCase):
         self.assertIn("fav_unknown", [c for c, _ in excl])
         _, _, _, _, _, excl_ok = core_score(F, D, "Hard", 0.7)
         self.assertNotIn("fav_unknown", [c for c, _ in excl_ok])
-
-    def test_dom_share_valid_and_symmetric(self):
-        elo, tot, pt = load_model()
-        s1, fav1, src1 = dom_share(elo, tot, FAV_A, FAV_B, "Hard", "W")
-        s2, fav2, src2 = dom_share(elo, tot, FAV_B, FAV_A, "Hard", "W")
-        self.assertTrue(0.5 <= s1 <= 0.95)
-        self.assertAlmostEqual(s1, s2, places=9)
-        self.assertFalse(fav1)
-        self.assertTrue(fav2)
-        self.assertEqual(src1, src2)
 
     def test_dom_model_learned_sensible_signs(self):
         elo, tot, _ = load_model()

@@ -50,25 +50,5 @@ class CoreFeaturesNoLeak(TmpCase):
         self.assertLess(col.nfit, len(col.D))
 
 
-class ResearchToolSplit(unittest.TestCase):
-    def test_tune_and_test_windows_do_not_overlap_and_shift_uses_only_tune(self):
-        sys.path.insert(0, os.path.join(ROOT, "tools"))
-        import research_calibration as rc
-        rows = [{"d": 20240110, "cls": 1, "lv": "W15", "nd": 0, "ps": {16.5: 0.5}, "ys": {16.5: 1.0}}]
-        # зсув залежить лише від переданих (tune) рядків
-        s1 = rc.fit_shift([(rc.logit(0.5), 1.0)] * 50 + [(rc.logit(0.5), 0.0)] * 50, 20.0)
-        s2 = rc.fit_shift([(rc.logit(0.5), 1.0)] * 50 + [(rc.logit(0.5), 0.0)] * 50 + [(rc.logit(0.5), 1.0)] * 0, 20.0)
-        self.assertAlmostEqual(s1, 0.0, places=6)
-        self.assertEqual(s1, s2)
-        over = rc.fit_shift([(rc.logit(0.7), 0.0)] * 200, 5.0)           # модель постійно завищує -> негативний зсув
-        self.assertLess(over, -0.5)
-        self.assertGreater(rc.fit_shift([(rc.logit(0.7), 0.0)] * 2, 50.0), over)    # малий обсяг -> сильніше стискання до нуля
-
-    def test_level_groups(self):
-        sys.path.insert(0, os.path.join(ROOT, "tools"))
-        import research_calibration as rc
-        self.assertEqual([rc.level_group(x) for x in ("15", "W25", "35", "50", "W100", "")], ["W15", "W25", "W35", "W50+", "W50+", "?"])
-
-
 if __name__ == "__main__":
     unittest.main()

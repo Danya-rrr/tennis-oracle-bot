@@ -6,8 +6,8 @@
 """
 import datetime, json, math, statistics, sys, time
 
-from .config import CORE_MIN_EDGE, DEFAULT_TAX, MAX_KELLY_FRACTION, MAX_STAKE_PCT, PUSH_REFUND_FULL, WIN_TAX_FROM
-from .core.distributions import _cls, _mkt_name
+from .config import CORE_MIN_EDGE, MAX_KELLY_FRACTION, MAX_STAKE_PCT, PUSH_REFUND_FULL, WIN_TAX_FROM
+from .core.distributions import _mkt_name
 from .core.match import _core_ctx_or_exit, _core_index, core_match, core_resolve_any
 from .core.state import _dstr
 from .core_cmds import _quoted

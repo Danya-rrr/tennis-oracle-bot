@@ -2,27 +2,23 @@
 import csv, glob, os, re, urllib.request, urllib.error, urllib.parse
 
 from .config import DATA_DIR, ROUND_ORDER, SOURCES, SURFACES
+from .util import atomic_write
 
 
 # ---------- дані ----------
 def download(years):
-    from . import expguard
-    from .util import atomic_write
     os.makedirs(DATA_DIR, exist_ok=True)
-    expguard.guard_write("download", os.path.join(DATA_DIR, "wta_matches_0000.csv"))    # відмова до будь-якого запиту, якщо заборонено
     ok = 0
     for tour, (base, patterns) in SOURCES.items():
         for y in years:
             for pat in patterns:
                 name = pat.format(y=y)
                 dst = os.path.join(DATA_DIR, name)
-                expguard.guard_write("download", dst)
                 try:
                     with urllib.request.urlopen(base + name, timeout=60) as r:
                         blob = r.read()
                     with atomic_write(dst, "wb") as f:          # обрив посередині не лишає обрізаний CSV
                         f.write(blob)
-                    expguard.log_import("download", dst, max(blob.count(b"\n") - 1, 0))
                     print("ok  ", name)
                     ok += 1
                 except urllib.error.HTTPError as e:
@@ -124,15 +120,10 @@ def _lvl_of(lv, tn):
     return m_.group(1) if m_ else (lv or tn.split(" ")[0])
 
 
-def load_matches(wo_out=None, identity=True, data_dir=None):
-    """wo_out: якщо дати список, туди складаються матчі без гри (W/O) як (дата, переможниця, та що не вийшла, тур).
-    identity: True = застосувати реєстр ідентичностей (identity_log.jsonl), якщо він є; False = сирі імена; рядок = шлях до журналу.
-    data_dir: тека з CSV (RA11, рішення власника 19.11.2026; None = DATA_DIR, поведінка за замовчуванням та сама) — для збірки
-    й перебудови версій контуру A зі знімка даних."""
-    from .identity import get_resolver
-    resolve = None if identity is False else get_resolver(None if identity is True else identity)
+def load_matches(wo_out=None):
+    """wo_out: якщо дати список, туди складаються матчі без гри (W/O) як (дата, переможниця, та що не вийшла, тур)."""
     rows = []
-    for path in sorted(glob.glob(os.path.join(DATA_DIR if data_dir is None else data_dir, "*.csv"))):
+    for path in sorted(glob.glob(os.path.join(DATA_DIR, "*.csv"))):
         tour = "W" if os.path.basename(path).startswith("wta") else "M"
         fs = "_fs_" in os.path.basename(path)          # імпорт із Flashscore: дата матчу точна, а не тиждень турніру
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
@@ -144,9 +135,6 @@ def load_matches(wo_out=None, identity=True, data_dir=None):
                     continue
                 if not w or not l:
                     continue
-                if resolve is not None:
-                    w = resolve(w, (r.get("winner_id") or "").strip())
-                    l = resolve(l, (r.get("loser_id") or "").strip())
                 score = r.get("score", "") or ""
                 if any(t in score for t in ("W/O", "DEF", "WO")):
                     if wo_out is not None and "DEF" not in score:

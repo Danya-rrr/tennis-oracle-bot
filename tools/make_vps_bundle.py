@@ -12,7 +12,7 @@
 Ключі (.apify_token, .telegram_token, .telegram_chat, .oddspapi_key, .cito_key, .env) у комплект не потрапляють НІКОЛИ: шляхи до них
 відкидаються явно, навіть якщо їх додати до переліку. Лише stdlib.
 """
-import argparse, glob, hashlib, os, shutil, sys, tarfile
+import argparse, glob, hashlib, os, sys, tarfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CODE = ["itf_bot.py", "itfbot", "tools", "tests", "docs", "examples", "CLAUDE.md", "AGENTS.md", ".gitignore", "pytest.ini"]

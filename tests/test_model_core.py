@@ -6,7 +6,7 @@ from itfbot import model
 from itfbot.config import CF_NAMES, CORE_LINES, DEFAULT_TAX, MAX_STAKE_PCT, WIN_TAX_FROM
 from itfbot.core.match import _core_index, _db_gaps, _is_sel, core_ctx, core_match, core_resolve_any
 from itfbot.core.state import NoCore, _dord
-from itfbot.model import _deb_band, _pick_line, build, load_model
+from itfbot.model import _deb_band, build, load_model
 
 DAY = _dord(20251230) + 5
 
@@ -217,13 +217,6 @@ class DbGaps(unittest.TestCase):
 class ModelHelpers(unittest.TestCase):
     def test_deb_band_edges(self):
         self.assertEqual([_deb_band(x) for x in (0.0, 0.449, 0.45, 0.549, 0.55, 0.649, 0.65, 1.0)], [0, 0, 1, 1, 2, 2, 3, 3])
-
-    def test_pick_line_lowest_line_reaching_target(self):
-        d = {12: 0.1, 14: 0.4, 16: 0.3, 20: 0.2}
-        self.assertEqual(_pick_line(d, 0.5), 14.5)         # P(<14.5) = 0.5
-        self.assertEqual(_pick_line(d, 0.9), 20.5)         # P(<20.5) = 1.0, раніше 0.8
-        self.assertIsNone(_pick_line({30: 1.0}, 0.62))
-
 
 class NoModel(TmpCase):
     def test_load_model_without_file_exits_with_hint(self):

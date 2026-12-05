@@ -1,132 +1,20 @@
-"""integrations/apify.py наскрізно на заглушці мережі: backfill (кошторис, --file, повний запуск), fill / sol_fill, імпорт без дублів."""
+"""integrations/apify.py наскрізно на заглушці мережі: fill / sol_fill."""
 import csv, datetime, glob, json, os, unittest
 from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, run_cli
 from netfake import FakeNet
 from itfbot.integrations import apify
-from itfbot.integrations.apify import _cp_import, _fill_pick, _fill_tier2, _sol_save_odds
-
-
-def cp_item(w, l, score="6-1 6-2", d="2026-11-10", mid="m1", **kw):
-    base = {"tour": "itf-women", "tourney_id": "t1", "tourney_name": "W15 Foo", "tourney_date": d, "winner_name": w, "loser_name": l,
-            "score": score, "round": "R32", "match_id": mid, "best_of": 3, "surface": "Hard"}
-    base.update(kw)
-    return base
+from itfbot.integrations.apify import _fill_pick, _fill_tier2, _sol_save_odds
 
 
 class ApifyBase(ModelCase):
     def setUp(self):
-        for f in glob.glob(self.path("data", "*_cp_*.csv")) + glob.glob(self.path("data", "*_fs_*")) + glob.glob(self.path("data", "sol_raw_*")) + \
-                [self.path("data", ".cp_seen"), self.path("data", ".fs_seen"), self.path("data", ".sol_players.json"), self.path("odds_history.csv"),
+        for f in glob.glob(self.path("data", "*_fs_*")) + glob.glob(self.path("data", "sol_raw_*")) + \
+                [self.path("data", ".fs_seen"), self.path("data", ".sol_players.json"), self.path("odds_history.csv"),
                  self.path(".apify_token"), self.path("schedule.json")]:
             if os.path.exists(f):
                 os.remove(f)
-
-    def cp_files(self):
-        rows = []
-        for f in sorted(glob.glob(self.path("data", "wta_matches_cp_*.csv"))):
-            rows += list(csv.DictReader(open(f, encoding="utf-8")))
-        return rows
-
-
-class CpImport(ApifyBase):
-    def test_new_matches_written_with_known_names_and_stats(self):
-        n = _cp_import([cp_item(FAV_B, FAV_A, mid="a"), cp_item("Hind Heddar", "Brand New", mid="b", d="2026-11-11")])
-        self.assertEqual(n, 2)
-        rows = self.cp_files()
-        self.assertEqual(sorted((r["winner_name"], r["loser_name"]) for r in rows), sorted([(FAV_B, FAV_A), (FAV_B, "Brand New")]))
-        r = [x for x in rows if x["match_id"] == "a"][0]
-        self.assertEqual((r["tourney_date"], r["score"], r["round"], r["best_of"]), ("20261110", "6-1 6-2", "R32", "3"))
-
-    def test_accent_and_shortened_names_mapped_to_database_names(self):
-        n = _cp_import([cp_item("Heddar H.", "Blinkova A.", mid="c")])
-        self.assertEqual(n, 1)
-        r, = self.cp_files()
-        self.assertEqual((r["winner_name"], r["loser_name"]), (FAV_B, FAV_A))
-
-    def test_idempotent_by_match_id(self):
-        _cp_import([cp_item(FAV_B, FAV_A, mid="a")])
-        self.assertEqual(_cp_import([cp_item(FAV_B, FAV_A, mid="a")]), 0)
-        self.assertEqual(len(self.cp_files()), 1)
-
-    def test_duplicates_in_response_and_men_and_bad_rows_skipped(self):
-        items = [cp_item(FAV_B, FAV_A, mid=""), cp_item(FAV_B, FAV_A, mid=""),                 # дубль у відповіді
-                 cp_item("Man One", "Man Two", tour="atp", mid="m"), cp_item(FAV_B, FAV_A, d="bad", mid="d"),
-                 cp_item("", FAV_A, mid="e"), cp_item(FAV_B, FAV_A, score="", mid="f")]
-        self.assertEqual(_cp_import(items), 1)
-
-    def test_match_already_in_database_within_10_days_skipped(self):
-        extra = self.path("data", "wta_known.csv")
-        with open(extra, "w", newline="", encoding="utf-8") as f:
-            f.write("tourney_date,winner_name,loser_name,score,tourney_level,tourney_name,surface,best_of,round\n"
-                    "20261105,Known Winner,Known Loser,6-1 6-1,W15,W15 Foo,Hard,3,R32\n")
-        try:
-            self.assertEqual(_cp_import([cp_item("Known Winner", "Known Loser", d="2026-11-10", mid="dup1")]), 0)       # 5 днів різниці
-            self.assertEqual(_cp_import([cp_item("Known Winner", "Known Loser", d="2026-11-30", mid="dup2")]), 1)       # 25 днів: інший турнір
-        finally:
-            os.remove(extra)
-
-    def test_qualification_counted(self):
-        n = _cp_import([cp_item("New One", "New Two", round="Q1", mid="q")])
-        self.assertEqual(n, 1)
-        self.assertEqual(self.cp_files()[0]["round"], "Q1")
-
-
-class Backfill(ApifyBase):
-    def test_estimate_only_without_yes_makes_no_requests(self):
-        with FakeNet(lambda *a: self.fail("мережа не потрібна")) as net:
-            code, out, err = run_cli("backfill", "--from", "2026-11-01", "--to", "2026-11-13")
-        self.assertEqual(code, 0, err)
-        self.assertIn("Нічого не запущено", out)
-        self.assertEqual(net.calls, [])
-        self.assertIn("Очікувано", out)
-
-    def test_bad_date_rejected(self):
-        self.assertNotEqual(run_cli("backfill", "--from", "13.11.2026")[0], 0)
-
-    def test_import_from_file(self):
-        p = self.path("cp.json")
-        json.dump([cp_item(FAV_B, FAV_A, mid="file1")], open(p, "w"))
-        code, out, err = run_cli("backfill", "--file", p, "--no-build")
-        self.assertEqual(code, 0, err)
-        self.assertIn("Записано", out)
-        self.assertEqual(len(self.cp_files()), 1)
-
-    def test_full_run_with_cost_cap_and_import(self):
-        open(self.path(".apify_token"), "w").write("tok")
-
-        def h(url, data, headers):
-            if "/runs" in url and data is not None:
-                return {"data": {"id": "r1", "status": "SUCCEEDED", "defaultDatasetId": "d1", "usageTotalUsd": 0.04}}
-            if "datasets/d1/items" in url:
-                return [cp_item(FAV_B, FAV_A, mid="live1", d="2026-11-12")]
-            raise AssertionError(url)
-        with FakeNet(h) as net:
-            code, out, err = run_cli("backfill", "--from", "2026-11-10", "--to", "2026-11-13", "--yes", "--no-build")
-        self.assertEqual(code, 0, err)
-        start = net.calls[0]
-        self.assertIn("maxTotalChargeUsd=", start[0])
-        self.assertEqual(json.loads(start[1])["tours"], apify.CP_TOURS)
-        self.assertIn("Готово: SUCCEEDED, матчів 1", out)
-        self.assertEqual(len(self.cp_files()), 1)
-
-    def test_zero_rows_explained_without_crash(self):
-        open(self.path(".apify_token"), "w").write("tok")
-
-        def h(url, data, headers):
-            if "/runs" in url and data is not None:
-                return {"data": {"id": "r1", "status": "SUCCEEDED", "defaultDatasetId": "d1", "defaultKeyValueStoreId": "kv", "usageTotalUsd": 0.0}}
-            if "datasets" in url:
-                return []
-            if "key-value-stores" in url:
-                return {"warnings": ["upstream did not answer"]}
-            raise AssertionError(url)
-        with FakeNet(h):
-            code, out, err = run_cli("backfill", "--from", "2026-11-10", "--to", "2026-11-13", "--yes", "--no-build")
-        self.assertEqual(code, 0, err)
-        self.assertIn("нічого не списано", out)
-
 
 class Fill(ApifyBase):
     def test_names_estimate_without_yes(self):

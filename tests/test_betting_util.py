@@ -1,8 +1,8 @@
 """betting.py (податок, Келлі) і util.py (log loss, лінійна система, дати, назви)."""
 import datetime, math, unittest
 
-from itfbot.betting import eff_odds, kelly_stake
-from itfbot.config import MAX_KELLY_FRACTION, MAX_STAKE_PCT, WIN_TAX, WIN_TAX_FROM
+from itfbot.betting import devig, eff_odds, implied
+from itfbot.config import WIN_TAX, WIN_TAX_FROM
 from itfbot.util import _ascii, _days, _fnum, _item_when, _ll, _solve, _surf_norm, _tokset, _truthy
 
 
@@ -24,30 +24,6 @@ class EffOdds(unittest.TestCase):
 
     def test_monotone_in_odds(self):
         self.assertLess(eff_odds(1.5, 0.12, 10), eff_odds(1.6, 0.12, 10))
-
-
-class Kelly(unittest.TestCase):
-    def test_no_edge_no_stake(self):
-        self.assertEqual(kelly_stake(0.5, 2.0, 1000, 0.12), (0.0, 0.0))      # eff 1.76: ev < 0
-
-    def test_formula_below_cap(self):
-        p, o, t = 0.58, 2.0, 0.12
-        b = o * (1 - t) - 1
-        full = (p * b - (1 - p)) / b
-        f, s = kelly_stake(p, o, 1000, t)
-        self.assertAlmostEqual(f, min(full * MAX_KELLY_FRACTION, MAX_STAKE_PCT))
-        self.assertAlmostEqual(s, f * 1000)
-
-    def test_capped_at_max_stake_pct(self):
-        f, s = kelly_stake(0.99, 3.0, 1000, 0.0)
-        self.assertEqual(f, MAX_STAKE_PCT)
-        self.assertAlmostEqual(s, MAX_STAKE_PCT * 1000)
-
-    def test_odds_with_nonpositive_net_win(self):
-        self.assertEqual(kelly_stake(0.9, 1.1, 1000, 0.12), (0.0, 0.0))      # після податку кеф ≤ 1
-
-    def test_stake_scales_with_bankroll(self):
-        self.assertAlmostEqual(kelly_stake(0.6, 2.2, 2000, 0.12)[1], 2 * kelly_stake(0.6, 2.2, 1000, 0.12)[1])
 
 
 class LogLoss(unittest.TestCase):
@@ -129,6 +105,30 @@ class Helpers(unittest.TestCase):
     def test_item_when_bad_values_fall_back_to_today(self):
         _, day, _ = _item_when({"startTime": "garbage", "date": "nonsense"})
         self.assertEqual(day, datetime.date.today().toordinal())
+
+
+class Devig(unittest.TestCase):
+    def test_devig_proportional_sums_to_one(self):
+        p = devig([1.80, 2.05])
+        self.assertAlmostEqual(sum(p), 1.0, 12)
+        self.assertAlmostEqual(p[0], (1 / 1.80) / (1 / 1.80 + 1 / 2.05), 12)
+
+    def test_devig_power_sums_to_one_and_longshot_lower(self):
+        pr, pw = devig([1.30, 3.60], "proportional"), devig([1.30, 3.60], "power")
+        self.assertAlmostEqual(sum(pw), 1.0, 9)
+        self.assertLess(pw[1], pr[1])                  # степеневий метод знімає більше маржі з аутсайдера (favourite-longshot)
+
+    def test_zero_margin_pair_unchanged(self):
+        for m in ("proportional", "power"):
+            p = devig([1.5, 3.0], m)
+            self.assertAlmostEqual(p[0], 2 / 3, 9)
+
+    def test_invalid_inputs(self):
+        for bad in (1.0, 0.5, float("nan"), None, "2"):
+            with self.assertRaises(ValueError):
+                implied(bad)
+        with self.assertRaises(ValueError):
+            devig([1.9])
 
 
 if __name__ == "__main__":

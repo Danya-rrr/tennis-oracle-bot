@@ -1,5 +1,5 @@
 """Core Engine: оцінка одного матчу, друк картки, зіставлення імен."""
-import datetime, math, re, sys
+import datetime, json, math, re, sys
 
 from .. import model
 from ..config import (
@@ -17,22 +17,16 @@ from ..model import load_model
 from ..players import load_aliases
 
 
-def core_ctx(model_path=None, dq_path=None, expect=None):
-    """Без аргументів — як до контуру A (model.json). З явними шляхами (версії реєстру контуру A) — перевірене читання
-    model.read_model (SHA до розбору, dq обов'язковий) БЕЗ зміни глобального стану модуля model."""
-    if model_path is None and dq_path is None and expect is None:
+def core_ctx(model_path=None, dq_path=None):
+    """Без аргументів — робоча модель (model.json, dq.json). З явними шляхами (зрізи бектесту) — читання без зміни глобального
+    стану модуля model."""
+    if model_path is None and dq_path is None:
         elo, tot, pt = load_model()
         return _ctx_from(model._CORE_RAW, model._DQ_RAW, elo, tot, pt)
-    from ..ratings import Elo, Totals
-    r = model.read_model(model_path or model.MODEL_FILE, dq_path or model.DQ_FILE, expect)
-    d = r["model"]
-    try:
-        elo, tot, pt = Elo.load(d["elo"]), Totals.load(d["totals"]), d.get("pt", {})
-    except (ValueError, KeyError, TypeError, AttributeError):
-        raise model.ModelIntegrityError("model: структура не від цієї версії бота")
-    ctx = _ctx_from(d.get("core"), r["dq"], elo, tot, pt)
-    ctx["model_sha256"], ctx["dq_sha256"] = r["model_sha256"], r["dq_sha256"]
-    return ctx
+    elo, tot, pt, d = model.read_model(model_path)
+    with open(dq_path) as f:
+        dq_raw = json.load(f)
+    return _ctx_from(d.get("core"), dq_raw, elo, tot, pt)
 
 
 def _ctx_from(raw, dq_raw, elo, tot, pt):
@@ -89,13 +83,13 @@ def _db_warn(ctx, day, scan=False):
     late = day - ctx["day"]
     if late > 10 and scan:
         print(f"⚠ База закінчується {_dstr(ctx['day'])} ({late} дн. тому). Форма, навантаження і нові гравчині після цієї дати моделі невідомі. "
-              f"Поповнити: {_me()} backfill (спершу покаже ціну)")
+              f"Поповнити: auto або {_me()} fill (без --yes лише кошторис)")
     elif late > 10:
         print(f"⚠ База закінчується {_dstr(ctx['day'])}, за {late} дн. до матчу. Свіжішу форму і нових гравчинь модель не бачить: онови через auto.")
     gaps = _db_gaps(ctx)
     if gaps:
         print(f"⚠ У базі майже немає матчів за {gaps}. Хто грав лише тоді, виглядає так, ніби мав перерву, а нові гравчині здаються дебютантками. "
-              f"Свіжі матчі гравчинь-кандидаток: auto --fill-usd 1 або {_me()} fill; усю базу: {_me()} backfill (обидві спершу показують ціну).")
+              f"Свіжі матчі гравчинь-кандидаток: auto --fill-usd 1 або {_me()} fill (без --yes лише кошторис).")
 
 
 def _core_ctx_or_exit():
@@ -441,10 +435,6 @@ def core_resolve_any(q, ctx):
     al = load_aliases()
     if q.lower() in al and al[q.lower()].lower() in low:
         return low[al[q.lower()].lower()], "ok", []
-    from ..identity import canonical_for                      # реєстр ідентичностей: будь-яке відоме написання -> канонічне ім'я
-    cf = canonical_for(q)
-    if cf and cf.lower() in low:
-        return low[cf.lower()], "ok", []
     full, st = core_resolve_fs(q, ctx)
     if st in ("ok", "heur"):
         return full, st, []

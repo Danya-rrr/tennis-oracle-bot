@@ -319,7 +319,7 @@ def build_block(matches):
 
 
 class Live:
-    """Завантажений з model.json контекст для analyze/comp-decide."""
+    """Завантажений з model.json контекст для analyze."""
 
     def __init__(self, block):
         self.cov = Coverage.load(block["cov"])
@@ -348,32 +348,11 @@ def dq_status_cmd(a):
     """Покриття бази за місяцями і (за бажанням) оцінка історії гравчинь за dq.json, який будує `build`."""
     import json, sys
     from .config import DQ_FILE
-    from .expguard import freeze_state
-    fs = freeze_state()                       # план §3.3: dq_status_cmd іде через ту саму перевірку, що й load_model
-    if fs["status"] == "INCONSISTENT":
-        sys.exit("Стан заморожування моделі невідомий (INCONSISTENT): " + "; ".join(fs["reasons"]))
-    if fs["status"] == "ON":                  # обидва файли байтами, SHA до розбору (без імпорту model: він імпортує цей модуль)
-        import hashlib
-        from .config import MODEL_FILE
-        blobs = {}
-        for key, p in (("model", MODEL_FILE), ("dq", DQ_FILE)):
-            try:
-                with open(p, "rb") as f:
-                    blobs[key] = f.read()
-            except OSError:
-                sys.exit(f"Заморожена модель: файл {key} недоступний. Робота зупинена")
-            if hashlib.sha256(blobs[key]).hexdigest() != fs["freeze"][f"{key}_sha256"]:
-                sys.exit(f"Заморожена модель: SHA-256 файлу {key} не збігається з model_freeze.json. Робота зупинена")
-        try:
-            live = Live(json.loads(blobs["dq"].decode("utf-8")))
-        except ValueError:
-            sys.exit("Заморожена модель: dq.json пошкоджено")
-    else:
-        try:
-            with open(DQ_FILE) as f:
-                live = Live(json.load(f))
-        except (OSError, ValueError):
-            sys.exit("Немає dq.json: спершу python3 itf_bot.py build")
+    try:
+        with open(DQ_FILE) as f:
+            live = Live(json.load(f))
+    except (OSError, ValueError):
+        sys.exit("Немає dq.json: спершу python3 itf_bot.py build")
     cov = live.cov
     print(f"База до {live.db_end}; джерела: " + ", ".join(f"{k} до {v}" for k, v in cov.sources.items()))
     ym_end = _ym(live.db_end)

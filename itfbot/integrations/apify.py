@@ -1,29 +1,18 @@
-"""Apify: results/schedule (tagadanar), backfill (crawlplant), fill (sports-odds-lab)."""
+"""Apify: результати й розклад (tagadanar), матчі гравчинь-кандидаток із кефами (sports-odds-lab, fill)."""
 import argparse, csv, datetime, http.client, json, math, os, re, sys, urllib.request, urllib.error, urllib.parse
-from collections import defaultdict
 
-from .. import model
 from ..config import (APIFY_CAP_MARGIN, APIFY_MATCH_USD, APIFY_START_USD, CORE_MIN_SHARE, DATA_DIR, FAV_MIN_N, FILL_MIN_SHARE,
-                      FILL_STALE_DAYS, HERE, MODEL_FILE)
+                      FILL_STALE_DAYS, HERE)
 from ..core.match import _core_index, core_ctx, core_match, core_resolve_fs
-from ..core.state import NoCore, _dstr, _me
-from ..data import load_matches
-from .flashscore import _FS_LAST, _fs_index, _fs_resolve, import_flashscore_cmd
-from ..model import build, build_or_skip, load_model
-from ..util import _ascii, _days, _item_when, _surf_norm, _truthy, load_items, redact
+from ..core.state import NoCore, _me
+from .flashscore import import_flashscore_cmd
+from ..model import build_or_skip
+from ..util import _item_when, _surf_norm, _truthy, load_items, redact
 
 
-# ---------- поповнення бази: результати в колонках Sackmann (Apify crawlplant/tennis-match-dataset) ----------
-# Джерело - публічні сторінки Flashscore, які актор віддає в колонках Jeff Sackmann (ті самі, що в data/*.csv).
-# Ціна за прайсом актора (13.11.2026): $0.001 за матч на тарифі FREE. Кожен запуск має стелю витрат (maxTotalChargeUsd).
-CP_ACTOR = "crawlplant~tennis-match-dataset"
-CP_PRICE = 0.001
-CP_TOURS = ["itf-women", "wta", "challenger-women"]
-CP_PER_MONTH = {"itf-women": 3200, "wta": 330, "challenger-women": 130, "itf-men": 4500, "atp": 360, "challenger-men": 450}
-CP_SEEN = os.path.join(DATA_DIR, ".cp_seen")
-CP_LAST_RUN = os.path.join(DATA_DIR, ".cp_last_run")
 APIFY_BASE = os.environ.get("APIFY_BASE", "https://api.apify.com/v2").rstrip("/")
-CP_POLL = float(os.environ.get("ITF_CP_POLL", "15"))
+RUN_POLL = float(os.environ.get("ITF_CP_POLL", "15"))
+LAST_RUN = os.path.join(DATA_DIR, ".cp_last_run")             # номер останнього асинхронного запуску
 
 
 def _apify_token():
@@ -36,8 +25,7 @@ def _apify_token():
     return token
 
 
-_AMBIGUOUS_RUN = ("\nЗапуск міг уже початись (і платитись): перевір console.apify.com -> Runs, перш ніж запускати знову; "
-                  "запуск backfill дочитує backfill --run <id>")
+_AMBIGUOUS_RUN = "\nЗапуск міг уже початись (і платитись): перевір console.apify.com -> Runs, перш ніж запускати знову"
 
 
 def _apify_call(method, path, token, body=None, params=None, timeout=120, idempotent=True):
@@ -68,64 +56,36 @@ def _apify_call(method, path, token, body=None, params=None, timeout=120, idempo
             sys.exit(f"Немає зв'язку з Apify: {getattr(e, 'reason', e)}")
 
 
-def _cp_run(inp, token, max_usd, wait_min=240, quiet=False, actor=None):
+def _actor_run(actor, inp, token, max_usd, wait_min=240, quiet=False):
     """Запускає актор асинхронно зі стелею витрат і чекає завершення. -> дані запуску (status, defaultDatasetId, usageTotalUsd)."""
     import time as _t
-    r = _apify_call("POST", f"acts/{actor or CP_ACTOR}/runs", token, inp, {"maxTotalChargeUsd": f"{max_usd:.2f}"}, idempotent=False)
+    r = _apify_call("POST", f"acts/{actor}/runs", token, inp, {"maxTotalChargeUsd": f"{max_usd:.2f}"}, idempotent=False)
     run = r.get("data") or {}
     rid = run.get("id")
     if not rid:
         sys.exit(redact(f"Apify не повернув номер запуску: {r}", token)[:240])
     try:
-        with open(CP_LAST_RUN, "w") as f:
+        with open(LAST_RUN, "w") as f:
             f.write(rid)
     except OSError:
         pass
     if not quiet:
-        how = (f"дочитати: {_me()} backfill --run {rid}" if (actor or CP_ACTOR) == CP_ACTOR
-               else "дані запуску — у console.apify.com -> Runs (backfill --run їх не імпортує)")
-        print(f"Запуск Apify {rid} (стеля витрат ${max_usd:.2f}). Якщо обірветься, {how}")
+        print(f"Запуск Apify {rid} (стеля витрат ${max_usd:.2f}). Якщо обірветься, дані запуску — у console.apify.com -> Runs")
     t0, last = _t.time(), 0
     while True:
         st = run.get("status")
         if st in ("SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"):
             return run
         if _t.time() - t0 > wait_min * 60:
-            sys.exit(f"Запуск {rid} іде довше {wait_min} хв. Він працює далі в Apify; пізніше: {_me()} backfill --run {rid}")
-        _t.sleep(CP_POLL)
+            sys.exit(f"Запуск {rid} іде довше {wait_min} хв. Він працює далі в Apify: console.apify.com -> Runs")
+        _t.sleep(RUN_POLL)
         run = (_apify_call("GET", f"actor-runs/{rid}", token) or {}).get("data") or {}
         if not quiet and _t.time() - last > 60:
             last = _t.time()
             print(f"  … {run.get('status')}, {int((_t.time() - t0) / 60)} хв, витрачено ≈ ${float(run.get('usageTotalUsd') or 0):.2f}")
 
 
-def _cp_warn(run, token):
-    """Попередження актора з його звіту OUTPUT (наприклад, «база актора не відповідає»)."""
-    kv = run.get("defaultKeyValueStoreId")
-    if not kv:
-        return []
-    try:
-        req = urllib.request.Request(f"{APIFY_BASE}/key-value-stores/{kv}/records/OUTPUT", headers={"Authorization": "Bearer " + token})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            d = json.loads(r.read().decode("utf-8"))
-        return [str(w) for w in (d.get("warnings") or [])]
-    except (urllib.error.URLError, OSError, ValueError, AttributeError):
-        return []
-
-
-def _cp_explain(run, token, n):
-    if n:
-        return
-    ws = _cp_warn(run, token)
-    usd = float(run.get("usageTotalUsd") or 0)
-    if any("did not answer" in w or "can't reach" in w for w in ws):
-        print("⚠ Актор crawlplant зараз не може дістатися до своєї бази матчів, тому віддав 0 рядків. "
-              f"За матчі нічого не списано (запуск ≈ ${usd:.2f}). Спробуй пізніше.")
-    elif ws:
-        print("⚠ Актор повідомив: " + " | ".join(ws)[:400])
-
-
-def _cp_items(dataset_id, token):
+def _actor_items(dataset_id, token):
     out, off = [], 0
     while True:
         page = _apify_call("GET", f"datasets/{dataset_id}/items", token, None, {"clean": "true", "format": "json", "offset": off, "limit": 5000}, timeout=300)
@@ -135,272 +95,6 @@ def _cp_items(dataset_id, token):
         off += len(page)
         if len(page) < 5000:
             return out
-
-
-def _cp_known():
-    """Імена жінок з бази (model.json): точні, без діакритики, і індекс для скорочених 'Bosio V.'."""
-    if not os.path.exists(MODEL_FILE):
-        return set(), {}, {}
-    elo, _, pt = load_model()
-    if model._CORE_RAW:
-        _FS_LAST.update({"day": model._CORE_RAW["state"]["day"], "last": {p_: pr_[2] for p_, pr_ in model._CORE_RAW["state"]["prof"].items()}})
-    known = {n for n in elo.n if pt.get(n, "W") == "W"}
-    low = defaultdict(set)
-    for n in known:
-        low[_ascii(n).lower()].add(n)
-    return known, {k: next(iter(v)) for k, v in low.items() if len(v) == 1}, _fs_index(elo, pt, "W")
-
-
-def _cp_name(nm, known, low, idx, stat):
-    """Ім'я з Flashscore -> як у базі. Пробує точний збіг, без діакритики, переставлені частини ('Bosio Victoria'), скорочене."""
-    nm = re.sub(r"\s+", " ", str(nm or "")).strip()
-    if not nm:
-        return nm
-    if nm in known:
-        stat["як є"] += 1
-        return nm
-    k = _ascii(nm).lower()
-    if k in low:
-        stat["як є"] += 1
-        return low[k]
-    toks = nm.split()
-    if len(toks) > 1 and re.match(r"^[^\W\d_]\.?$", toks[-1]):
-        r_, ok = _fs_resolve(nm, idx) if idx else (nm, False)
-        stat["скорочене, знайдено" if ok else "скорочене, нове"] += 1
-        return r_
-    for i in range(1, len(toks)):
-        cand = toks[i:] + toks[:i]
-        c = _ascii(" ".join(cand)).lower()
-        if c in low:
-            stat[f"переставлено:{i}"] += 1
-            return low[c]
-    stat["нове ім'я"] += 1
-    return nm
-
-
-def _cp_orient(nm, stat):
-    """Нове ім'я в тому ж порядку, що й знайдені: якщо Flashscore пише 'Прізвище Ім'я', переставляємо, як у базі."""
-    rot = [(int(k.split(":")[1]), v) for k, v in stat.items() if k.startswith("переставлено:")]
-    if not rot:
-        return nm
-    i, n = max(rot, key=lambda x: x[1])
-    if n <= stat.get("як є", 0):
-        return nm
-    toks = nm.split()
-    if len(toks) < 2 or re.match(r"^[^\W\d_]\.?$", toks[-1]):
-        return nm
-    i = min(i, len(toks) - 1)
-    return " ".join(toks[i:] + toks[:i])
-
-
-def _cp_level(it):
-    lv, tn, tour = str(it.get("tourney_level") or "").strip(), str(it.get("tourney_name") or "").strip(), str(it.get("tour") or "").lower()
-    if "itf" in tour or re.match(r"^W\d", tn):
-        m = re.search(r"\bW(\d{2,3})\b", tn) or re.match(r"^(\d{2,3})$", lv)
-        return m.group(1) if m else (lv if lv[:1].isdigit() else "S")
-    return lv
-
-
-def _cp_import(items, from_day=None, label=""):
-    """Записує результати актора в data/wta_matches_cp_*.csv без дублів з базою. -> кількість доданих."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    known, low, idx = _cp_known()
-    if not known:
-        print("⚠ model.json нема: імена не зіставляються з базою. Краще спочатку build.")
-    seen = set(open(CP_SEEN).read().split()) if os.path.exists(CP_SEEN) else set()
-    st, nst = defaultdict(int), defaultdict(int)
-    rows = []
-    for it in items:
-        st["усього"] += 1
-        tour = str(it.get("tour") or "").lower()
-        if tour in ("atp", "itf-men", "challenger-men") or str(it.get("store") or "").lower().startswith("atp"):
-            st["чоловіки (пропущено)"] += 1
-            continue
-        try:
-            d = int(str(it.get("tourney_date") or "").replace("-", "")[:8])
-        except ValueError:
-            st["без дати"] += 1
-            continue
-        w0, l0, score = it.get("winner_name"), it.get("loser_name"), str(it.get("score") or "").strip()
-        if not w0 or not l0 or not score:
-            st["без імен або рахунку"] += 1
-            continue
-        mid = str(it.get("match_id") or "")
-        if mid and mid in seen:
-            st["вже імпортовані раніше"] += 1
-            continue
-        rows.append([it, d, _cp_name(w0, known, low, idx, nst), _cp_name(l0, known, low, idx, nst), score, mid])
-    for r in rows:                       # нові імена в порядку бази і без діакритики, як у Sackmann
-        for j in (2, 3):
-            if r[j] not in known:
-                r[j] = _ascii(_cp_orient(r[j], nst))
-    lo = min((r[1] for r in rows), default=0)
-    ex_pair, ex_tok = defaultdict(list), defaultdict(list)
-    tk = lambda n: {t for t in re.sub(r"[^\w\s]", " ", _ascii(n).lower()).split() if len(t) > 2}
-    for m in load_matches():             # що вже є в базі (Sackmann і імпорт із розкладу), щоб не рахувати матч двічі
-        if m["date"] >= lo - 100 and m["tour"] == "W":
-            ex_pair[frozenset((m["w"], m["l"]))].append(m["date"])
-            for t in tk(m["w"]):
-                ex_tok[t].append((m["date"], tk(m["w"]), tk(m["l"])))
-    out, newp = [], set()
-    for it, d, w, l, score, mid in rows:
-        if any(abs(_days(d) - _days(x)) <= 10 for x in ex_pair.get(frozenset((w, l)), [])):
-            st["вже є в базі"] += 1
-            continue
-        tw, tl = tk(w), tk(l)
-        if any(abs(_days(d) - _days(x)) <= 10 and (a_ & tw) and (b_ & tl) for t in tw for x, a_, b_ in ex_tok.get(t, [])):
-            st["вже є в базі (скорочене ім'я)"] += 1
-            continue
-        key = (frozenset((w, l)), d)
-        if key in newp:
-            st["дубль у відповіді"] += 1
-            continue
-        newp.add(key)
-        if from_day and _days(d) < from_day - 7:
-            st["раніше за початок"] += 1
-            continue
-        out.append([it.get("tourney_id", ""), it.get("tourney_name", ""), it.get("surface") or "", it.get("draw_size") or "", _cp_level(it), d,
-                    it.get("match_num") or "", w, l, it.get("winner_rank") or "", it.get("loser_rank") or "", score, it.get("best_of") or 3,
-                    str(it.get("round") or "").strip().upper(), it.get("winner_entry") or "", it.get("loser_entry") or "", mid])
-        if mid:
-            seen.add(mid)
-        st["додано"] += 1
-        st["з них кваліфікація"] += str(it.get("round") or "").strip().upper().startswith("Q")
-    if out:
-        from .. import expguard
-        from ..util import atomic_new_csv
-        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        header = ["tourney_id", "tourney_name", "surface", "draw_size", "tourney_level", "tourney_date", "match_num", "winner_name", "loser_name",
-                  "winner_rank", "loser_rank", "score", "best_of", "round", "winner_entry", "loser_entry", "match_id"]
-        try:
-            with expguard.import_scope("cp-import") as ctx:          # блокування, imports_log.jsonl, під час експерименту — класифікація M7
-                n = 0
-                while True:
-                    fn = os.path.join(DATA_DIR, f"wta_matches_cp_{label or stamp}{'' if n == 0 else '_' + str(n)}.csv")
-                    if not os.path.exists(fn):
-                        expguard.guard_write("import", fn)
-                        try:
-                            with atomic_new_csv(fn, header, len(out)) as wr:     # .part -> перевірка -> публікація без перезапису
-                                wr.writerows(sorted(out, key=lambda r: (r[5], r[1], r[13])))
-                            break
-                        except FileExistsError:
-                            pass
-                    n += 1
-                expguard.register_new_file(ctx, fn, len(out))
-        except expguard.ExperimentGuard as e:
-            print("ІМПОРТ НЕ ВИКОНАНО (захист експерименту):", e)
-            return 0
-        with open(CP_SEEN, "w") as f:
-            f.write("\n".join(sorted(seen)))
-        print("Записано:", os.path.relpath(fn, HERE), f"({len(out)} матчів)")
-    print("Підсумок:", ", ".join(f"{k} {v}" for k, v in st.items() if v))
-    tot = sum(nst.values())
-    if tot:
-        print("Імена:", ", ".join(f"{k} {v}" for k, v in sorted(nst.items(), key=lambda x: -x[1])), f"(усього {tot})")
-    return st["додано"]
-
-
-def _cp_estimate(d0, d1, tours):
-    months = max((d1 - d0 + 1) / 30.4, 0.1)
-    n = int(sum(CP_PER_MONTH.get(t, 1000) for t in tours) * months)
-    return n, n * CP_PRICE
-
-
-def backfill_cmd(a):
-    """Поповнити базу результатами за період (з кваліфікацією). Без --yes лише показує кошторис і нічого не витрачає."""
-    today = datetime.date.today()
-    def pday(s_, dflt):
-        if not s_:
-            return dflt
-        s_ = str(s_).strip()
-        if re.match(r"^-\d+$", s_):
-            return today.toordinal() + int(s_)
-        try:
-            return datetime.date(int(s_[:4]), int(s_[5:7]), int(s_[8:10])).toordinal()
-        except ValueError:
-            sys.exit("Дата у форматі РРРР-ММ-ДД або -7 (сім днів тому)")
-    if a.file:
-        with open(a.file, encoding="utf-8") as f:
-            items = json.load(f) if a.file.lower().endswith(".json") else list(csv.DictReader(f))
-        added = _cp_import(items)
-    elif a.run:
-        token = _apify_token()
-        run = (_apify_call("GET", f"actor-runs/{a.run}", token) or {}).get("data") or {}
-        if run.get("status") not in ("SUCCEEDED", "ABORTED", "TIMED-OUT", "FAILED"):
-            sys.exit(f"Запуск {a.run} ще йде ({run.get('status')}). Спробуй пізніше.")
-        items = _cp_items(run["defaultDatasetId"], token)
-        print(f"Запуск {a.run}: {run.get('status')}, матчів {len(items)}, витрачено ≈ ${float(run.get('usageTotalUsd') or 0):.2f}")
-        added = _cp_import(items)
-    else:
-        d0 = pday(a.date_from, None)
-        if d0 is None:
-            last = _base_last_day()
-            d0 = last - 7 if last else today.toordinal() - 30
-        d1 = pday(a.date_to, today.toordinal())
-        tours = a.tours or CP_TOURS
-        if a.sample:
-            d0, d1, n_est, usd = today.toordinal() - 14, today.toordinal(), 30, 30 * CP_PRICE
-        else:
-            n_est, usd = _cp_estimate(d0, d1, tours)
-        mx = a.max or (30 if a.sample else int(n_est * 1.3) + 50)
-        cap = round(max(mx * CP_PRICE * 1.6 + 0.02, 0.05), 2)
-        print(f"Поповнення бази: {_dstr(d0)} – {_dstr(d1)}, тури: {', '.join(tours)}")
-        print(f"Очікувано ≈ {n_est} матчів ≈ ${usd:.2f} (ціна ${CP_PRICE} за матч). Стеля: {mx} матчів, не більше ${cap:.2f}."
-              + (" Плюс 5 матчів розкладу, щоб побачити його формат (≤ $0.03)." if a.sample else ""))
-        if not a.yes:
-            print(f"Нічого не запущено. Щоб запустити: {_me()} backfill --from {_dstr_iso(d0)} --to {_dstr_iso(d1)}" + (" --sample" if a.sample else "") + " --yes")
-            return
-        token = _apify_token()
-        inp = {"sackmannFile": "matches", "years": [], "tours": tours, "dateFrom": _dstr_iso(d0), "dateTo": _dstr_iso(d1), "maxItems": mx}
-        run = _cp_run(inp, token, cap)
-        items = _cp_items(run["defaultDatasetId"], token) if run.get("defaultDatasetId") else []
-        print(f"Готово: {run.get('status')}, матчів {len(items)}, витрачено ≈ ${float(run.get('usageTotalUsd') or 0):.2f}")
-        _cp_explain(run, token, len(items))
-        if not items:
-            return
-        if a.sample:
-            _cp_sample_report(items)
-            up = _cp_run({"sackmannFile": "upcoming", "years": [], "tours": ["itf-women"], "maxItems": 5}, token, 0.03, wait_min=15, quiet=True)
-            ui = _cp_items(up["defaultDatasetId"], token) if up.get("defaultDatasetId") else []
-            print(f"\nРозклад (upcoming), {len(ui)} матчів, поля: {', '.join(sorted(ui[0])) if ui else '-'}")
-            for it in ui[:3]:
-                print("  " + json.dumps({k: v for k, v in it.items() if v not in (None, "")}, ensure_ascii=False)[:400])
-            return
-        fn = os.path.join(DATA_DIR, f"cp_raw_{_dstr_iso(d0)}_{_dstr_iso(d1)}.json")
-        with open(fn, "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False)
-        added = _cp_import(items, d0, f"{_dstr_iso(d0)}_{_dstr_iso(d1)}")
-    if added and not a.no_build:
-        print("Перебудова моделі (кілька хвилин)...")
-        build_or_skip(a)
-    elif added:
-        print(f"Далі: {_me()} build")
-
-
-def _cp_sample_report(items):
-    """Пробний запуск: показує, як виглядають дані, і як імена лягають на базу. У базу нічого не пише."""
-    known, low, idx = _cp_known()
-    nst = defaultdict(int)
-    rounds = defaultdict(int)
-    print("\nПриклад рядків (як бот їх запише):")
-    for i, it in enumerate(items):
-        w, l = _cp_name(it.get("winner_name"), known, low, idx, nst), _cp_name(it.get("loser_name"), known, low, idx, nst)
-        rounds[str(it.get("round") or "?")] += 1
-        if i < 8:
-            print(f"  {it.get('tourney_date')} | {str(it.get('tourney_name'))[:22]} | рівень {it.get('tourney_level')}→{_cp_level(it)} | {it.get('round')} | "
-                  f"{it.get('winner_name')} → {w} | {it.get('loser_name')} → {l} | {it.get('score')} | tour={it.get('tour')}")
-    print("Раунди:", ", ".join(f"{k} {v}" for k, v in sorted(rounds.items(), key=lambda x: -x[1])))
-    print("Імена:", ", ".join(f"{k} {v}" for k, v in sorted(nst.items(), key=lambda x: -x[1])))
-    print("Надішли цей вивід у чат: перед повним запуском перевіримо формат.")
-
-
-def _base_last_day():
-    ds = [m["date"] for m in load_matches() if m["tour"] == "W" and not m["fs"]]
-    return _days(max(ds)) if ds else None
-
-
-def _dstr_iso(day):
-    return datetime.date.fromordinal(day).isoformat()
 
 
 # ---------- матчі гравчинь-кандидаток (Apify sports-odds-lab/tennis-odds-results) ----------
@@ -477,8 +171,8 @@ def sol_fill(names, token, max_usd, years=None, quiet=False):
     years = years or [str(datetime.date.today().year)]
     inp = {"mode": "players", "players": names, "years": years, "tours": ["ITF", "WTA", "CHALLENGER"], "formats": ["SINGLES"],
            "includeQualifying": True, "includeOdds": True, "markets": ["totalGames"], "includeRankings": False, "maxMatches": 0}
-    run = _cp_run(inp, token, max_usd, wait_min=60, quiet=quiet, actor=SOL_ACTOR)
-    items = _cp_items(run["defaultDatasetId"], token) if run.get("defaultDatasetId") else []
+    run = _actor_run(SOL_ACTOR, inp, token, max_usd, wait_min=60, quiet=quiet)
+    items = _actor_items(run["defaultDatasetId"], token) if run.get("defaultDatasetId") else []
     usd = float(run.get("usageTotalUsd") or 0)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     os.makedirs(DATA_DIR, exist_ok=True)

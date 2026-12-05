@@ -128,26 +128,6 @@ class DomCollector:
         return {i: w.get(i, 0.0) for i in range(self.K)}
 
 
-def dom_share(elo, tot, n1, n2, surf, tour, r1=None, r2=None):
-    """(частка геймів фаворита, чи фаворит = n1, звідки оцінка)."""
-    pm = elo.prob(n1, n2, surf)
-    fav_is_1 = pm >= 0.5
-    fav, oth = (n1, n2) if fav_is_1 else (n2, n1)
-    rf, ro = (r1, r2) if fav_is_1 else (r2, r1)
-    if tot.dom and tot.dom.get("w"):
-        x = dom_features(elo, tot.dom["form"], fav, oth, surf, rf, ro)
-        sh = sum(w * xi for w, xi in zip(tot.dom["w"], x))
-        return min(max(sh, 0.5), 0.95), fav_is_1, "модель домінування (Elo+форма+досвід+ранг)"
-    return tot.p_game(tour, max(pm, 1 - pm)), fav_is_1, "середня за Elo"
-
-
-_dist_cache = {}
-
-
-def _pu_from_dist(d, line):
-    return sum(v for t, v in d.items() if t < line)
-
-
 def _state_label(f1, o1):
     """Стан після 1-го сету з боку фаворита."""
     if f1 > o1:

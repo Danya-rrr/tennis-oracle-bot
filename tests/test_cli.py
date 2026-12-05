@@ -1,6 +1,6 @@
 """Командний рядок і точки входу: усі команди розбираються, диспетчер повний, itf_bot.py / python -m itfbot працюють із будь-якого cwd,
 синтаксис сумісний з Python 3.8, межі шарів не порушені."""
-import ast, os, re, subprocess, sys, tempfile, unittest
+import argparse, ast, os, re, subprocess, sys, tempfile, unittest
 
 from helpers import ROOT, run_cli
 
@@ -22,34 +22,16 @@ def commands_from_help():
 
 
 class Dispatcher(unittest.TestCase):
-    def test_every_parser_command_is_dispatched_and_vice_versa(self):
-        src = open(os.path.join(PKG, "cli.py"), encoding="utf-8").read()
-        tree = ast.parse(src)
-        main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
-        keys = set()
-        for n in ast.walk(main):
-            if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Dict):
-                keys |= {k.value for k in n.value.keys if isinstance(k, ast.Constant)}
-        self.assertEqual(set(commands_from_help()), keys)
-
-    def test_dispatcher_targets_exist_and_are_callable(self):
+    def test_every_command_has_a_callable_handler(self):
         from itfbot import cli
-        src = open(os.path.join(PKG, "cli.py"), encoding="utf-8").read()
-        tree = ast.parse(src)
-        main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
-        names = set()
-        for n in ast.walk(main):
-            if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Dict):
-                for v in n.value.values:
-                    for c in ast.walk(v):
-                        if isinstance(c, ast.Call) and isinstance(c.func, ast.Name):
-                            names.add(c.func.id)
-        for nm in names:
-            self.assertTrue(callable(getattr(cli, nm, None)) or nm in ("range",), nm)
+        sub = next(a for a in cli.build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+        self.assertEqual(set(commands_from_help()), set(sub.choices))
+        for name, p in sub.choices.items():
+            self.assertTrue(callable(p.get_default("fn")), name)
 
     def test_help_for_every_command(self):
         cmds = commands_from_help()
-        self.assertGreaterEqual(len(cmds), 37)
+        self.assertEqual(len(cmds), 26, cmds)
         for c in cmds:
             code, out, err = run_cli(c, "--help")
             self.assertEqual(code, 0, (c, err))
@@ -71,7 +53,8 @@ class Dispatcher(unittest.TestCase):
 
 class SyntaxAndLayering(unittest.TestCase):
     def test_python38_syntax(self):
-        for p in list(py_files()) + [os.path.join(ROOT, "itf_bot.py"), os.path.join(ROOT, "tools", "oddspapi_probe.py")]:
+        tools = [os.path.join(ROOT, "tools", f) for f in os.listdir(os.path.join(ROOT, "tools")) if f.endswith(".py")]
+        for p in list(py_files()) + [os.path.join(ROOT, "itf_bot.py")] + tools:
             src = open(p, encoding="utf-8").read()
             try:
                 ast.parse(src, filename=p, feature_version=(3, 8))

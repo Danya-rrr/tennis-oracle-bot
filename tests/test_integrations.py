@@ -4,9 +4,9 @@ import datetime, json, os, urllib.error, unittest
 from helpers import TmpCase, run_cli
 from netfake import FakeNet, http_error
 from itfbot.integrations import apify, oddspapi, telegram
-from itfbot.integrations.apify import _apify_call, _apify_token, _cp_level, _cp_name, _cp_orient, _sol_to_fs
+from itfbot.integrations.apify import _apify_call, _apify_token, _sol_to_fs
 from itfbot.integrations.oddspapi import (
-    OddsApiError, _op_book, _op_day, _op_find, _op_fx, _op_get, _op_list, _op_market_map, _op_norm, _op_price, _op_ts,
+    OddsApiError, _op_book_full, _op_day, _op_fx, _op_get, _op_list, _op_market_map, _op_norm, _op_price, _op_ts,
     _op_usage, oddspapi_prepare, oddspapi_quotes,
 )
 from itfbot.integrations.telegram import tg_send
@@ -207,7 +207,7 @@ class ApifyFailureModes(TmpCase):
             def h(url, *a, err=err):
                 raise err(url)
             with FakeNet(h) as net, self.assertRaises(SystemExit) as cm:
-                apify._cp_run({}, "TOK", 1.0, quiet=True)
+                apify._actor_run("some~actor", {}, "TOK", 1.0, quiet=True)
             self.assertEqual(len(net.calls), 1)
             self.assertIn("Запуск міг уже початись", str(cm.exception))
 
@@ -304,32 +304,6 @@ class ApifyTests(TmpCase):
 
 
 class ApifyParsing(unittest.TestCase):
-    def test_cp_name_exact_ascii_and_rotated(self):
-        known = {"Victoria Bosio", "Zoë Hives"}
-        low = {"victoria bosio": "Victoria Bosio", "zoe hives": "Zoë Hives"}
-        st = {}
-        from collections import defaultdict
-        st = defaultdict(int)
-        self.assertEqual(_cp_name("Victoria Bosio", known, low, {}, st), "Victoria Bosio")
-        self.assertEqual(_cp_name("Zoe Hives", known, low, {}, st), "Zoë Hives")
-        self.assertEqual(_cp_name("Bosio Victoria", known, low, {}, st), "Victoria Bosio")
-        self.assertEqual(_cp_name("  Somebody   New ", known, low, {}, st), "Somebody New")
-        self.assertEqual(_cp_name("", known, low, {}, st), "")
-        self.assertEqual(st["як є"], 2)
-        self.assertEqual(st["нове ім'я"], 1)
-
-    def test_cp_orient_follows_majority_rotation(self):
-        self.assertEqual(_cp_orient("Kovacs Anna", {"переставлено:1": 5, "як є": 1}), "Anna Kovacs")
-        self.assertEqual(_cp_orient("Kovacs Anna", {"як є": 5}), "Kovacs Anna")
-        self.assertEqual(_cp_orient("Kovacs Anna", {"переставлено:1": 2, "як є": 4}), "Kovacs Anna")
-        self.assertEqual(_cp_orient("Kovacs A.", {"переставлено:1": 5}), "Kovacs A.")
-
-    def test_cp_level(self):
-        self.assertEqual(_cp_level({"tour": "ITF Women", "tourney_name": "W35 Antalya"}), "35")
-        self.assertEqual(_cp_level({"tour": "itf", "tourney_name": "Foo", "tourney_level": "25"}), "25")
-        self.assertEqual(_cp_level({"tour": "itf", "tourney_name": "Foo", "tourney_level": "?"}), "S")
-        self.assertEqual(_cp_level({"tour": "WTA", "tourney_level": "P"}), "P")
-
     def test_sol_to_fs_valid_and_rejections(self):
         ok = {"status": "finished", "format": "singles", "sets": [[6, 1], [6, 2]], "winner": 2, "player1": "A", "player2": "B",
               "gender": "WOMEN", "tournament": "W15 Foo (Turkey)", "startTime": "2026-11-12T10:00:00", "matchId": 7, "qualification": True}
@@ -460,6 +434,12 @@ class OddsPapiClient(OddsPapiBase):
         self.assertEqual(_op_usage(), 0)
 
 
+def _op_book(mk, books, slug):
+    """(«менше», переможець) однієї контори без «більше»."""
+    r = _op_book_full(mk, books, slug)
+    return (r[0], r[1]) if r else None
+
+
 class OddsPapiParsing(unittest.TestCase):
     def test_list_and_fx_and_norm(self):
         self.assertEqual(_op_list([{"a": 1}, 5, {"b": 2}]), [{"a": 1}, {"b": 2}])
@@ -544,34 +524,6 @@ class OddsPapiParsing(unittest.TestCase):
         books = {"b": {"markets": {"1": {"outcomes": {"1": self.price(1.5)}}, "2": {"outcomes": {"1": self.price(1.9)}}}}}
         self.assertIsNone(_op_book(mk, books, "b"))
 
-    def test_find_fixture_by_names_with_swap_and_ties(self):
-        from itfbot.util import _tokset
-        fx = [{"id": 1, "t1": _tokset("Anna Blinkova"), "t2": _tokset("Hind Heddar"), "day": 100},
-              {"id": 2, "t1": _tokset("Maria Smith"), "t2": _tokset("Eva Jones"), "day": 100}]
-        op = {"fx": fx}
-        f, swap = _op_find(op, _tokset("Blinkova"), _tokset("Heddar"), 100)
-        self.assertEqual((f["id"], swap), (1, False))
-        f, swap = _op_find(op, _tokset("Heddar"), _tokset("Blinkova"), 101)
-        self.assertEqual((f["id"], swap), (1, True))
-        self.assertIsNone(_op_find(op, _tokset("Blinkova"), _tokset("Heddar"), 105))     # дата задалеко
-        self.assertIsNone(_op_find(op, _tokset("Nobody"), _tokset("Heddar"), 100))
-        op2 = {"fx": fx + [dict(fx[0], id=3)]}
-        self.assertIsNone(_op_find(op2, _tokset("Blinkova"), _tokset("Heddar"), 100))     # неоднозначно: не вгадуємо
-
-
-class OddsPapiSameNamePairs(unittest.TestCase):
-    def test_start_time_separates_same_surname_pairs(self):
-        from itfbot.util import _tokset
-        fx = [{"id": "A", "t1": _tokset("Garcia Maria"), "t2": _tokset("Lopez Carla"), "day": 100, "ts": 1_000_000.0},
-              {"id": "B", "t1": _tokset("Garcia Lucia"), "t2": _tokset("Lopez Elena"), "day": 100, "ts": 1_000_000.0 + 9 * 3600}]
-        op = {"fx": fx}
-        t1, t2 = _tokset("Garcia"), _tokset("Lopez")
-        self.assertIsNone(_op_find(op, t1, t2, 100))                              # без часу: два однаково добрих збіги, не вгадуємо
-        self.assertEqual(_op_find(op, t1, t2, 100, 1_000_000.0 + 600)[0]["id"], "A")
-        self.assertEqual(_op_find(op, t1, t2, 100, 1_000_000.0 + 9 * 3600)[0]["id"], "B")
-        self.assertIsNone(_op_find(op, t1, t2, 100, 1_000_000.0 + 40 * 3600))      # жодного матчу в цей час
-
-
 F1_TS = datetime.datetime(2026, 11, 14, 9, 0, tzinfo=datetime.timezone.utc).timestamp()      # старт фікстури F1 у OddsPapiFlow
 
 
@@ -596,12 +548,11 @@ class OddsPapiFlow(OddsPapiBase):
         raise AssertionError(url)
 
     def test_prepare_and_quotes_orient_odds_to_requested_order(self):
-        from itfbot.util import _tokset
         day = datetime.date(2026, 11, 14).toordinal()
         with FakeNet(self.handler) as net:
             op = oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None))
             self.assertEqual([f["id"] for f in op["fx"]], ["F1"])               # парні і чоловічі відсіяні
-            g = oddspapi_quotes(op, _tokset("Anna Blinkova"), _tokset("Hind Heddar"), day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
+            g = oddspapi_quotes(op, day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
         self.assertEqual(g["gate"], "EXACT")
         self.assertEqual(g["quoted"], [("U", 16.5, 2.1)])
         # у OddsPapi перший Heddar (1.2), другий Blinkova (4.5); ми питали Blinkova-Heddar: кефи міняються місцями
@@ -629,13 +580,12 @@ class OddsPapiFlow(OddsPapiBase):
         """T-016: odds_oddspapi.csv відкритий в Excel: кефи вже оплачено й отримано — використовуємо, попередження в stderr."""
         import contextlib, io
         from unittest import mock
-        from itfbot.util import _tokset
         day = datetime.date(2026, 11, 14).toordinal()
         err = io.StringIO()
         with FakeNet(self.handler), contextlib.redirect_stderr(err), \
                 mock.patch.object(oddspapi, "_op_log", side_effect=PermissionError("used by another process")):
             op = oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None))
-            g = oddspapi_quotes(op, _tokset("Anna Blinkova"), _tokset("Hind Heddar"), day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
+            g = oddspapi_quotes(op, day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
         self.assertEqual(g["quoted"], [("U", 16.5, 2.1)])
         self.assertIn("Кефи OddsPapi не записано", err.getvalue())
 
@@ -655,22 +605,20 @@ class OddsPapiFlow(OddsPapiBase):
         self.assertEqual([f["id"] for f in op["fx"]], ["F1"])
 
     def test_unknown_pair_counts_nofix(self):
-        from itfbot.util import _tokset
         day = datetime.date(2026, 11, 14).toordinal()
         with FakeNet(self.handler):
             op = oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None))
-            self.assertIsNone(oddspapi_quotes(op, _tokset("Nobody Here"), _tokset("Other Person"), day, F1_TS, match=_m("Nobody Here", "Other Person")))
+            self.assertIsNone(oddspapi_quotes(op, day, F1_TS, match=_m("Nobody Here", "Other Person")))
         self.assertEqual(op["nofix"], 1)
         self.assertEqual(op["rej"], 1)
 
     def test_budget_exhausted_skips_without_request(self):
-        from itfbot.util import _tokset
         day = datetime.date(2026, 11, 14).toordinal()
         with FakeNet(self.handler) as net:
             op = oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=1, oddspapi_month_cap=None))
-            oddspapi_quotes(op, _tokset("Anna Blinkova"), _tokset("Hind Heddar"), day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
+            oddspapi_quotes(op, day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
             n = len(net.calls)
-            g = oddspapi_quotes(op, _tokset("Anna Blinkova"), _tokset("Hind Heddar"), day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
+            g = oddspapi_quotes(op, day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
         self.assertTrue(g["skip"])
         self.assertEqual(len(net.calls), n)
 

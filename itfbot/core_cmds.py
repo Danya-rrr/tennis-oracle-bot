@@ -13,7 +13,7 @@ from .integrations.oddspapi import (
     _op_report, _op_usage, _op_watch_item, _op_watch_save, oddspapi_prepare, oddspapi_quotes, _start_ts,
 )
 from . import matchgate as _gate
-from .integrations.telegram import _mark, _tg_messages, full_short, tg_send, tg_send_many
+from .integrations.telegram import _mark, _tg_messages, full_short, tg_send_many
 from . import multis as _multis
 from .journals.core_log import core_log
 from .journals import predictions as _pred
@@ -115,7 +115,7 @@ def card_cmd(a):
         op = oddspapi_prepare(day, day, a) if ts_c is not None else None     # без часу матч не зіставити: платний запит марний
         if ts_c is None:
             print("OddsPapi: без часу старту матч не можна однозначно зіставити; кефи не взято. Дай --date 2026-11-14T09:00:00 (UTC) і --tournament.")
-        g = (oddspapi_quotes(op, _tokset(a.p1) | _tokset(got[0][0]), _tokset(a.p2) | _tokset(got[1][0]), day, ts_c,
+        g = (oddspapi_quotes(op, day, ts_c,
                              match=_match_info([(got[0][0], got[1][0]), (a.p1, a.p2)], a.tournament, bool(a.qual), ts=ts_c)) if op and ts_c is not None else None)
         if g and g.get("skip"):
             print(f"OddsPapi: денний бюджет запитів вичерпано ({_op_usage(day=True)} сьогодні). Кефи введи вручну або завтра.")
@@ -233,7 +233,7 @@ def core_scan_cmd(a):
         if op and not quoted:            # кефи з OddsPapi беремо лише для матчів, які вже пройшли відбір: так ощадимо запити
             ev0 = core_match(ctx, n1, n2, _surf_norm(it.get("surface")), day, q, s1, s2, None, [], tax, bankroll, min_share, min_score)
             if _is_sel(ev0["verdict"]):
-                g = oddspapi_quotes(op, _tokset(h) | _tokset(n1), _tokset(w_) | _tokset(n2), day, _start_ts(it),
+                g = oddspapi_quotes(op, day, _start_ts(it),
                                     match=_match_info([(n1, n2), (h, w_)], str(it.get("tournament", "")), _truthy(it.get("isQualification")),
                                                       (str(it.get("tournamentStage", "")), str(it.get("tournamentCategory", ""))), it.get("matchId"), _start_ts(it)))
                 if g and g.get("skip"):

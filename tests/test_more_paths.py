@@ -84,7 +84,7 @@ class CardPrint(ModelCase):
         self.assertIn("База закінчується", out)
 
 
-class CpRunPolling(TmpCase):
+class ActorRunPolling(TmpCase):
     def test_polls_until_finished_and_remembers_run_id(self):
         states = iter(["RUNNING", "RUNNING", "SUCCEEDED"])
 
@@ -95,31 +95,24 @@ class CpRunPolling(TmpCase):
                 return {"data": {"id": "run9", "status": next(states), "defaultDatasetId": "d", "usageTotalUsd": 0.02}}
             raise AssertionError(url)
         with FakeNet(h) as net:
-            run = apify._cp_run({"x": 1}, "TOK", 0.5, wait_min=5, quiet=True)
+            run = apify._actor_run("some~actor", {"x": 1}, "TOK", 0.5, wait_min=5, quiet=True)
         self.assertEqual(run["status"], "SUCCEEDED")
-        self.assertEqual(open(apify.CP_LAST_RUN).read(), "run9")
+        self.assertEqual(open(apify.LAST_RUN).read(), "run9")
         self.assertEqual(len(net.calls), 4)
 
     def test_missing_run_id_exits(self):
         with FakeNet(lambda *a: {"data": {}}):
             with self.assertRaises(SystemExit):
-                apify._cp_run({}, "TOK", 0.5, quiet=True)
+                apify._actor_run("some~actor", {}, "TOK", 0.5, quiet=True)
 
-    def test_backfill_run_still_running_exits_with_hint(self):
-        open(apify.TOKEN_FILE, "w").write("tok")
-        with FakeNet(lambda *a: {"data": {"status": "RUNNING"}}):
-            code, _, err = run_cli("backfill", "--run", "abc")
-        self.assertNotEqual(code, 0)
-        self.assertIn("ще йде", err)
-
-    def test_cp_items_paginates(self):
+    def test_actor_items_paginates(self):
         pages = {0: [{"i": n} for n in range(5000)], 5000: [{"i": 5000}]}
 
         def h(url, *a):
             off = int(re.search(r"offset=(\d+)", url).group(1))
             return pages.get(off, [])
         with FakeNet(h) as net:
-            items = apify._cp_items("d1", "TOK")
+            items = apify._actor_items("d1", "TOK")
         self.assertEqual(len(items), 5001)
         self.assertEqual(len(net.calls), 2)
 
