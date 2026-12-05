@@ -12,6 +12,8 @@
 """
 import bisect, math
 
+from . import market_ref as _ref
+
 CAL_ID = "iso-2026-11-24"
 KNOTS = ((0.000, 0.000), (0.071, 0.059), (0.125, 0.134), (0.184, 0.257), (0.229, 0.301), (0.280, 0.339), (0.326, 0.382),
          (0.377, 0.415), (0.425, 0.442), (0.476, 0.482), (0.524, 0.494), (0.596, 0.534), (0.695, 0.598), (0.774, 0.681),
@@ -77,31 +79,79 @@ def table(ev, tax):
             for L, p, pl, _need in ev["lines"] if p is not None and pl is not None and L in TABLE_LINES + NO_ADVICE_LINES]
 
 
+def real_price(ev: dict, L: float, k: float, tax: float) -> float | None:
+    """Кэф из real_quote без налога конторы."""
+    got = real_quote(ev, L, k, tax)
+    return got[0] if got else None
+
+
+def real_quote(ev: dict, L: float, k: float, tax: float) -> tuple[float, float] | None:
+    """Фактический кэф «меньше L», который не ниже порога k (порог посчитан для налога tax). Источники: ev["bets"]
+    (OddsPapi, --lines, --odds) и ev["real"] = [(линия, кэф, налог конторы)] — --quote в card; кэф конторы с другим
+    налогом сравнивается после налога. -> (кэф конторы, её налог) или None."""
+    got = [(b["odds"], tax) for b in ev.get("bets", ()) if b.get("kind") == "U" and b.get("key") == L and b.get("odds")]
+    got += [(odds, t) for line, odds, t in ev.get("real", ()) if line == L]
+    ok = [(odds * (1.0 - t), odds, t) for odds, t in got if odds * (1.0 - t) >= k * (1.0 - tax) - 1e-9]
+    return max(ok)[1:] if ok else None
+
+
+def advisable(ev: dict, L: float, p: float, k: float, tax: float) -> bool:
+    """Можно ли советовать «меньше L» с порогом k: False — по таблице market_ref такого кэфа почти не бывает (выше p90)
+    и фактического кэфа не ниже порога нет. Нет данных о рынке — советовать можно (с пометкой). p — сырая P модели."""
+    return _ref.reachable(L, p, k) is not False or real_price(ev, L, k, tax) is not None
+
+
+def market_note(ev: dict, L: float, p: float, k: float, tax: float, share: bool = False) -> str:
+    """Что дают конторы на «меньше L» рядом с порогом k: «обычно p50, до p90» или «нет данных о рынке»
+    (share=True добавляет долю матчей, где линию давали; в Telegram процентов нет — T-029)."""
+    got = _ref.lookup(L, p)
+    if got is None:
+        part = _ref.LINE_SHARE.get(L) if share else None
+        return "нет данных о рынке" + (f"; линия в {part:.0%} матчей" if part is not None else "")
+    txt = f"обычно {got[0]:.2f}, до {got[1]:.2f}"
+    real = real_quote(ev, L, k, tax) if _ref.reachable(L, p, k) is False else None
+    if not real:
+        return txt
+    other = f" при налоге {real[1]:.0%}" if abs(real[1] - tax) > 1e-9 else ""      # иначе кэф ниже порога выглядит ошибкой
+    return f"{txt}; сейчас есть @{real[0]:.2f}{other}"
+
+
 def table_text(ev, tax):
-    """Строки таблицы для консоли и Telegram. «—»: такого кэфа не бывает (> TABLE_MAX_ODDS)."""
+    """Строки таблицы для консоли. «—»: такого кэфа не бывает (> TABLE_MAX_ODDS). У «меньше» с порогом — что обычно дают
+    конторы (market_note); порог, которого почти не бывает, помечен словами и без ★."""
     from .config import ODDS_HI, ODDS_LO
 
-    def side(name, p, k, bad):
+    def side(name: str, p: float, k: float | None, bad: bool) -> str:
         if not k or k > TABLE_MAX_ODDS:
             return f"{name} {p:.0%} —"
         return f"{name} {p:.0%} от {k:.2f}{'★' if ODDS_LO <= k <= ODDS_HI and not bad else ''}"   # ★ на ненадёжной линии выглядела бы советом
 
+    def under_side(L: float, pu: float, k: float | None, bad: bool) -> str:
+        if not k or k > TABLE_MAX_ODDS:
+            return side("меньше", pu, k, bad)
+        note = market_note(ev, L, raw[L], k, tax, share=True)
+        if advisable(ev, L, raw[L], k, tax):
+            return f"{side('меньше', pu, k, bad)} ({note})"
+        return f"{side('меньше', pu, k, True)} (такого кэфа почти не бывает: {note})"
+
+    raw = {L: p for L, p, _pl, _n in ev["lines"]}
     out = []
     for L, pu, ku, po, ko in table(ev, tax):
         bad = L in NO_ADVICE_LINES
-        out.append(f"{L:g}{' (ненадёжна)' if bad else ''}: {side('меньше', pu, ku, bad)} · {side('больше', po, ko, bad)}")
+        head = f"{L:g}{' (ненадёжна)' if bad else ''}"
+        out.append(f"{head}: {under_side(L, pu, ku, bad)} · {side('больше', po, ko, bad)}")
     return out
 
 
 def entries(ev, tax, max_odds=5.0):
-    """[(линия, минимальный кэф)] для строки «СТАВИТЬ»: только линии, где такой кэф реально бывает (≤ max_odds), самый низкий первым.
-    Линии NO_ADVICE_LINES не советуются."""
+    """[(линия, минимальный кэф)] для строки «СТАВИТЬ»: только линии, где такой кэф реально бывает (≤ max_odds
+    и advisable: не выше p90 рынка либо уже есть у конторы), самый низкий первым. NO_ADVICE_LINES не советуются."""
     out = []
     for L, p, pl, _need in ev["lines"]:
         if p is None or pl is None or L in NO_ADVICE_LINES:
             continue
         k = need(p, pl, tax)
-        if k and k <= max_odds and under(p) >= 0.20:
+        if k and k <= max_odds and under(p) >= 0.20 and advisable(ev, L, p, k, tax):
             out.append((L, k))
     return sorted(out, key=lambda t: t[1])
 
@@ -139,13 +189,21 @@ def live_needs(ev, tax, L, scores=LIVE_SCORES):
 
 
 def live_line(ev, tax):
-    """Линия для лайв-таблицы: первая «СТАВИТЬ» из диапазона 1.43–2.00, иначе ближайшая к 65 %."""
+    """Линия для лайв-таблицы: первая «СТАВИТЬ» из диапазона 1.43–2.00, иначе ближайшая к 65 % среди линий, чей
+    предматчевый порог не выше TABLE_MAX_ODDS и в конторах бывает (advisable). Таких нет — None."""
     from .config import ODDS_HI, ODDS_LO
     en = entries(ev, tax)
     pri = [L for L, k in en if ODDS_LO <= k <= ODDS_HI]
     if pri:
         return max(pri)
-    return main_line({L: under(p) for L, p, _pl, _n in ev["lines"] if p is not None and L not in NO_ADVICE_LINES})
+    rest = {}
+    for L, p, pl, _n in ev["lines"]:
+        if p is None or pl is None or L in NO_ADVICE_LINES:
+            continue
+        k = need(p, pl, tax)
+        if k and k <= TABLE_MAX_ODDS and advisable(ev, L, p, k, tax):
+            rest[L] = under(p)
+    return main_line(rest)
 
 
 def brief(ev, tax):
@@ -154,7 +212,8 @@ def brief(ev, tax):
     rows = table_text(ev, tax)
     if not rows:
         return ["прогноза на тотал нет"]
-    out = ["тотал — шанс и с какого кэфа ставить (кэф ниже порога — не ставить; «больше» на истории не проверено):"]
+    out = ["тотал — шанс и с какого кэфа ставить (кэф ниже порога — не ставить; «больше» на истории не проверено; "
+           "«обычно X, до Y» — кэфы «меньше» в конторах: половина и 9 из 10 матчей не выше):"]
     out += ["  " + ln for ln in rows]
     L = live_line(ev, tax)
     lv = [(s, k) for s, k in live_needs(ev, tax, L) if k and k <= 5.0] if L is not None and "share" in ev else []

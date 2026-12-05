@@ -1,6 +1,6 @@
 """Поправка ймовірностей (itfbot/calibration.py), журнал прогнозів predictions.csv, огляд учорашніх прогнозів,
 auto без Apify (результати пропускаються, розклад з OddsPapi). Синтетична база в ізоляції; мережа — заглушка."""
-import csv, datetime, json, os, unittest
+import csv, datetime, json, os, re, unittest
 from urllib.parse import parse_qs
 
 import helpers
@@ -605,9 +605,12 @@ class TelegramLayoutTests(helpers.TmpCase):
         tot = one.split("📊 ТОТАЛ ГЕЙМОВ\n")[1].split("\n\n")[0].splitlines()     # T-029: лінія на рядок, обидві сторони
         self.assertEqual([ln.split(":")[0] for ln in tot], ["13.5", "14.5", "15.5", "16.5", "17.5"][-len(tot):])
         for ln in tot:
-            for side, k in ((s.split(" → ")[0].split(": ")[-1], float(s.split(" → ")[1])) for s in ln.split(" | ")):
-                self.assertIn(side, ("меньше", "больше"))
-                self.assertLessEqual(k, 5.0)
+            for s in ln.split(" | "):                 # у «меньше» — обов'язково довідка про ринок, у «больше» її немає
+                got = re.fullmatch(r"(?:\d+\.5: )?(меньше|больше) → (\d+\.\d\d)"
+                                   r"( \((?:обычно \d+\.\d\d, до \d+\.\d\d|нет данных о рынке)\))?", s)
+                self.assertTrue(got, s)
+                self.assertLessEqual(float(got[2]), 5.0)
+                self.assertEqual(bool(got[3]), got[1] == "меньше", s)
         self.assertNotIn("👉", one)                                              # «главной» линии без кэфов конторы нет (T-029)
         self.assertRegex(one, r"\nStrong 1 : 0 Weak → \d\.\d\d")
         self.assertNotRegex(one, r"Strong 0 : \d Weak")                         # счёта, где сильная позади, в списке нет

@@ -135,7 +135,8 @@ def card_cmd(a):
               "Це не чесна перевірка заднім числом; для неї є backtest-core.")
     core_print(ev, C)
     print("\nПРОГНОЗ З ПОПРАВКОЮ (itfbot/calibration.py):")
-    for ln in _cal.brief(ev, a.tax):
+    real = [(L, o, q["tax"]) for q in quotes for kind, L, o in q["quoted"] if kind == "U"]   # фактичні кефи --quote
+    for ln in _cal.brief(dict(ev, real=real), a.tax):
         print("   " + ln)
     if quotes:
         per = [(q, core_match(ctx, got[0][0], got[1][0], surf, day, a.qual, got[0][1], got[1][1], o12, q["quoted"], q["tax"], a.bankroll,
