@@ -115,14 +115,22 @@ class ReadWrite(TmpCase):
     def test_roundtrip_with_bom_and_unknown_columns(self):
         self.assertEqual(_read_pos(), [])
         row = {c: "" for c in POS_COLS}
-        row.update({"id": "1", "p1": "Zoë Łukasz", "p2": "B", "kind": "U", "key": "15.5", "note": "кирилиця, з комою", "extra": "ignored"})
+        row.update({"id": "1", "p1": "Zoë Łukasz", "p2": "B", "kind": "U", "key": "15.5", "note": "кирилиця, з комою", "extra": "чуже"})
         _write_pos([row])
         raw = open(positions.POS_FILE, "rb").read()
         self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))                  # BOM: Excel показує кирилицю
         back, = _read_pos()
         self.assertEqual((back["p1"], back["note"]), ("Zoë Łukasz", "кирилиця, з комою"))
-        self.assertNotIn("extra", back)
-        self.assertEqual(list(back), POS_COLS)
+        self.assertEqual(back["extra"], "чуже")                           # чужа колонка не стирається
+        self.assertEqual(list(back), POS_COLS + ["extra"])
+
+    def test_rewrite_keeps_columns_of_the_file_at_the_end(self):
+        with open(positions.POS_FILE, "w", newline="", encoding="utf-8-sig") as f:
+            f.write("id,my_col,p1\n1,моє,A\n")
+        _write_pos(_read_pos() + [{c: "" for c in POS_COLS} | {"id": "2", "p1": "B"}])
+        rows = _read_pos()
+        self.assertEqual(list(rows[0]), POS_COLS + ["my_col"])
+        self.assertEqual([(r["id"], r["p1"], r["my_col"]) for r in rows], [("1", "A", "моє"), ("2", "B", "")])
 
 
 class PositionsEndToEnd(ModelCase):
@@ -190,6 +198,20 @@ class PositionsEndToEnd(ModelCase):
         self.assertEqual((r1["outcome"], r2["outcome"], r3["outcome"]), ("W", "W", "L"))
         self.assertEqual((r1["total_games"], r2["fav_margin"], r3["set1"]), ("14", "9", "6-1"))
         self.assertEqual(r3["profit"], "-20.00")
+
+    def test_pos_and_pos_result_keep_unknown_columns(self):
+        self.pos()
+        rows = [dict(r, my_col="моє") for r in self.rows()]
+        with open(positions.POS_FILE, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=POS_COLS + ["my_col"])
+            w.writeheader()
+            w.writerows(rows)
+        self.assertEqual(self.pos(market="h8.5", odds="1.9", stake="50")[0], 0)
+        self.assertEqual(run_cli("pos-result", "1", "--close", "1.8")[0], 0)           # лише кеф закриття
+        self.assertEqual(run_cli("pos-result", "1", "--won")[0], 0)
+        r1, r2 = self.rows()
+        self.assertEqual(list(r1), POS_COLS + ["my_col"])
+        self.assertEqual((r1["my_col"], r1["outcome"], r2["my_col"]), ("моє", "W", ""))
 
     def test_integer_line_exactly_on_line_is_void_end_to_end(self):
         self.pos(market="u16", odds="1.9", stake="100")

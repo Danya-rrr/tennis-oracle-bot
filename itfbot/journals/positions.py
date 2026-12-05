@@ -31,9 +31,20 @@ def _read_pos():
         return list(csv.DictReader(f))
 
 
-def _write_pos(rows):
+def _with_extra_cols(base: list[str], rows: list[dict]) -> list[str]:
+    """base плюс колонки, яких у base немає, але вони є в рядках (журнал іншої версії бота, колонка, додана руками):
+    у кінці, в порядку появи. Інакше перезапис мовчки стер би їх. Спільне для positions.csv і core_log.csv."""
+    known, extra = set(base), {}
+    for r in rows:
+        for k in r:
+            if k is not None and k not in known:
+                extra.setdefault(k, None)
+    return base + list(extra)
+
+
+def _write_pos(rows: list[dict]) -> None:
     with atomic_write(POS_FILE, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=POS_COLS, extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=_with_extra_cols(POS_COLS, rows), extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
 

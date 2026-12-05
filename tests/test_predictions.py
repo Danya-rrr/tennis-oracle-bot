@@ -266,6 +266,50 @@ class NamesAndMarketTests(helpers.TmpCase):
         self.assertEqual(P.merge_dups([dict(a), dict(b)])[1], 0)                  # b — інший матч
         self.assertEqual(P.merge_dups([dict(a), dict(c)])[1], 1)                  # c — той самий матч, що a
 
+    @staticmethod
+    def _dup(last_ts, total="", late="", p1="Yu Li", p2="Ai Yamaguchi"):
+        return dict(match_day="2026-01-01", p1=p1, p2=p2, late=late, first_ts=last_ts, last_ts=last_ts, total_games=total)
+
+    def test_merge_dups_row_with_result_beats_later_row_without_it(self):
+        """Інваріант spec.md: рядок з результатом не губиться, навіть якщо дубль без результату записаний пізніше чи до старту."""
+        cases = ((self._dup("1", "15"), self._dup("2", p1="Li Y.", p2="Yamaguchi A.")),
+                 (self._dup("1", "RET"), self._dup("2")),
+                 (self._dup("2", "15", late="1"), self._dup("1")))
+        for done, empty in cases:
+            for pair in ((done, empty), (empty, done)):
+                (kept,), gone = P.merge_dups([dict(x) for x in pair])
+                self.assertEqual(gone, 1)
+                self.assertEqual((kept["total_games"], kept["last_ts"], kept["p1"]), (done["total_games"], done["last_ts"], done["p1"]))
+                self.assertEqual(kept["first_ts"], "1")
+
+    def test_merge_dups_order_among_rows_with_same_result_state(self):
+        """Серед рядків з однаковою ознакою результату — як раніше: записаний до старту, далі пізніший, далі з числовим тоталом."""
+        for total in ("", "15"):
+            for win, lose in ((self._dup("2", total), self._dup("1", total)), (self._dup("1", total), self._dup("2", total, late="1"))):
+                for pair in ((win, lose), (lose, win)):
+                    (kept,), _gone = P.merge_dups([dict(x) for x in pair])
+                    self.assertEqual((kept["last_ts"], kept["late"]), (win["last_ts"], win["late"]))
+        for pair in ((self._dup("1", "RET"), self._dup("1", "15")), (self._dup("1", "15"), self._dup("1", "RET"))):
+            (kept,), _gone = P.merge_dups(list(pair))
+            self.assertEqual(kept["total_games"], "15")
+
+    def test_record_and_fill_results_do_not_lose_result_of_duplicate_row(self):
+        """Обидва шляхи, що склеюють дублі (record і fill_results), лишають у файлі рядок з результатом без змін."""
+        from unittest import mock
+        for step in (lambda: P.record([fake_ev(YDAY, 0.40, None)]), P.fill_results):
+            if os.path.exists(P.PRED_LOG):
+                os.remove(P.PRED_LOG)
+            P.record([fake_ev(YDAY, 0.75, None)], now=datetime.datetime(2026, 1, 1, 8, 0))
+            done, = P.read()
+            done.update(total_games="15", fav_won="1", result="6-1 6-2", close="16.5:Superbet.pl=1.72")
+            empty = dict(done, total_games="", fav_won="", result="", close="", last_ts="2026-01-01 09:00")
+            empty["m16.5"] = "0.100"
+            P._save([done, empty])
+            with mock.patch.object(P, "load_matches", lambda: []):
+                step()
+            r, = P.read()
+            self.assertEqual((r["total_games"], r["result"], r["m16.5"], r["last_ts"]), ("15", "6-1 6-2", "0.750", "2026-01-01 08:00"))
+
     def test_fill_results_same_surname_opponents_take_direction_from_pair(self):
         """Рев'ю T-001: 'Wang Y.' нечітко схожа на обох Wang — переможця визначає пара, що збіглась, а не лише фаворитка."""
         from unittest import mock

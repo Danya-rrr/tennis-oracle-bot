@@ -7,7 +7,7 @@ from ..core.distributions import _mkt_name
 from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord, _me
 from ..data import load_matches
-from .positions import _read_pos
+from .positions import _read_pos, _with_extra_cols
 from ..util import atomic_write, journal_locked
 
 
@@ -28,16 +28,21 @@ def _read_core_log():
         return list(csv.DictReader(f))
 
 
-def _write_core_log(rows, mode="w"):
-    """mode 'w' = переписати весь журнал, 'a' = дописати. BOM на початку файлу потрібен, щоб Excel показував кирилицю."""
+def _write_core_log(rows: list[dict], mode: str = "w") -> None:
+    """mode 'w' = переписати весь журнал, 'a' = дописати. BOM на початку файлу потрібен, щоб Excel показував кирилицю.
+    Чужі колонки (яких немає в CORE_COLS) не стираються: вони лишаються в кінці."""
+    cols = _with_extra_cols(CORE_COLS, rows)
     if mode == "a" and os.path.exists(CORE_LOG) and os.path.getsize(CORE_LOG) > 0:
         with open(CORE_LOG, newline="", encoding="utf-8-sig") as f:
             head = next(csv.reader(f), [])
-        if head != CORE_COLS:                     # журнал від іншої версії бота: переписуємо з теперішніми колонками
+        if head[:len(CORE_COLS)] == CORE_COLS and set(cols) <= set(head):
+            cols = head                           # шапка вміщує всі колонки: дописуємо в її порядку
+        else:                                     # журнал від іншої версії бота: переписуємо з теперішніми колонками
             rows, mode = _read_core_log() + list(rows), "w"
+            cols = _with_extra_cols(CORE_COLS, rows)
     new = mode == "w" or not os.path.exists(CORE_LOG) or os.path.getsize(CORE_LOG) == 0
     with (atomic_write if mode == "w" else open)(CORE_LOG, mode, newline="", encoding="utf-8-sig" if new else "utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CORE_COLS, extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         if new:
             w.writeheader()
         w.writerows(rows)

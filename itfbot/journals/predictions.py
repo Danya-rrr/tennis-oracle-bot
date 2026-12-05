@@ -99,10 +99,12 @@ def _find(rows, day, a, b, pos=None):
 
 
 def merge_dups(rows):
-    """Склеивает строки одного матча под разными написаниями имён (та же дата и пара). Остаётся прогноз,
-    записанный до старта и последним; результат к нему дописывает fill_results. -> (строки, сколько убрано)."""
+    """Склеивает строки одного матча под разными написаниями имён (та же дата и пара). Строка с результатом (в том
+    числе RET) всегда побеждает строку без него; при равенстве остаётся прогноз, записанный до старта и последним.
+    -> (строки, сколько убрано)."""
     out, gone = [], 0
-    rank = lambda x: ((x.get("late") or "") != "1", x.get("last_ts") or "", _done(x))
+    rank = lambda x: (bool((x.get("total_games") or "").strip()), (x.get("late") or "") != "1", x.get("last_ts") or "",
+                      _done(x))
     for r in rows:
         j = next((i for i, o in enumerate(out) if o["match_day"] == r["match_day"] and _same_pair(o, r["p1"], r["p2"])), None)
         if j is None:
