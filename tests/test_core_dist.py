@@ -1,7 +1,10 @@
 """core/distributions.py, core/scoring.py, dominance.py: розподіли, ринкові частоти, оцінка за категоріями, модель домінування."""
+import array
 import unittest
+from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, make_rows, write_db
+from itfbot.core import distributions as dist_mod
 from itfbot.config import CAT_W, CB_N, CORE_HCP, CORE_LINES, FLAG_TXT
 from itfbot.core.distributions import (
     CoreCollector, _cls, _core_fit, _lm_p, _lm_z, _lo_step, _mkt_name, _mkt_p, _u_lo, core_bins_build, core_dist, core_market,
@@ -167,6 +170,77 @@ class LeakageAndBins(TmpCase):
         mean = lambda dd: sum(t * v for t, v in dd["T"].items())
         self.assertGreater(mean(lo), mean(hi))
         self.assertIsNone(core_dist({}, 0.7, 0))
+
+
+def _bin(n, totals, sh):
+    """Корзина класу 1 без гістограм сетів: totals = {тотал: матчів}."""
+    return [n, n, dict(totals), {6: n}, {"6-2": n}, sh * n]
+
+
+class DogPriorPieces(unittest.TestCase):
+    """Пріор малознаної слабкої: клітинки, суміш розподілів і відбір рядків."""
+    BASE = {(1, 7): _bin(1000, {15: 400, 21: 600}, 0.65), (0, 7): _bin(1000, {18: 1000}, 0.65)}
+    CELL = {(1, 7): _bin(90, {13: 90}, 0.75)}
+
+    def test_switch_is_off_by_default(self):
+        self.assertFalse(dist_mod.DOG_PRIOR)
+
+    def test_cells_order_and_unknown_stage_or_level(self):
+        keys = lambda *a: [k for k, _ in dist_mod._dp_cells(*a)]
+        self.assertEqual(keys("main", 0, "lo"), ["main", "main|0", "main|0|lo"])
+        self.assertEqual(keys("qual", 2, None), ["qual", "qual|1"])
+        self.assertEqual(keys("any", 9, "hi"), ["any|2", "any|2|hi"])
+        self.assertEqual([dist_mod._dp_band(n) for n in (0, 1, 2, 3, 9)], [0, 1, 1, 2, 2])
+
+    def test_without_prior_or_for_other_classes_equals_core_dist(self):
+        prior = {"main": self.CELL}
+        mixed = lambda pr, cls, qual: dist_mod.core_dist_prior(self.BASE, pr, 0.65, cls, qual, 0, "lo")
+        for cls in (0, 1):
+            self.assertEqual(mixed(None, cls, False), core_dist(self.BASE, 0.65, cls))
+        for cls in (0, 2):
+            self.assertEqual(mixed(prior, cls, False), core_dist(self.BASE, 0.65, cls))
+        self.assertEqual(mixed(prior, 1, True), core_dist(self.BASE, 0.65, 1))          # клітинки стадії немає
+        self.assertIsNone(dist_mod.core_dist_prior({}, prior, 0.65, 1, False, 0, None))
+
+    def test_mixture_weight_is_n_over_n_plus_k(self):
+        d = dist_mod.core_dist_prior(self.BASE, {"main": self.CELL}, 0.65, 1, False, 5, None)
+        base, cell = core_dist(self.BASE, 0.65, 1), core_dist(self.CELL, 0.65, 1)
+        lam = cell["n"] / (cell["n"] + dist_mod.DP_K)
+        self.assertAlmostEqual(d["T"][13], lam)
+        self.assertAlmostEqual(d["T"][15], (1 - lam) * base["T"][15])
+        self.assertAlmostEqual(sum(d["T"].values()), 1.0)
+        self.assertAlmostEqual(d["sh"], (1 - lam) * base["sh"] + lam * cell["sh"])
+        self.assertEqual(d["n"], base["n"])
+        self.assertNotIn("P", d)
+
+
+class DogPriorBuild(TmpCase):
+    def test_cells_use_only_class_one_rows_of_last_years(self):
+        write_db(self.path("data"), make_rows(years=(2016, 2024), n_players=80))
+        cc = CoreCollector()
+        walk(load_matches(), cc.hook)
+        self.assertEqual(len(cc.LG), len(cc.D))
+        w = _core_fit(cc.XtX, cc.Xty, list(range(cc.K)))
+        new_old = array.array("b", cc.O)
+        for i, d in enumerate(cc.D):                    # у старих роках слабкою оголошуємо дебютантку: не має вплинути
+            if d < 20180000:
+                new_old[10 * i + 5] = 0
+        a = dist_mod.core_prior_build(cc, w)
+        with mock.patch.object(cc, "O", new_old):
+            b = dist_mod.core_prior_build(cc, w)
+        self.assertEqual(a, b)
+        self.assertGreater(a["since"], 20180000)
+        recent = 0
+        for i, d in enumerate(cc.D):
+            s = 0.5 + sum(w[k] * cc.X[i * cc.K + k] for k in range(cc.K))
+            na, nb = cc.O[10 * i + 5], cc.O[10 * i + 6]
+            recent += d >= a["since"] and _cls(*((na, nb) if s >= 0.5 else (nb, na))) == 1
+        self.assertEqual(a["n"], recent)
+        for key, bins in a["bins"].items():
+            self.assertTrue(all(k.startswith("1|") for k in bins), key)
+        count = lambda key: sum(bn[0] for bn in a["bins"].get(key, {}).values())
+        self.assertEqual(count("main") + count("qual"), a["n"])
+        self.assertEqual(sum(count(f"any|{n}") for n in range(3)), a["n"])
 
 
 class ScoringAndDominance(ModelCase):

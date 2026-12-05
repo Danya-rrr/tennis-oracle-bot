@@ -5,7 +5,11 @@ from collections import defaultdict
 from ..config import CB_N, CB_W, CF_NAMES, CORE_HCP, CORE_LINES, EXCL_CODES, NO, NS
 from .scoring import core_score
 from .state import Core, _date_shift, _dord, _side_full, core_x
-from ..util import _solve
+from ..util import _solve, level_group
+
+
+# Групи рівня турніру (util.level_group) у масиві колектора LG; індекс 0 = рівень невідомий.
+LEVEL_CODES = (None, "lo", "mid", "hi")
 
 
 # ---------- навчання: частка геймів (Stage 1) і розподіли з історії (Stage 2) ----------
@@ -23,6 +27,7 @@ class CoreCollector:
         self.X, self.Y, self.D, self.O = array.array("f"), array.array("f"), array.array("i"), array.array("b")
         self.SC = array.array("B") if with_scores else None
         self.Q = array.array("B")                # на матч: (сетів, геймів переможниці у 2-му сеті, геймів переможеної у 2-му сеті)
+        self.LG = array.array("B")               # на матч: індекс групи рівня турніру в LEVEL_CODES
         self.wo = sorted((_dord(d), l) for d, w, l, t in (wo or []) if t == "W")
         self.wi = 0
         self.day_max = 0
@@ -71,6 +76,7 @@ class CoreCollector:
             self.O.extend((min(m["total"], 127), m["gw"], m["gl"], sets[0][0], sets[0][1],
                            min(sa[3], 127), min(sb[3], 127), st, 1 if m["itf"] else 0, wd))
             self.Q.extend((min(len(sets), 3), min(sets[1][0], 255), min(sets[1][1], 255)))
+            self.LG.append(LEVEL_CODES.index(level_group(m.get("lvl"))))
             if self.SC is not None:
                 if abs(x[2]) >= 0.04 or abs(x[0]) >= 0.12 or sa[3] < 3 or sb[3] < 3:
                     fw_ = sa[0] >= sb[0]
@@ -111,17 +117,18 @@ def _cls(nf, nd):
     return 2 if nf < 10 else 1 if nd < 10 else 0
 
 
-def core_bins_build(col, w, lo=None, hi=None):
+def core_bins_build(col, w, lo=None, hi=None, rows=None):
     """Реальні результати з історії за (клас даних, біна очікуваної частки геймів фаворитки).
     У кожній біні: матчів, перемог фаворитки, гістограми тоталу / різниці геймів / рахунку 1-го сету, сума часток геймів;
     якщо колектор зібрав сети (col.Q), ще гістограми рахунку за сетами, рахунку 2-го сету, геймів фаворитки, геймів слабшої
     і послідовності сетів ('WW', 'WLW', 'LWW', 'LL', 'WLL', 'LWL'; W = сет фаворитки) — усе з боку фаворитки моделі,
-    для повного розкладу ринків (core/markets.py)."""
+    для повного розкладу ринків (core/markets.py).
+    rows — номери рядків колектора, якщо потрібна лише частина (пріор малознаної слабкої); None = усі."""
     K, X, Y, O, D = col.K, col.X, col.Y, col.O, col.D
     Q = getattr(col, "Q", None)
     full = Q is not None and len(Q) == 3 * len(D)
     bins = {}
-    for i in range(len(D)):
+    for i in (range(len(D)) if rows is None else rows):
         d = D[i]
         if (lo is not None and d < lo) or (hi is not None and d >= hi):
             continue
@@ -204,6 +211,89 @@ def core_dist(bins, u, cls):
     if nq >= 0.999 * n:                           # послідовність сетів (T-029); у моделі T-027 її ще немає
         out["SQ"] = {k_: v / nq for k_, v in XT[4].items()}
     return out
+
+
+# ---------- пріор малознаної слабкої: стадія, кількість матчів, рівень (етап 3c, за перемикачем) ----------
+# Клас даних 1 (слабка має менше 10 матчів, фаворитка від 10) змішує кваліфікацію з основною сіткою і дебютанток з тими,
+# хто має 3–9 матчів. Пріор домішує до цього розподілу розподіли вужчих клітинок того ж класу, від ширшої до вужчої:
+#   стадія -> стадія × кількість матчів слабкої (0 / 1–2 / 3–9) -> те саме × рівень турніру (W10–15 / W25–40 / W50+)
+# кожного разу D = λ·D_клітинки + (1 − λ)·D, λ = n / (n + K), n — схожих матчів клітинки біля тієї ж частки геймів.
+# Клітинки вчить build лише з останніх DP_YEARS років бази перед її кінцем (до відсічки): у старіших роках архіву ITF
+# кваліфікацій немає, тож «основна сітка» там означає інше. Конструкцію й сталі вибрано на 2022–2025 (spec.md).
+DOG_PRIOR = False                 # перемикач (вмикає лише власник): діє і на build (клітинки), і на core_match
+DP_ID, DP_YEARS, DP_K, DP_K_LVL = "dog-2026-12-05", 5, 30.0, 300.0
+
+
+def _dp_band(nd: int) -> int:
+    """Скільки матчів у слабкої: 0 = жодного, 1 = 1–2, 2 = 3–9."""
+    return 0 if nd == 0 else 1 if nd <= 2 else 2
+
+
+def _dp_cells(stage: str, nd: int, level: str | None) -> list[tuple[str, float]]:
+    """-> [(ключ клітинки, K)] у порядку домішування. stage: 'main', 'qual' або 'any' (спосіб входу невідомий)."""
+    key = f"{stage}|{_dp_band(nd)}"
+    cells = [] if stage == "any" else [(stage, DP_K)]
+    cells.append((key, DP_K))
+    if level:
+        cells.append((f"{key}|{level}", DP_K_LVL))
+    return cells
+
+
+def core_prior_build(col: CoreCollector, w: list[float]) -> dict:
+    """Клітинки пріора з рядків класу 1 за останні DP_YEARS років колектора. -> блок core["dog_prior"] у model.json."""
+    K, X, O, D = col.K, col.X, col.O, col.D
+    since = _date_shift(D[-1], -365 * DP_YEARS)
+    cells, n = defaultdict(list), 0
+    for i in range(len(D)):
+        if D[i] < since:
+            continue
+        b, o = i * K, i * NO
+        s = 0.5
+        for k in range(K):
+            s += w[k] * X[b + k]
+        nf, nd = (O[o + 5], O[o + 6]) if s >= 0.5 else (O[o + 6], O[o + 5])
+        if _cls(nf, nd) != 1:
+            continue
+        n += 1
+        level = LEVEL_CODES[col.LG[i]]
+        for stage in ("qual" if O[o + 7] == 0 else "main", "any"):
+            for key, _k in _dp_cells(stage, nd, level):
+                cells[key].append(i)
+    bins = {}
+    for key, idx in sorted(cells.items()):
+        bins[key] = {f"{c}|{j}": bn for (c, j), bn in core_bins_build(col, w, rows=idx).items() if c == 1}
+    return {"id": DP_ID, "since": since, "n": n, "bins": bins}
+
+
+def _dist_mix(a: dict, b: dict, lam: float) -> dict:
+    """Суміш двох розподілів core_dist: (1 − lam)·a + lam·b. Кількість схожих матчів і позначка 'pooled' — від a.
+    Гістограми, яких немає хоч в одному, у результат не потрапляють."""
+    out = {"n": a["n"], "pooled": a["pooled"], "pw": (1.0 - lam) * a["pw"] + lam * b["pw"],
+           "sh": (1.0 - lam) * a["sh"] + lam * b["sh"]}
+    for name in ("T", "M", "S", "P", "S2", "GF", "GD", "SQ"):
+        if name in a and name in b:
+            h = {k_: (1.0 - lam) * v for k_, v in a[name].items()}
+            for k_, v in b[name].items():
+                h[k_] = h.get(k_, 0.0) + lam * v
+            out[name] = h
+    return out
+
+
+def core_dist_prior(bins: dict, prior: dict | None, u: float, cls: int, qual: bool | None, nd: int,
+                    level: str | None) -> dict | None:
+    """core_dist, а для класу 1 при заданому пріорі (клітинка -> корзини) — з домішаними клітинками. qual: True =
+    кваліфікація, False = основна сітка, None = невідомо; nd — матчів у слабкої; level — util.level_group турніру.
+    Без пріора і для інших класів повертає саме core_dist."""
+    d = core_dist(bins, u, cls)
+    if d is None or not prior or cls != 1:
+        return d
+    stage = "any" if qual is None else "qual" if qual else "main"
+    for key, k in _dp_cells(stage, nd, level):
+        cell = prior.get(key)
+        c = core_dist(cell, u, 1) if cell else None
+        if c:
+            d = _dist_mix(d, c, c["n"] / (c["n"] + k))
+    return d
 
 
 def _mkt_p(d, kind, key):
@@ -421,6 +511,11 @@ def core_finish(col):
         print("Моделі окремих ліній проти частоти в схожих матчах (останній рік бази, log loss, менше = краще): "
               + ", ".join(f"<{k}: {v[0]:.4f} / {v[1]:.4f}" for k, v in lm["ll"].items()))
         print("  увімкнено для ліній: " + (", ".join("менше " + k for k in on) if on else f"жодної (виграш менший за {LM_GAIN}); бот лишається на базовому методі"))
-    return {"w": [round(v, 6) for v in w], "names": CF_NAMES, "n": col.nfit, "itf_only": col.itf_only, "lm": lm,
-            "bins": {f"{c}|{j}": bn for (c, j), bn in bins.items()}, "state": col.C.dump(col.day_max),
-            "months": {str(k): v for k, v in sorted(col.mon.items())[-36:]}}
+    out = {"w": [round(v, 6) for v in w], "names": CF_NAMES, "n": col.nfit, "itf_only": col.itf_only, "lm": lm,
+           "bins": {f"{c}|{j}": bn for (c, j), bn in bins.items()}, "state": col.C.dump(col.day_max),
+           "months": {str(k): v for k, v in sorted(col.mon.items())[-36:]}}
+    if DOG_PRIOR:                                 # вимкнений перемикач не змінює model.json
+        out["dog_prior"] = core_prior_build(col, w)
+        block = out["dog_prior"]
+        print(f"Пріор малознаної слабкої ({DP_ID}) увімкнено: {block['n']} матчів класу 1 від {block['since']}")
+    return out

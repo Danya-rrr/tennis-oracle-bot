@@ -1,8 +1,11 @@
 """Інтеграція: build -> model.json -> core_ctx -> core_match (оцінка матчу) на синтетичній базі."""
-import contextlib, io, json, math, random, unittest
+import contextlib, datetime, io, json, math, random, unittest
+from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, make_rows, write_db
+from test_leakage import spoil_from, weekly_rows
 from itfbot import model
+from itfbot.core import distributions as dist_mod
 from itfbot.config import CF_NAMES, CORE_LINES, DEFAULT_TAX, MAX_STAKE_PCT, WIN_TAX_FROM
 from itfbot.core.match import _core_index, _db_gaps, _is_sel, core_ctx, core_match, core_resolve_any
 from itfbot.core.state import NoCore, _dord
@@ -234,6 +237,152 @@ class ForcedLineModels(ModelCase):
                 self.assertEqual(e["lm_used"], [L for L in CORE_LINES if use[L]])
                 self.check(e, f"ітерація {i}: {a} / {b}, {surf}, qual={qual}")
         self.assertGreater(applied, 100)
+
+
+def rows_with_newcomers(years=(2023, 2024, 2025), base=None):
+    """make_rows і щотижня нові гравчині з кількома матчами: у кваліфікації б'ються краще, в основі гірше."""
+    rows = base or make_rows(years)
+    rnd = random.Random(7)
+    for year, out in rows.items():
+        veterans = sorted({r["winner_name"] for r in out})
+        dates = sorted({r["tourney_date"] for r in out})
+        for wk, date in enumerate(dates):
+            for i in range(6):
+                new = f"Novice{chr(65 + i)}{chr(97 + wk % 26)}{chr(97 + wk // 26)} Debut{year}"
+                qual = i % 2 == 0
+                for m in range(1 + i % 4):
+                    old = rnd.choice(veterans)
+                    score = rnd.choice(("6-4 7-5", "7-6(2) 6-4") if qual else ("6-0 6-0", "6-1 6-2"))
+                    out.append(dict(next(r for r in out if r["tourney_date"] == date), winner_name=old, loser_name=new,
+                                    score=score, round=("Q1", "Q2")[m % 2] if qual else ("R32", "R16")[m % 2]))
+    return rows
+
+
+class DogPriorSwitch(TmpCase):
+    """Пріор малознаної слабкої за перемикачем distributions.DOG_PRIOR."""
+
+    def build_pair(self):
+        """-> (шлях моделі з вимкненим перемикачем, з увімкненим, dq.json)."""
+        write_db(self.path("data"), rows_with_newcomers())
+        off, on, dq = self.path("off.json"), self.path("on.json"), self.path("dq.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(64.0, 0.75, model_path=off, dq_path=dq)
+            with mock.patch.object(dist_mod, "DOG_PRIOR", True):
+                build(64.0, 0.75, model_path=on, dq_path=dq)
+        return off, on, dq
+
+    @staticmethod
+    def evaluate(ctx, pairs):
+        out = []
+        for a, b, qual, lvl in pairs:
+            ev = core_match(ctx, a, b, "Hard", DAY, qual, quoted=[("U", L, 2.0) for L in CORE_LINES], lvl=lvl)
+            out.append(ev)
+        return out
+
+    @staticmethod
+    def pairs(ctx, n=150):
+        rnd = random.Random(20261205)
+        prof = ctx["C"].prof
+        known = sorted(p for p in prof if prof[p][0] >= 10)
+        few = sorted(p for p in prof if prof[p][0] < 10) + ["Nobody Anywhere"]
+        out = []
+        for i in range(n):
+            a = rnd.choice(known)
+            b = rnd.choice([p for p in (few if i % 3 else known) if p != a])
+            out.append((a, b, rnd.choice((True, False, None)), rnd.choice(("W15 Town", "W35 Town", "W75 Town", None))))
+        return out
+
+    @staticmethod
+    def plain(ev):
+        return {k: v for k, v in ev.items() if k not in ("F", "D")} | {"F": dict(ev["F"]), "D": dict(ev["D"])}
+
+    def test_off_changes_nothing_and_on_only_adds_block(self):
+        off, on, dq = self.build_pair()
+        with open(off, "rb") as f:
+            off_bytes = f.read()
+        with open(on, encoding="utf-8") as f:
+            d = json.load(f)
+        self.assertNotIn(b"dog_prior", off_bytes)
+        block = d["core"].pop("dog_prior")
+        self.assertEqual(json.dumps(d).encode(), off_bytes)             # решта model.json байт у байт та сама
+        self.assertGreater(block["n"], 500)
+        ctx_off, ctx_stored = core_ctx(off, dq), core_ctx(on, dq)       # блок у моделі є, але перемикач вимкнено
+        self.assertIsNone(ctx_stored["dog_prior"])
+        pairs = self.pairs(ctx_off)
+        for a, b in zip(self.evaluate(ctx_off, pairs), self.evaluate(ctx_stored, pairs)):
+            self.assertEqual(self.plain(a), self.plain(b))
+            self.assertIsNone(a["dog_prior"])
+        with mock.patch.object(dist_mod, "DOG_PRIOR", True):            # увімкнено, але модель зібрана без блока
+            self.assertIsNone(core_ctx(off, dq)["dog_prior"])
+
+    def test_on_keeps_invariants_and_leaves_known_pairs_alone(self):
+        off, on, dq = self.build_pair()
+        ctx_off = core_ctx(off, dq)
+        with mock.patch.object(dist_mod, "DOG_PRIOR", True):
+            ctx_on = core_ctx(on, dq)
+        pairs = self.pairs(ctx_off)
+        base, new = self.evaluate(ctx_off, pairs), self.evaluate(ctx_on, pairs)
+        swapped = self.evaluate(ctx_on, [(b, a, q, lvl) for a, b, q, lvl in pairs])
+        changed = untouched = 0
+        for pair, e0, e, s in zip(pairs, base, new, swapped):
+            if e0["F"]["n"] < 10 or e0["D"]["n"] >= 10:                 # не клас 1: жодне число не змінюється
+                self.assertEqual(self.plain(e0), self.plain(e), pair)
+                untouched += 1
+                continue
+            self.assertEqual(e["dog_prior"], dist_mod.DP_ID)
+            changed += e["mk"]["pu"] != e0["mk"]["pu"]
+            self.assertEqual((e["fav"], e["dog"]), (e0["fav"], e0["dog"]))
+            self.assertEqual((s["fav"], s["dog"]), (e["fav"], e["dog"]))
+            self.assertAlmostEqual(s["share"], e["share"], places=9)
+            for (_, p, pl, _n), (_, p2, pl2, _n2) in zip(e["lines"], s["lines"]):
+                self.assertAlmostEqual(p, p2, places=9)
+                self.assertAlmostEqual(pl, pl2, places=9)
+            self.assertAlmostEqual(e["full"][0]["pw"], s["full"][0]["pw"], places=9)
+            ps = [p for _, p, _, _ in e["lines"]]
+            self.assertEqual(ps, sorted(ps), pair)
+            for _, p, pl, _need in e["lines"]:
+                self.assertTrue(0.0 <= pl <= p <= 1.0 + 1e-12, pair)
+            for bet in e["bets"]:
+                self.assertLessEqual(bet["pl"], bet["p"])
+            for mk in (e["mk"], e["ml"]):
+                for name in ("T", "M", "S", "P", "S2", "GF", "GD", "SQ"):
+                    self.assertAlmostEqual(sum(mk["d"][name].values()), 1.0, places=6, msg=name)
+            for fm in e["full"]:
+                self.assertAlmostEqual(sum(fm["sets"].values()), 1.0, places=6)
+        self.assertGreater(changed, 50)
+        self.assertGreater(untouched, 40)
+
+    def test_stage_changes_probabilities_and_line_models_step_aside(self):
+        _, on, dq = self.build_pair()
+        with mock.patch.object(dist_mod, "DOG_PRIOR", True):
+            ctx = core_ctx(on, dq)
+        lm = {"b": {L: [0.0] * 8 for L in CORE_LINES}, "use": {L: True for L in CORE_LINES}}
+        known_lm = dict(ctx, lm=lm)
+        by_stage = {q: core_match(known_lm, FAV_B, "Nobody Anywhere", "Hard", DAY, q) for q in (True, False, None)}
+        for e in by_stage.values():
+            self.assertEqual(e["lm_used"], [])
+        main, qual, unknown = (by_stage[q]["mk"]["pu"][16.5] for q in (False, True, None))
+        self.assertGreater(main, qual)                                  # у синтетиці розгроми новеньких саме в основі
+        self.assertNotIn(unknown, (main, qual))
+        known = core_match(known_lm, FAV_B, FAV_A, "Hard", DAY)
+        self.assertEqual(known["lm_used"], list(CORE_LINES))
+
+    def test_cells_do_not_see_rows_after_cutoff(self):
+        until = datetime.date(2024, 7, 1).isoformat()
+
+        def built(rows):
+            write_db(self.path("data"), rows)
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(dist_mod, "DOG_PRIOR", True):
+                build(64.0, 0.75, model_path=self.path("m.json"), dq_path=self.path("d.json"), until=until)
+            with open(self.path("m.json"), "rb") as f:
+                return f.read()
+
+        rows = rows_with_newcomers(base=weekly_rows())
+        a, b = built(rows), built(spoil_from(rows, "20240624"))
+        self.assertIn(b"dog_prior", a)
+        self.assertEqual(a, b)
+        c = built(spoil_from(rows, "20240603"))                          # до відсічки: блок змінюється (тест чутливий)
+        self.assertNotEqual(json.loads(a)["core"]["dog_prior"], json.loads(c)["core"]["dog_prior"])
 
 
 class Resolve(ModelCase):

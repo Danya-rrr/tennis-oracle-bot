@@ -6,8 +6,9 @@ from ..config import (
     CAT_NAMES, CAT_W, CF_NAMES, CORE_HCP, CORE_LINES, CORE_MIN_EDGE, CORE_MIN_SCORE, CORE_MIN_SHARE, DAY_UA,
     DEFAULT_TAX, FAV_MIN_N, FULL_SHIFT, MAX_STAKE_PCT, ODDS_HI, ODDS_LO, PRIO_DAYS, PUSH_REFUND_FULL, STALE_DAYS, SURFACES, WIN_TAX_FROM,
 )
+from . import distributions as _dist
 from .distributions import (
-    LM_UMIN, _cls, _lm_p, _lm_z, _lo_step, _mkt_name, _mkt_p, _mkt_push, _u_lo, core_dist, core_market,
+    LM_UMIN, _cls, _lm_p, _lm_z, _lo_step, _mkt_name, _mkt_p, _mkt_push, _u_lo, core_dist_prior, core_market,
 )
 from . import markets as _markets
 from .scoring import _ftxt, core_score, core_total
@@ -15,6 +16,7 @@ from .state import Core, NoCore, P_LAST, P_N, _dstr, _me, _side_full, core_x
 from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name
 from ..model import load_model
 from ..players import load_aliases
+from ..util import level_group
 
 
 def core_ctx(model_path=None, dq_path=None):
@@ -29,19 +31,34 @@ def core_ctx(model_path=None, dq_path=None):
     return _ctx_from(d.get("core"), dq_raw, elo, tot, pt)
 
 
-def _ctx_from(raw, dq_raw, elo, tot, pt):
-    if not raw or raw.get("names") != CF_NAMES:
-        raise NoCore()
+def _bins_from(raw_bins):
+    """Корзини з model.json ('клас|біна' -> список) назад у ключі й числові гістограми core_dist."""
     bins = {}
-    for k, bn in raw["bins"].items():
+    for k, bn in raw_bins.items():
         c, j = k.split("|")
         bins[(int(c), int(j))] = [bn[0], bn[1], {int(t): v for t, v in bn[2].items()},
                                   {int(t): v for t, v in bn[3].items()}, bn[4], bn[5]] + (
             [bn[6], bn[7], {int(t): v for t, v in bn[8].items()}, {int(t): v for t, v in bn[9].items()}] + bn[10:11] if len(bn) >= 10 else [])
+    return bins
+
+
+def _prior_from(raw):
+    """Клітинки пріора малознаної слабкої або None: перемикач вимкнено, модель зібрана без них чи іншою версією."""
+    block = raw.get("dog_prior")
+    if not _dist.DOG_PRIOR or not block or block.get("id") != _dist.DP_ID:
+        return None
+    return {key: _bins_from(b) for key, b in block["bins"].items()}
+
+
+def _ctx_from(raw, dq_raw, elo, tot, pt):
+    if not raw or raw.get("names") != CF_NAMES:
+        raise NoCore()
+    bins = _bins_from(raw["bins"])
     C = Core.load(raw["state"])
     from ..dataquality import Live
     dq = Live(dq_raw) if dq_raw else None
     return {"dq": dq, "elo": elo, "tot": tot, "pt": pt, "C": C, "w": raw["w"], "bins": bins, "day": raw["state"]["day"], "n": raw.get("n", 0),
+            "dog_prior": _prior_from(raw),
             "months": {int(k): v for k, v in (raw.get("months") or {}).items()},
             "lm": {"b": {float(k): v for k, v in raw["lm"]["b"].items()}, "use": {float(k): v for k, v in raw["lm"]["use"].items()}}
             if raw.get("lm") else None}
@@ -103,6 +120,7 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
                bankroll=None, min_share=CORE_MIN_SHARE, min_score=CORE_MIN_SCORE, meta=None, manual=False, lvl=None):
     """Повна оцінка матчу n1 - n2. odds12 = (кеф на n1, кеф на n2); quoted = [(тип, ключ, кеф)], тип U/H/S.
     lvl — рівень турніру ('W15 Antalya', 25); без нього береться назва турніру з meta["t"], якщо є.
+    qual: True = кваліфікація, False = основна сітка, None = спосіб входу невідомий (важливо лише для пріора слабкої).
     Нічого не друкує: повертає словник для показу і журналу."""
     C, elo = ctx["C"], ctx["elo"]
     # Якщо база свіжа, дні рахуємо до дня матчу. Якщо стара, то перерву й навантаження міряємо до кінця бази:
@@ -117,13 +135,20 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
     u = max(s, 1.0 - s)
     F, D = _side_full(C, fav, surf, day, dref), _side_full(C, dog, surf, day, dref)
     cls = _cls(F["n"], D["n"])
-    dm = core_dist(ctx["bins"], u, cls)
-    dl = _lo_step(lambda v: core_dist(ctx["bins"], v, cls), u, F["var"], D["var"], dm["sh"]) if dm else None
+    prior = ctx.get("dog_prior") if cls == 1 else None
+    level = level_group(lvl)
+
+    def get(v):
+        return core_dist_prior(ctx["bins"], prior, v, cls, qual, D["n"], level)
+
+    dm = get(u)
+    dl = _lo_step(get, u, F["var"], D["var"], dm["sh"]) if dm else None
     if dm is None or dl is None:
         sys.exit(f"У моделі немає розподілів з історії (замало матчів у базі). Спершу: {_me()} download, потім build")
     mk, ml = core_market(dm), core_market(dl)
     lm, lm_used = ctx.get("lm"), []
-    if lm and cls != 2 and u >= LM_UMIN and any(lm["use"].values()):
+    # моделі ліній вчились без пріора: де він діє, усі лінії беруться з одного (змішаного) розподілу
+    if lm and not prior and cls != 2 and u >= LM_UMIN and any(lm["use"].values()):
         sg = 1.0 if fav1 else -1.0
         ulo = _u_lo(u, F["var"], D["var"])
         pu, pul = dict(mk["pu"]), dict(ml["pu"])
@@ -210,7 +235,7 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
         else:
             verdict = "КАНДИДАТ БЕЗ ЦІНИ"
     # повний розклад (T-027) з поправкою T-028: ті самі схожі матчі, але при частці геймів, нижчій на FULL_SHIFT
-    get_s = lambda v: core_dist(ctx["bins"], max(v - FULL_SHIFT, 0.5), cls)
+    get_s = lambda v: get(max(v - FULL_SHIFT, 0.5))
     dms = get_s(u)
     dls = _lo_step(get_s, u, F["var"], D["var"], dms["sh"]) if dms else None
     fm, fl = _markets.compute(dms), _markets.compute(dls)
@@ -224,7 +249,8 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
             "of": of, "od": od, "pb": ((1.0 / of) / (1.0 / of + 1.0 / od) if od else None) if of else None,
             "lines": lines, "bets": bets, "best": best, "stake": stake, "cap": cap, "tax": tax, "bankroll": bankroll,
             "min_share": min_share, "min_score": min_score, "meta": meta or {},
-            "psr_f": C.psr(F["r"]), "psr_d": C.psr(D["r"]), "lm_used": lm_used, "full": (fm, fl) if fm and fl else None}
+            "psr_f": C.psr(F["r"]), "psr_d": C.psr(D["r"]), "lm_used": lm_used, "full": (fm, fl) if fm and fl else None,
+            "dog_prior": _dist.DP_ID if prior else None}
 
 
 def _is_sel(v):
@@ -324,6 +350,8 @@ def core_print(ev, C, full=True):
                     print(f"   {sign} {_ftxt(fl)}")
     src = "усіх типів пар" if mk["pooled"] else "того ж типу"
     print(f"\nТОТАЛИ: частота в {mk['n']:.0f} схожих матчах {src} з історії. Три кефи на кожну лінію (податок {tax:.0%}):")
+    if ev.get("dog_prior"):
+        print(f"   пріор малознаної слабкої ({ev['dog_prior']}): домішано матчі тієї ж стадії, досвіду слабкої і рівня")
     print("   справедливий = 1 / імовірність; беззбитковий = той самий з податком; «від» = мінімально прийнятний:")
     print(f"   очікуваний результат від +{CORE_MIN_EDGE:.0%} на ставку і не мінус у песимістичній оцінці.")
     if full:
