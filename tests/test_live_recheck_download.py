@@ -62,7 +62,7 @@ class Recheck(ModelCase):
         self.assertIn("Немає кандидатів", out)
 
     def test_recheck_finds_bet_marks_checked_and_notifies(self):
-        self.watch()
+        self.watch(lines={"18.5": 2.0})                       # попередній кеф тієї самої лінії: має бути видно рух
         open(self.path(".telegram_token"), "w").write("1:T")
         open(self.path(".telegram_chat"), "w").write("5")
         calls = []
@@ -82,7 +82,7 @@ class Recheck(ModelCase):
         self.assertTrue(w["best"])
         self.assertTrue(w["rechecked"])
         self.assertEqual(w["lines"], {"18.5": 3.2})
-        self.assertIn("рух: <", out) if False else None
+        self.assertIn("рух: <18.5 2.00→3.20", out)
         # другий запуск: цей матч уже перевірено, запитів немає
         with FakeNet(lambda *a: self.fail("повторний запит")):
             code, out2, _ = run_cli("recheck")

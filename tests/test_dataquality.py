@@ -53,9 +53,6 @@ class CoverageStates(unittest.TestCase):
         self.assertEqual(d.cell(201903, "ITF_QUAL")[0], DQ.UNKNOWN)
 
     def test_partial_month_is_not_available(self):
-        self.cov()
-        for i in range(100 - 40):
-            pass
         d = DQ.Coverage()
         fill(d, (2022, 2023, 2024), (2022, 2023, 2024))
         for i in range(40):
