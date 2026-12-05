@@ -5,14 +5,15 @@
   predictions.csv            журнал бота: сирі m13.5…m18.5 і total_games (рядки з результатом);
   dump.csv                   tools/odds_backtest.py --dump: колонки p, under, date.
 Що робить:
-  1) чинна таблиця на цих даних: середній прогноз проти факту за кошиками, Brier сирої моделі й з поправкою;
+  1) чинна таблиця на цих даних: середній прогноз проти факту за кошиками, Brier сирої моделі й з поправкою. Для днів не
+     пізніших за дату в CAL_ID це IN-SAMPLE (дані можуть входити в її підбір) — не перевірка якості;
   2) хронологічна перевірка способу: підбір на першій половині днів, перевірка на другій (без підгонки під тест);
   3) нова таблиця на всіх даних — друкується готовим рядком KNOTS = (...). У код її переносить людина після рішення власника.
 Лише stdlib, нічого не пише.
 
   python3 tools/calib_fit.py predictions.csv [dump.csv ...] [--prior 20]
 """
-import argparse, csv, os, sys
+import argparse, csv, os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -81,6 +82,18 @@ def table(data, f, title):
                   f"{sum(y for _, y in part) / len(part):.1%} · {len(part)}")
 
 
+def in_sample(data):
+    """Скільки пар датовані не пізніше за дату чинної таблиці (з CAL_ID), тобто могли входити в її підбір.
+    Без дати в CAL_ID чи в рядку — вважаємо, що могли."""
+    found = re.search(r"\d{4}-\d{2}-\d{2}", cal.CAL_ID)
+    return sum(1 for d, _p, _y in data if not found or d[:10] <= found.group(0))
+
+
+def sample_note(data):
+    k = in_sample(data)
+    return f"IN-SAMPLE для {k} з {len(data)} пар" if k else "за датами поза підбором таблиці"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+")
@@ -94,16 +107,20 @@ def main(argv=None):
     if len(data) < 200:
         sys.exit(f"Замало даних: {len(data)} пар «матч × лінія» з результатом (потрібно хоча б 200, краще 1 000+).")
     print(f"Пар «матч × лінія» з результатом: {len(data)}; днів: {len({d for d, _p, _y in data})}")
-    print(f"Чинна таблиця {cal.CAL_ID}: Brier сира модель {brier(data, lambda p: p):.4f} → з поправкою {brier(data, cal.under):.4f}")
-    table(data, cal.under, "Чинна поправка на цих даних:")
+    print(f"Чинна таблиця {cal.CAL_ID} ({sample_note(data)}): "
+          f"Brier сира модель {brier(data, lambda p: p):.4f} → з поправкою {brier(data, cal.under):.4f}")
+    if in_sample(data):
+        print("УВАГА: IN-SAMPLE — пари не пізніші за дату таблиці могли входити в її підбір, "
+              "тож виграш поправки на них оптимістичний і якості не доводить.")
+    table(data, cal.under, f"Чинна поправка на цих даних ({sample_note(data)}):")
     days = sorted({d for d, _p, _y in data})
     if len(days) >= 20:
         cut = days[len(days) // 2]
         tune, test = [x for x in data if x[0] < cut], [x for x in data if x[0] >= cut]
         kn = fit(tune, a.prior)
         print(f"\nХронологічна перевірка способу: підбір до {cut} ({len(tune)}), тест від {cut} ({len(test)}): Brier сира "
-              f"{brier(test, lambda p: p):.4f} · чинна {brier(test, cal.under):.4f} · нова з першої половини "
-              f"{brier(test, lambda p: cal.under(p, kn)):.4f}")
+              f"{brier(test, lambda p: p):.4f} · чинна ({sample_note(test)}) {brier(test, cal.under):.4f} · "
+              f"нова з першої половини {brier(test, lambda p: cal.under(p, kn)):.4f}")
     kn = fit(data, a.prior)
     print("\nНова таблиця на всіх даних (переносити в itfbot/calibration.py лише за рішенням власника, зі зміною CAL_ID):")
     print("KNOTS = (" + ", ".join(f"({x:.3f}, {y:.3f})" for x, y in kn) + ")")

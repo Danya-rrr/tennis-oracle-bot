@@ -9,6 +9,9 @@
 
 Сценарії ціни: close — закриття (консервативно: ринок уже все знає), open — відкриття (раніша ставка; CLV = відкриття / закриття − 1).
 Контори: кожна окремо і «найкраща з контор власника» (на кожній лінії найбільший кеф після податку).
+core_match приймає один податок на виклик, тому якщо у «найкращої» лінії взяті в контор з різними податками,
+матч оцінюється окремо по кожній групі ліній з одним податком (як `--quote` у боті: оцінка 0–100 і поправка
+analyze на число ринків — за лініями групи), а з пропозицій груп береться одна. За однакового податку група одна.
 
   python tools/odds_backtest.py --out ТЕКА [--cuts 2026-01-01,2026-04-01,2026-07-01,2026-10-01] [--odds odds_history.csv]
 
@@ -86,7 +89,44 @@ def settle(total, line, odds, tax):
     return odds * (1.0 - tax) - 1.0 if total < line else -1.0
 
 
+def tax_groups(q, src):
+    """Лінії q за податком контори, чий кеф узято: core_match приймає один податок на виклик. -> [(податок, [лінії])]"""
+    groups = {}
+    for item in q:
+        groups.setdefault(USER_BOOKS[src[item[1]][0]][1], []).append(item)
+    return list(groups.items())
+
+
+def core_pick(ev):
+    """Ставка двигуна -> (ранг, лінія, p, pl) або None.
+    Ранг повторює порядок вибору core_match: спершу пріоритетний кеф, далі q."""
+    b = ev.get("best")
+    if ev["verdict"] != "СТАВКА" or not b or b["kind"] != "U":
+        return None
+    return (b["pri"], b["q"]), b["key"], b["p"], b["pl"]
+
+
+def analyze_pick(ev, m, src, price, count_why, stats):
+    """Офіційне рішення analyze -> (ранг = нижня межа EV, лінія, p, pl) або None.
+    count_why: рахувати причини відмови там, де двигун ставив."""
+    over = {L: m["odds"][src[L][0]][L].get(price + "_over") for L in src}
+    a = analyze_match(ev, odds_age_s=60, level=level_of(m["tournament"]), over={L: o for L, o in over.items() if o})
+    ch = a.get("chosen")
+    if a["decision"] == "BET" and ch and ch["kind"] == "U":
+        return ch["ev_lower_bound"], ch["key"], ch["p_win"], ch["p_win_lower"]
+    if ev["verdict"] == "СТАВКА" and count_why:
+        for x in a.get("markets") or []:
+            if x["kind"] == "U" and x["key"] == (ev.get("best") or {}).get("key"):
+                for why in x["reasons"]:
+                    text = re.sub(r"[+−-]?\d+(?:[.,]\d+)?", "N", why.split(":")[0].split("(")[0])
+                    stats["analyze_why: " + text.strip()[:60]] += 1
+    return None
+
+
 def summarise(bets):
+    """Підсумок сценарію. roi_se = sd/√n — ніби ставки незалежні.
+    Залежність (ті самі гравчині в кількох матчах, один турнір чи день, спільна модель зрізу) не врахована, тож
+    справжня невизначеність може бути більшою; за малого n і сама SE неточна."""
     n = len(bets)
     if not n:
         return {"bets": 0}
@@ -156,26 +196,19 @@ def run(odds_path, cuts, out=print, dump=None):
                     q, src = quotes(m, book, price)
                     if not q:
                         continue
-                    tax = USER_BOOKS[src[q[0][1]][0]][1]
-                    ev = core_match(ctx, r1, r2, "", day, m["qual"], s1, s2, None, q, tax)
-                    verdicts.add(ev["verdict"])
-                    if rule == "core":
-                        b = ev.get("best")
-                        if ev["verdict"] != "СТАВКА" or not b or b["kind"] != "U":
-                            continue
-                        line, p_, pl_ = b["key"], b["p"], b["pl"]
-                    else:
-                        over = {L: m["odds"][src[L][0]][L].get(price + "_over") for L in src}
-                        a = analyze_match(ev, odds_age_s=60, level=level_of(m["tournament"]), over={L: o for L, o in over.items() if o})
-                        ch = a.get("chosen")
-                        if a["decision"] != "BET" or not ch or ch["kind"] != "U":
-                            if ev["verdict"] == "СТАВКА" and book == "superbet.pl" and price == "close":     # чому analyze відмовив там, де двигун ставив
-                                for x in a.get("markets") or []:
-                                    if x["kind"] == "U" and x["key"] == (ev.get("best") or {}).get("key"):
-                                        for why in x["reasons"]:
-                                            stats["analyze_why: " + re.sub(r"[+−-]?\d+(?:[.,]\d+)?", "N", why.split(":")[0].split("(")[0]).strip()[:60]] += 1
-                            continue
-                        line, p_, pl_ = ch["key"], ch["p_win"], ch["p_win_lower"]
+                    picks = []
+                    for tax, part in tax_groups(q, src):
+                        ev = core_match(ctx, r1, r2, "", day, m["qual"], s1, s2, None, part, tax)
+                        verdicts.add(ev["verdict"])
+                        if rule == "core":
+                            pick = core_pick(ev)
+                        else:
+                            pick = analyze_pick(ev, m, src, price, book == "superbet.pl" and price == "close", stats)
+                        if pick:
+                            picks.append(pick)
+                    if not picks:
+                        continue
+                    _rank, line, p_, pl_ = max(picks, key=lambda x: x[0])
                     bk, odds, o_open, o_close = src[line]
                     clv = (o_open / o_close - 1.0) if price == "open" and o_open and o_close else None
                     bets[(book, price, rule)].append({"match": m["id"], "date": m["start"][:10], "p1": r1, "p2": r2, "tournament": m["tournament"],
@@ -210,6 +243,9 @@ def render(res):
         L.append(f"| {r} | {name} | {p} | {s['bets']} | {s['wins']} ({s['hit']:.0%}) | {s['avg_odds']:.2f} | {100 * s['roi']:+.1f}% | "
                  f"{se} | {s['profit_units']:+.2f} | {clv} |")
     L.append("\nROI = прибуток на 1 од. ставки після податку контори. Вибірка невипадкова й мала: це перевірка, а не доказ прибутковості.")
+    L.append("± SE пораховано так, ніби ставки незалежні: залежність (ті самі гравчині, турнір, день) не врахована, "
+             "тож справжня невизначеність може бути більшою. Рядки таблиці — ті самі матчі в різних сценаріях, "
+             "а не незалежні перевірки.")
     return "\n".join(L)
 
 

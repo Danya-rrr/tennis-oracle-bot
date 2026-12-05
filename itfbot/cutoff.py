@@ -3,6 +3,7 @@
 У базі Sackmann дата рядка — тиждень турніру, а не день матчу, тому для кожного рядка береться L — останній можливий день
 результату. Клас рядка: X — точна дата (імпорт `_fs_`); W1 / W2 — тижневий турнір на один чи два тижні; D — сумнівне
 (найширший запас). Турнір входить у навчання цілком і лише якщо L < until (until — перший заборонений день).
+Жіночі (`wta*`) й інші файли мають окремі таблиці турнірів: однаковий tourney_id у них — різні турніри.
 """
 import csv, datetime, glob, os, re
 
@@ -58,11 +59,14 @@ def row_class(kind, level, draw, tourney_date, tid_multi_dates=False, has_tid=Tr
     return "D"
 
 
-def read_rows(data_dir=None):
-    """Окремий прохід по жіночих CSV: лише поля, потрібні для класу рядка (load_matches їх не віддає)."""
+def read_rows(data_dir=None, women=True):
+    """Окремий прохід по CSV: лише поля, потрібні для класу рядка (load_matches їх не віддає).
+    women=True — жіночі `wta*.csv`; False — решта файлів (ті, яким load_matches дає tour "M")."""
     raw = []
-    for path in sorted(glob.glob(os.path.join(data_dir or _config.DATA_DIR, "wta*.csv"))):
+    for path in sorted(glob.glob(os.path.join(data_dir or _config.DATA_DIR, "wta*.csv" if women else "*.csv"))):
         name = os.path.basename(path)
+        if not women and name.startswith("wta"):
+            continue
         kind = src_kind(name)
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
             for r in csv.DictReader(f):
@@ -97,13 +101,8 @@ def row_L(cls, date):
     return _date(date).toordinal() + CLASS_L[cls]
 
 
-def until_filter(until, data_dir=None):
-    """Рішення «входить у навчання станом на until» ('РРРР-ММ-ДД'). Турнір — цілком: ключ tourney_id для тижневих джерел
-    (той самий tourney_id у кількох файлах — одне рішення, найконсервативніше), рядки `_fs_` і рядки без tourney_id —
-    поодинці. Рядок з нерозбірною датою не входить.
-    -> {keep(m), keep_wo((date, w, l, tour)), rows: {included, buffer, undated, by_class}}."""
-    u = datetime.date.fromisoformat(str(until)[:10]).toordinal()
-    rows = read_rows(data_dir)
+def _tournaments(rows):
+    """-> ({tid: L турніру}, {tid: найконсервативніший клас}) за тижневими рядками з tourney_id і розбірною датою."""
     t_L, t_cls = {}, {}
     for r in rows:
         if not r["date_ok"] or r["src_kind"] == "fs" or not r["tid"]:
@@ -113,6 +112,18 @@ def until_filter(until, data_dir=None):
             t_L[r["tid"]] = L
         if _CONSERVATIVE[r["cls"]] > _CONSERVATIVE.get(t_cls.get(r["tid"]), -1):
             t_cls[r["tid"]] = r["cls"]
+    return t_L, t_cls
+
+
+def until_filter(until, data_dir=None):
+    """Рішення «входить у навчання станом на until» ('РРРР-ММ-ДД'). Турнір — цілком: ключ tourney_id для тижневих джерел
+    (той самий tourney_id у кількох файлах — одне рішення, найконсервативніше), рядки `_fs_` і рядки без tourney_id —
+    поодинці. Рядок з нерозбірною датою не входить. Матчі з tour "M" звіряються лише з турнірами не-`wta*` файлів.
+    -> {keep(m), keep_wo((date, w, l, tour)), rows: {included, buffer, undated, by_class} (лише `wta*`)}."""
+    u = datetime.date.fromisoformat(str(until)[:10]).toordinal()
+    rows = read_rows(data_dir)
+    t_L, t_cls = _tournaments(rows)
+    other_L, _ = _tournaments(read_rows(data_dir, women=False))
     stats = {"included": 0, "buffer": 0, "undated": 0, "by_class": {"X": 0, "W1": 0, "W2": 0, "D": 0}}
     for r in rows:
         if r["wo"]:
@@ -140,8 +151,9 @@ def until_filter(until, data_dir=None):
         if m.get("fs"):
             return d.toordinal() + CLASS_L["X"] < u
         tid = m.get("tid") or ""
-        if tid and tid in t_L:
-            return t_L[tid] < u
+        table = other_L if m.get("tour") == "M" else t_L
+        if tid and tid in table:
+            return table[tid] < u
         return d.toordinal() + CLASS_L["D"] < u
 
     def keep_wo(x):
