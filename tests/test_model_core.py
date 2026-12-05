@@ -1,5 +1,5 @@
 """Інтеграція: build -> model.json -> core_ctx -> core_match (оцінка матчу) на синтетичній базі."""
-import contextlib, io, json, math, os, unittest
+import contextlib, io, json, math, unittest
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, make_rows, write_db
 from itfbot import model

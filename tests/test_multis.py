@@ -1,9 +1,8 @@
 """Експреси з 2 матчів (itfbot/multis.py, T-011; рішення власника 27.11.2026): ноги лише з порад, дві ноги, правило як в одиночної.
 Синтетичні прогнози; мережі немає."""
-import datetime, itertools, re, unittest
+import datetime, itertools, unittest
 from unittest import mock
 
-import helpers
 from helpers import run_cli
 from test_core_cmds import CoreBase, sched_item
 from itfbot import calibration as cal, multis as M

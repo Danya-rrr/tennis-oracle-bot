@@ -2,7 +2,7 @@
 
 Усі дані ШТУЧНІ (тестові): вигадані гравчині, id та кефи. Мережа не використовується, платних запусків немає.
 """
-import csv, json, os, time, unittest
+import unittest
 
 from helpers import TmpCase
 from itfbot import ledger as L, matchid as M, scope

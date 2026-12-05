@@ -1,0 +1,8 @@
+# Лінтер — інструмент розробки (python -m ruff check .); бот під час роботи його не потребує.
+target-version = "py312"
+line-length = 120
+extend-exclude = [".agents", ".claude", "data", "data_snapshots"]
+
+[lint]
+# Вузький набір: синтаксичні помилки (E9) і pyflakes (F). E501 поки не вмикаємо: старих довгих рядків багато.
+select = ["E9", "F"]

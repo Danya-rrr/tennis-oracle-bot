@@ -1,6 +1,6 @@
 """Облік реальної квоти OddsPapi. Джерело істини /v4/account, max(локальний, реальний), резерв під блокуванням між процесами,
 fail-closed при недоступній квоті, тайм-аут без повтору, аварійне завершення, зміна місяця, спільний облік усіх шляхів. Усе на заглушках."""
-import argparse, datetime, importlib.util, json, os, socket, subprocess, sys, textwrap, time, unittest, urllib.error
+import argparse, datetime, json, os, socket, subprocess, sys, textwrap, time, unittest, urllib.error
 from unittest import mock
 
 from helpers import ROOT, ModelCase, TmpCase

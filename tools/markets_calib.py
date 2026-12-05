@@ -89,7 +89,7 @@ def main():
             continue
         s = min(max(0.5 + sum(wk * xk for wk, xk in zip(w, col.X[i * K:(i + 1) * K])), 0.03), 0.97)
         o = col.O[i * NO:(i + 1) * NO]
-        tot, gw, gl, w1, l1, na, nb = o[0], o[1], o[2], o[3], o[4], o[5], o[6]
+        gw, gl, w1, l1, na, nb = o[1], o[2], o[3], o[4], o[5], o[6]
         fw = s >= 0.5
         u = s if fw else 1.0 - s
         c = _cls(na, nb) if fw else _cls(nb, na)

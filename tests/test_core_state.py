@@ -65,7 +65,7 @@ class CoreRating(unittest.TestCase):
         self.assertGreater(C.rating("a", "Hard", DAY0 + 600)[1], v1)
 
     def test_variance_capped(self):
-        from itfbot.config import G_OFF_VAR0, G_VARMAX
+        from itfbot.config import G_VARMAX
         C = Core()
         C.observe(match("a", "b"), DAY0)
         _, var, _ = C.rating("a", "", DAY0 + 100000)
@@ -155,7 +155,7 @@ class CoreRating(unittest.TestCase):
         self.assertEqual(k, 2)
         self.assertEqual(C.prof["m"][P_W], 2)
         self.assertGreater(C.g["m"][0], C.med)
-        k2 = C.pseudo("n", "1-6 2-6 / 0-6 1-6", DAY0, "Hard")
+        C.pseudo("n", "1-6 2-6 / 0-6 1-6", DAY0, "Hard")
         self.assertEqual(C.prof["n"][P_W], 0)
         self.assertLess(C.g["n"][0], C.g["m"][0])
         self.assertEqual(C.pseudo("z", "", DAY0, "Hard"), 0)

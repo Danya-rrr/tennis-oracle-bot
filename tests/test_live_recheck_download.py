@@ -1,5 +1,5 @@
 """recheck (повторна перевірка кефів) і download (мережа підмінена). (live прибрано 24.11.2026.)"""
-import csv, datetime, json, os, re, time, unittest
+import datetime, os, re, time, unittest
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, run_cli
 from netfake import FakeNet, http_error
@@ -20,7 +20,7 @@ class Recheck(ModelCase):
             if os.path.exists(self.path(f)):
                 os.remove(self.path(f))
         open(self.path(".oddspapi_key"), "w").write("KEY\n")
-        ctx = core_ctx()
+        core_ctx()
         self.day = datetime.date.today().toordinal()
 
     def watch(self, start_in_h=1.0, **kw):
@@ -72,7 +72,7 @@ class Recheck(ModelCase):
                 calls.append(url)
                 return {"ok": True}
             return self.handler(under=3.2)(url)
-        with FakeNet(h) as net:
+        with FakeNet(h):
             code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
         self.assertEqual(code, 0, err)
         self.assertIn("✔ СТАВКА", out)
@@ -84,7 +84,7 @@ class Recheck(ModelCase):
         self.assertEqual(w["lines"], {"18.5": 3.2})
         self.assertIn("рух: <", out) if False else None
         # другий запуск: цей матч уже перевірено, запитів немає
-        with FakeNet(lambda *a: self.fail("повторний запит")) as net2:
+        with FakeNet(lambda *a: self.fail("повторний запит")):
             code, out2, _ = run_cli("recheck")
         self.assertIn("Немає кандидатів", out2)
 

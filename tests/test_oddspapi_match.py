@@ -2,9 +2,9 @@
 
 Усі дані ШТУЧНІ (тестові): вигадані гравчині, fixtureId, кефи, відповіді API. Мережа не використовується (netfake).
 """
-import calendar, datetime, os, time, unittest
+import datetime, os, unittest
 
-from helpers import FAV_A, FAV_B, ModelCase, TmpCase, future_iso, run_cli
+from helpers import FAV_A, FAV_B, TmpCase, future_iso, run_cli
 from netfake import FakeNet
 import test_core_cmds as TC
 import test_integrations as TI

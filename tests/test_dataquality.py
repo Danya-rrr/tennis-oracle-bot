@@ -1,12 +1,10 @@
 """Data-Aware Decision Engine: стани покриття, оцінка історії гравчині, правила статусів, інтеграція в analyze, відсутність витоку."""
-import calendar, copy, json, os, time, unittest
-from unittest import mock
+import json, os, unittest
 
-from helpers import FAV_A, FAV_B, ModelCase, TmpCase, future_iso, make_rows, run_cli, write_db
+from helpers import FAV_A, FAV_B, ModelCase, run_cli
 from itfbot import dataquality as DQ
 from itfbot.analysis import analyze_match, render
 from itfbot.core.match import _core_index, core_ctx, core_match
-from itfbot.data import load_matches
 
 
 def mk(date, st="ITF_MAIN", w="A", l="B", lvl="W15", tid="t"):
@@ -55,7 +53,7 @@ class CoverageStates(unittest.TestCase):
         self.assertEqual(d.cell(201903, "ITF_QUAL")[0], DQ.UNKNOWN)
 
     def test_partial_month_is_not_available(self):
-        c = self.cov()
+        self.cov()
         for i in range(100 - 40):
             pass
         d = DQ.Coverage()

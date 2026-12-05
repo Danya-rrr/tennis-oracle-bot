@@ -312,7 +312,7 @@ class NamesAndMarketTests(helpers.TmpCase):
     def test_fav_won_branches(self):
         f = P._fav_won
         row = {"p1": "Yafan Wang", "p2": "Yuxin Wang"}
-        fav1, fav2 = dict(row, fav="Yafan Wang"), dict(row, fav="Yuxin Wang")
+        fav1 = dict(row, fav="Yafan Wang")
         # лише одна орієнтація пари (ініціали різні)
         xrow = {"p1": "Yafan Wang", "p2": "Xinyu Wang"}
         xfav1, xfav2 = dict(xrow, fav="Yafan Wang"), dict(xrow, fav="Xinyu Wang")

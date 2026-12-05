@@ -1,6 +1,6 @@
 """tools/odds_backtest.py: бектест правила на справжніх кефах без витоку (зріз моделі до дня матчу), податок контори, розрахунок
 за фактичною кількістю геймів, найкраща з контор власника. Синтетична база в ізоляції; мережі немає."""
-import contextlib, csv, io, os, shutil, sys, tempfile, unittest
+import contextlib, csv, io, os, sys, unittest
 
 import helpers
 from helpers import FAV_A, FAV_B, make_rows, write_db

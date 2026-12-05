@@ -284,7 +284,7 @@ def fill_cmd(a):
     print(f"Гравчинь: {len(names)} ({', '.join(names[:12])}{' …' if len(names) > 12 else ''})")
     print(f"Кошторис ≈ ${est:.2f} (≈{SOL_PER_PLAYER} матчів на гравчиню × ${SOL_PRICE}); стеля запуску ${cap:.2f}.")
     if not a.yes:
-        print(f"Нічого не запущено. Щоб запустити, додай --yes")
+        print("Нічого не запущено. Щоб запустити, додай --yes")
         return
     added, usd = sol_fill(names, _apify_token(), cap, a.years)
     if added and not a.no_build:

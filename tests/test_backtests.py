@@ -113,7 +113,6 @@ class BacktestCommands(ModelCase):
         code, out, err = run_cli("backtest-core", "--tune-from", "20240101", "--eval-from", "20250101")
         self.assertEqual(code, 0, err)
         ms = [x for x in load_matches() if x["tour"] == "W"]
-        m1 = re.search(r"Рядків: (\d+)", out)
         m2 = re.search(r"навчання: до 20240101 \((\d+) матчів\)", out)
         self.assertIsNotNone(m2, out)
         train = sum(1 for x in ms if x["date"] < 20240101 and x["total"] is not None and not x["ret"])

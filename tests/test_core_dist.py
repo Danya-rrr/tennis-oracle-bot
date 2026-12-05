@@ -1,14 +1,14 @@
 """core/distributions.py, core/scoring.py, dominance.py: розподіли, ринкові частоти, оцінка за категоріями, модель домінування."""
-import array, math, unittest
+import unittest
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, make_rows, write_db
-from itfbot.config import CAT_W, CB_N, CF_NAMES, CORE_HCP, CORE_LINES, FLAG_TXT
+from itfbot.config import CAT_W, CB_N, CORE_HCP, CORE_LINES, FLAG_TXT
 from itfbot.core.distributions import (
     CoreCollector, _cls, _core_fit, _lm_p, _lm_z, _lo_step, _mkt_name, _mkt_p, _u_lo, core_bins_build, core_dist, core_market,
 )
 from itfbot.core.match import core_ctx
 from itfbot.core.scoring import _ftxt, core_score, core_total
-from itfbot.core.state import _dord, _side_full
+from itfbot.core.state import _side_full
 from itfbot.data import load_matches
 from itfbot.model import load_model
 from itfbot.ratings import walk

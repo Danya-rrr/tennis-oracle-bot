@@ -549,7 +549,7 @@ class OddsPapiFlow(OddsPapiBase):
 
     def test_prepare_and_quotes_orient_odds_to_requested_order(self):
         day = datetime.date(2026, 11, 14).toordinal()
-        with FakeNet(self.handler) as net:
+        with FakeNet(self.handler):
             op = oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None))
             self.assertEqual([f["id"] for f in op["fx"]], ["F1"])               # парні і чоловічі відсіяні
             g = oddspapi_quotes(op, day, F1_TS, match=_m("Anna Blinkova", "Hind Heddar"))
@@ -562,7 +562,6 @@ class OddsPapiFlow(OddsPapiBase):
         self.assertTrue(os.path.exists(oddspapi.OP_LOG))
         self.assertEqual(op["asked"], 1)
         # каталог і список матчів кешуються: другий виклик не ходить за ними
-        n_before = len(net.calls)
         with FakeNet(self.handler) as net2:
             oddspapi_prepare(day, day, Args(oddspapi_books="superbet.pl", oddspapi_max=3, oddspapi_month_cap=None))
         self.assertEqual(net2.calls, [])

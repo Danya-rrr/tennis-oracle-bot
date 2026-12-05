@@ -1,12 +1,11 @@
 """integrations/flashscore.py (імена, імпорт результатів) і парсери введення команд (core_cmds)."""
 import csv, glob, json, os, unittest
-from types import SimpleNamespace
 
-from helpers import FAV_A, FAV_B, ModelCase, TmpCase, run_cli
+from helpers import FAV_B, ModelCase, TmpCase, run_cli
 from itfbot.core_cmds import _odds_for, _parse_kv, _quoted
 from itfbot.data import load_matches
 from itfbot.integrations import flashscore
-from itfbot.integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, _fs_resolve
+from itfbot.integrations.flashscore import _fs_index, _fs_parse_name, _fs_resolve
 from itfbot.ratings import Elo
 from itfbot.util import _tokset
 

@@ -1,7 +1,7 @@
 """Відсутність витоку майбутніх даних у Core Engine (PSR, профілі, ознаки) і в дослідному інструменті калібровки."""
-import copy, os, sys, unittest
+import copy, unittest
 
-from helpers import ROOT, TmpCase, make_rows, write_db
+from helpers import TmpCase, make_rows, write_db
 from itfbot.core.distributions import CoreCollector
 from itfbot.data import load_matches
 from itfbot.ratings import walk

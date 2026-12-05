@@ -233,7 +233,6 @@ _LATIN = str.maketrans({"ø": "o", "đ": "d", "ð": "d", "æ": "ae", "œ": "oe",
 
 
 def _ascii(s):
-    import unicodedata
     return "".join(c for c in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(c)).replace("ł", "l").replace("Ł", "L")
 
 
