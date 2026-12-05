@@ -19,7 +19,7 @@ LOCK=/tmp/itf.lock
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 
 die() { echo "СТОП: $*" >&2; exit 1; }
-need_py() { python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' || die "потрібен Python 3.8+ (є: $(python3 -V 2>&1))"; }
+need_py() { python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' || die "потрібен Python 3.12+ (є: $(python3 -V 2>&1))"; }
 code_backup() {
   mkdir -p "$BK_DIR"
   local bk="$BK_DIR/code_$TS.tar"

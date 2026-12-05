@@ -1,5 +1,5 @@
 """Командний рядок і точки входу: усі команди розбираються, диспетчер повний, itf_bot.py / python -m itfbot працюють із будь-якого cwd,
-синтаксис сумісний з Python 3.8, межі шарів не порушені."""
+синтаксис сумісний з Python 3.12, межі шарів не порушені."""
 import argparse, ast, os, re, subprocess, sys, tempfile, unittest
 
 from helpers import ROOT, run_cli
@@ -57,7 +57,7 @@ class SyntaxAndLayering(unittest.TestCase):
         for p in list(py_files()) + [os.path.join(ROOT, "itf_bot.py")] + tools:
             src = open(p, encoding="utf-8").read()
             try:
-                ast.parse(src, filename=p, feature_version=(3, 8))
+                ast.parse(src, filename=p, feature_version=(3, 12))
             except SyntaxError as e:
                 self.fail(f"{p}: {e}")
 
