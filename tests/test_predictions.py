@@ -1,6 +1,7 @@
 """Поправка ймовірностей (itfbot/calibration.py), журнал прогнозів predictions.csv, огляд учорашніх прогнозів,
 auto без Apify (результати пропускаються, розклад з OddsPapi). Синтетична база в ізоляції; мережа — заглушка."""
 import csv, datetime, json, os, re, unittest
+from unittest import mock
 from urllib.parse import parse_qs
 
 import helpers
@@ -582,6 +583,7 @@ class TelegramLayoutTests(helpers.TmpCase):
         with mock.patch.object(T, "_db_gaps", lambda ctx: ""):
             return T._tg_messages({"усього": 40}, evs, 3, 1, {"day": TODAY.toordinal()}, 0.12, TODAY.toordinal())
 
+    @mock.patch("itfbot.integrations.telegram.MARKET_FILTER", True)
     def test_only_green_matches_go_to_chat_in_start_order(self):
         evs = [tg_ev("13:00", 0.80), tg_ev("11:30", 0.80, fav="Cleo Early", dog="Dana Low"), tg_ev("12:00", 0.80, n_dog=0),
                tg_ev("12:30", 0.80, conf="низька"), tg_ev("14:00", 0.45)]
@@ -593,6 +595,7 @@ class TelegramLayoutTests(helpers.TmpCase):
         self.assertTrue(one[0].startswith("🟢 11:30"), one[0])
         self.assertNotIn("12:00", head)
 
+    @mock.patch("itfbot.integrations.telegram.MARKET_FILTER", True)
     def test_no_green_matches_is_said_plainly(self):
         msgs = self.msgs([tg_ev("10:00", 0.45)])
         self.assertEqual(len(msgs), 1)

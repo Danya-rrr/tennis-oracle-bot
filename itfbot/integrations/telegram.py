@@ -145,10 +145,17 @@ DOG_MIN_N = 10            # у соперницы меньше матчей в �
                           # «меньше» заходило на 11.5 п.п. реже прогноза; при 10+ матчах прогноз точный). Отбор и модель не меняются.
 
 
+MARKET_FILTER = False     # фильтр по линиям контор в Telegram (решение владельца 08.12.2026: пока выключен, линии проверяет сам).
+                          # True — 🟢 только при линии с порогом 1.43–2.00, который в конторах бывает, и «меньше» с небывалым
+                          # порогом не пишется. Отбор, оценка, консоль и экспрессы от переключателя не зависят.
+
+
 def _mark(e, tax):
-    """🟢 — есть линия с кэфом 1.43–2.00 и данные надёжные; 🟡 — линия есть, но достоверность низкая; ⚪ — нужен кэф выше 2.00
-    (или такого кэфа в конторах почти не бывает: calibration.entries) или у соперницы меньше DOG_MIN_N матчей в базе."""
-    if e["D"]["n"] < DOG_MIN_N or not any(ODDS_LO <= kk <= ODDS_HI for _L, kk in _cal.entries(e, tax)):
+    """🟢 — данные надёжные; 🟡 — достоверность низкая; ⚪ — у соперницы меньше DOG_MIN_N матчей в базе. С MARKET_FILTER
+    ⚪ ещё и тогда, когда нужен кэф выше 2.00 или такого кэфа в конторах почти не бывает (calibration.entries)."""
+    if e["D"]["n"] < DOG_MIN_N:
+        return "⚪"
+    if MARKET_FILTER and not any(ODDS_LO <= kk <= ODDS_HI for _L, kk in _cal.entries(e, tax)):
         return "⚪"
     return "🟡" if e["conf"] in ("низька", "даних недостатньо") else "🟢"
 
@@ -240,13 +247,13 @@ def _section(title, rows):
 
 def _totals_rows(e, tax):
     """Тотал геймов: обе стороны по линиям CORE_LINES (кроме NO_ADVICE_LINES), вероятности с поправкой calibration.
-    «меньше» показывается с тем, что обычно дают конторы; порог, которого почти не бывает, не показывается."""
+    «меньше» показывается с тем, что обычно дают конторы; с MARKET_FILTER порог, которого почти не бывает, не показывается."""
     out = []
     for L, p, pl, _n in e["lines"]:
         if p is None or pl is None or L in _cal.NO_ADVICE_LINES:
             continue
         ku, ko = _cal.need(p, pl, tax), _cal.need_over(p, pl, tax)
-        if ku and (ku > MSG_MAX_ODDS or not _cal.advisable(e, L, p, ku, tax)):
+        if ku and (ku > MSG_MAX_ODDS or MARKET_FILTER and not _cal.advisable(e, L, p, ku, tax)):
             ku = None
         note = f" ({_cal.market_note(e, L, p, ku, tax)})" if ku else ""
         out.append(_pair(("меньше", ku, note), ("больше", ko if ko and ko <= MSG_MAX_ODDS else None), head=f"{L:g}"))
