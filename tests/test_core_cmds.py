@@ -7,6 +7,7 @@ from netfake import FakeNet
 import test_integrations as TI
 from itfbot import core_cmds
 from itfbot.core.state import _me
+from itfbot.util import start_from
 from itfbot.journals.core_log import CORE_COLS, _bet_won, _read_core_log, _write_core_log
 
 TODAY = datetime.date.today()
@@ -110,6 +111,36 @@ class CoreScanTests(CoreBase):
         self.assertEqual(sum(1 for r in rows if r["verdict"] == "ВИКЛЮЧЕНО"), 1)
         run = list(csv.DictReader(open(self.path("core_runs.csv"), encoding="utf-8")))[0]
         self.assertEqual((run["found"], run["analyzed"]), ("7", "3"))
+
+    def test_from_skips_earlier_matches_and_keeps_unknown_time(self):
+        """--from: матч раніше межі не оцінюється і не пишеться в журнал; матч без часу старту оцінюється."""
+        later = (datetime.date.today() + datetime.timedelta(days=3)).isoformat()
+        p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.", startTime=future_iso(hour=10, min_days=1)),
+                                 sched_item("Surname10 P.", "Surname20 P.", startTime=future_iso(hour=10, min_days=4)),
+                                 sched_item("Surname30 P.", "Surname31 P.", startTime="")])
+        code, out, err = run_cli("core", p, "--from", later, "--min-share", "0.5", "--min-score", "10")
+        self.assertEqual(code, 0, err)
+        st = eval(re.search(r"розклад (\{.*\})", out).group(1))
+        self.assertEqual(st["раніше --from"], 1)
+        rows = self.log()
+        self.assertEqual(len(rows), 2)                                  # день +4 і матч без часу оцінені
+        self.assertEqual({r["p1"] for r in rows} & {"Anna Blinkova", "Hind Heddar"}, set())
+        run = list(csv.DictReader(open(self.path("core_runs.csv"), encoding="utf-8")))[0]
+        self.assertEqual((run["found"], run["analyzed"]), ("3", "2"))
+        self.assertNotEqual(run_cli("core", p, "--from", "31.02")[0], 0)
+        code, _, err = run_cli("core", p, "--from", "2020-01-01")        # давно минуле: межа нічого б не відсікла
+        self.assertNotEqual(code, 0)
+        self.assertIn("--from", err)
+
+    def test_from_boundary_and_utc_start(self):
+        """Старт рівно на межі лишається; межа — місцевий час, startTime — UTC."""
+        start = future_iso(hour=10, min_days=2)
+        ts = datetime.datetime.strptime(start, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()
+        it = sched_item("Blinkova A.", "Heddar H.", startTime=start)
+        local = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+        self.assertFalse(core_cmds._before_from(it, mock.Mock(start_from=start_from(local))))
+        self.assertTrue(core_cmds._before_from(it, mock.Mock(start_from=ts + 60)))
+        self.assertFalse(core_cmds._before_from(it, mock.Mock(spec=[])))      # auto, research: без --from
 
     def test_schedule_missing_file(self):
         code, _, err = run_cli("core")

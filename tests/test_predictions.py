@@ -636,6 +636,15 @@ class TelegramLayoutTests(helpers.TmpCase):
         self.assertNotIn("Экспресс", head)                                       # экспрессы — только в консоли
         self.assertNotIn("→", "\n".join([head] + one))
 
+    def test_summary_says_how_many_were_cut_by_from(self):
+        from unittest import mock
+        from itfbot.integrations import telegram as T
+        with mock.patch.object(T, "_db_gaps", lambda ctx: ""):
+            head = T._tg_messages({"усього": 40, "раніше --from": 30}, [], 0, 0, {"day": TODAY.toordinal()}, 0.12,
+                                  TODAY.toordinal())[0]
+        self.assertIn("В расписании 40 матчей, в прогнозе 0 (начало раньше --from: 30, не оценивались)", head)
+        self.assertNotIn("--from", self.msgs([tg_ev("13:00", 0.80)])[0])
+
     def test_more_than_limit_takes_colour_groups_then_rating_then_earlier(self):
         """При избытке — по группам 🟢, 🟡, 🔵, 🔴 (рішення власника 08.12.2026), внутри по рейтингу, затем по времени."""
         from itfbot.integrations import telegram as T

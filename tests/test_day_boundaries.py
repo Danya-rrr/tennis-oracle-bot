@@ -9,7 +9,7 @@ from helpers import FAV_A, FAV_B, ModelCase, TmpCase, run_cli
 from netfake import FakeNet
 from itfbot import auto
 from itfbot.journals import predictions as P
-from itfbot.util import _item_when
+from itfbot.util import _item_when, start_from
 
 UTC = datetime.timezone.utc
 # (UTC, місцевий час за Варшавою): зима +1, літо +2, обидва переходи 2026 року (29.03 о 01:00Z, 25.10 о 01:00Z)
@@ -72,6 +72,29 @@ class ScheduleDay(unittest.TestCase):
             a, b = _item_when({"startTime": "2026-10-25T00:30:00Z"}), _item_when({"startTime": "2026-10-25T01:30:00Z"})
             self.assertEqual((a[0][-5:], b[0][-5:]), ("02:30", "02:30"))                              # годину повторено
             self.assertEqual(a[1], b[1])
+
+
+class StartFrom(unittest.TestCase):
+    """--from у core/forecast: місцевий час; без дати — сьогодні, ДД.ММ — поточний рік."""
+    NOW = datetime.datetime(2026, 12, 9, 15, 40)
+
+    def test_formats(self):
+        f = lambda t: datetime.datetime.fromtimestamp(start_from(t, self.NOW))
+        self.assertEqual(f("now"), self.NOW)
+        self.assertEqual(f("12:00"), datetime.datetime(2026, 12, 9, 12, 0))
+        self.assertEqual(f("2026-12-10"), datetime.datetime(2026, 12, 10))
+        self.assertEqual(f("2026-12-10 08:00"), datetime.datetime(2026, 12, 10, 8, 0))
+        self.assertEqual(f(" 10.12  8:30 "), datetime.datetime(2026, 12, 10, 8, 30))
+        self.assertEqual(f("1.1"), datetime.datetime(2027, 1, 1))          # минуло понад пів року — наступний рік
+        self.assertEqual(f("15.06"), datetime.datetime(2026, 6, 15))        # менше пів року тому — ще цей рік
+        new_year = datetime.datetime(2026, 12, 31, 21, 0)
+        self.assertEqual(datetime.datetime.fromtimestamp(start_from("01.01 08:00", new_year)),
+                         datetime.datetime(2027, 1, 1, 8, 0))
+
+    def test_bad_input(self):
+        for t in ("", "tomorrow", "31.02", "25:00", "12", "2026-13-01", "10.12.2026"):
+            with self.assertRaises(ValueError, msg=t):
+                start_from(t, self.NOW)
 
 
 class LateFlag(TmpCase):

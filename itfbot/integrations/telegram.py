@@ -329,7 +329,8 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
     late = today - ctx["day"]
     sel, rel = _tg_select(top)
     head = [f"🎾 ITF · прогнозы на {DAY_RU[datetime.date.fromordinal(today).weekday()]} {_dstr(today)[:5]}",
-            f"В расписании {st.get('усього', 0)} матчей, в прогнозе {len(top)}"]
+            f"В расписании {st.get('усього', 0)} матчей, в прогнозе {len(top)}"
+            + (f" (начало раньше --from: {st['раніше --from']}, не оценивались)" if st.get("раніше --from") else "")]
     if late > 10:
         head.append(f"⚠ База заканчивается {_dstr(ctx['day'])} ({late} дн. назад): свежую форму модель не видит")
     gaps = _db_gaps(ctx)

@@ -46,7 +46,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   python3 itf_bot.py card "Blinkova" "Heddar" --surface Hard --lines "15.5=2.11 14.5=1.90"
   python3 itf_bot.py analyze "Blinkova" "Heddar" --lines "16.5=1.95" --over "16.5=1.85" --level 25
 """
-import argparse, datetime, os, sys
+import argparse, datetime, os, sys, time
 
 from .analysis import analyze_cmd
 from .auto import auto_cmd, forecast_cmd
@@ -54,6 +54,7 @@ from .backtest_core import backtest_core_cmd
 from .backtests import backtest, backtest_totals, simulate_cmd, tune_cmd
 from .basic_cmds import find
 from .config import CITO_RUN_CREDITS, CORE_MIN_SCORE, CORE_MIN_SHARE, DEFAULT_TAX, FILL_MIN_SHARE, FILL_STALE_DAYS, TENDENCY_K
+from .config import STALE_START_S
 from .core_cmds import card_cmd, core_cmd
 from .data import download
 from .dataquality import dq_status_cmd
@@ -69,6 +70,7 @@ from .model import build
 from .players import alias_cmd
 from .preflight import preflight_cmd
 from .research import FRESH_DAYS, research_add_cmd, research_cmd
+from .util import start_from
 
 
 # ---------- спільні групи аргументів ----------
@@ -90,6 +92,23 @@ def _oddspapi_args(p, max_default=OP_MAX, switch=True):
 def _threshold_args(p):
     p.add_argument("--min-share", type=float, default=CORE_MIN_SHARE, dest="min_share")
     p.add_argument("--min-score", type=float, default=CORE_MIN_SCORE, dest="min_score")
+
+
+def _from_type(txt: str) -> float:
+    try:
+        ts = start_from(txt)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    if ts < time.time() - STALE_START_S:            # такі матчі бот і так не оцінює: межа нічого б не відсікла
+        raise argparse.ArgumentTypeError(f"«{txt}» — понад {STALE_START_S // 3600} год тому; для «з 12:00» вкажи "
+                                         "сьогоднішній час, для дати — РРРР-ММ-ДД")
+    return ts
+
+
+def _from_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--from", type=_from_type, dest="start_from", metavar="ЧАС",
+                   help="оцінювати лише матчі з початком не раніше: now, 12:00 (сьогодні), 2026-12-10, «10.12 08:00»; "
+                        "решта — у лічильнику «раніше --from», без журналів і Telegram")
 
 
 def _money_args(p):
@@ -153,6 +172,7 @@ def _add_core(sub):
     p.add_argument("--cards", type=int, default=3)
     p.add_argument("--show-unknown", type=int, default=10, dest="show_unknown")
     p.add_argument("--no-log", action="store_true", dest="no_log")
+    _from_arg(p)
     _oddspapi_args(p)
     p.add_argument("--telegram", action="store_true", help="надіслати відбір у Telegram")
 
@@ -168,6 +188,7 @@ def _add_forecast(sub):
     p.add_argument("--cards", type=int, default=3)
     p.add_argument("--show-unknown", type=int, default=10, dest="show_unknown")
     p.add_argument("--no-log", action="store_true", dest="no_log")
+    _from_arg(p)
     _build_args(p)
     _oddspapi_args(p)
     p.add_argument("--telegram", action="store_true", help="надіслати прогнози (або причину зупинки) в Telegram")

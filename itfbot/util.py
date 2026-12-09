@@ -388,6 +388,26 @@ def _item_when(it):
     return DAY_UA[d.weekday()] + d.strftime(" %d.%m"), d.toordinal(), d.weekday()
 
 
+def start_from(txt: str, now: datetime.datetime | None = None) -> float:
+    """--from для core/forecast -> мітка часу (локальний час): 'now', 'ГГ:ХХ' (сьогодні), 'РРРР-ММ-ДД[ ГГ:ХХ]' або
+    'ДД.ММ[ ГГ:ХХ]' (поточний рік; уже минула понад пів року тому — наступний: 01.01 увечері 31.12). Помилка формату —
+    ValueError (argparse покаже її як помилку аргументу)."""
+    now = now or datetime.datetime.now()
+    s = " ".join(str(txt).strip().lower().split())
+    if s == "now":
+        return now.timestamp()
+    m = re.fullmatch(r"(?:(\d{4})-(\d{2})-(\d{2})|(\d{1,2})\.(\d{1,2}))?(?: ?(\d{1,2}):(\d{2}))?", s)
+    if not s or not m:
+        raise ValueError(f"незрозумілий час «{txt}»: now, 12:00, 2026-12-10, 2026-12-10 08:00 або 10.12 08:00")
+    y, mo, d = (int(m[1]), int(m[2]), int(m[3])) if m[1] else (now.year, int(m[5]), int(m[4])) if m[4] \
+        else (now.year, now.month, now.day)
+    hh, mm = (int(m[6]), int(m[7])) if m[6] else (0, 0)
+    at = datetime.datetime(y, mo, d, hh, mm)                         # ValueError на 31.02 чи 25:00
+    if m[4] and at < now - datetime.timedelta(days=183):
+        at = at.replace(year=y + 1)
+    return at.timestamp()
+
+
 def _tokset(name):
     return {t for t in re.sub(r"[^\w\s]", " ", str(name).lower()).split() if len(t) > 2}
 

@@ -215,7 +215,7 @@ def core_scan_cmd(a: argparse.Namespace) -> None:
     _core_index(ctx)
     op = None
     if getattr(a, "oddspapi", False):
-        days = [d for d in (_item_when(it)[1] for it in items) if d]
+        days = [d for d in (_item_when(it)[1] for it in items if not _before_from(it, a)) if d]
         op = oddspapi_prepare(min(days), max(days), a) if days else None
     scan = _scan_items(ctx, items, odds_rows, op, a)
     today = datetime.date.today().toordinal()
@@ -256,6 +256,12 @@ def _load_odds_rows(a: argparse.Namespace) -> list[dict]:
         sys.exit(f"Файлу кефів {a.odds} немає")
     with open(a.odds, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
+
+
+def _before_from(it: dict, a: argparse.Namespace) -> bool:
+    """--from: матч з відомим часом старту раніше межі. Час невідомий — оцінюємо, не ховаємо мовчки."""
+    since, ts = getattr(a, "start_from", None), _start_ts(it)
+    return since is not None and ts is not None and ts < since
 
 
 def _skip_reason(it: dict, ts: float | None) -> str | None:
@@ -347,6 +353,9 @@ def _scan_items(ctx: dict, items: list[dict], odds_rows: list[dict], op: dict | 
             scan.stats["парні"] += 1
             continue
         ts = _start_ts(it)
+        if _before_from(it, a):
+            scan.stats["раніше --from"] += 1
+            continue
         reason = _skip_reason(it, ts)
         if reason:
             scan.stats[reason] += 1
