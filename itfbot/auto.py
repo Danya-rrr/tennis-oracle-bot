@@ -9,7 +9,7 @@ from .config import APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, 
 from .core.state import NoCore, _me
 from .core_cmds import core_scan_cmd
 from .integrations.apify import (
-    ITF_W, _apify_run, _apify_token, _fill_pick, apify_cap,
+    APIFY_RESULT_FIELDS, APIFY_SCHEDULE_FIELDS, ITF_W, _apify_run, _apify_token, _fill_pick, apify_cap,
     sol_fill,
 )
 from .integrations.cito import CitoError, cito_daily
@@ -17,7 +17,7 @@ from .integrations.flashscore import import_flashscore_cmd
 from .integrations.telegram import tg_send
 from .journals import predictions as _pred
 from .model import build, build_or_skip
-from .util import atomic_write, journal_lock, redact
+from .util import atomic_write, format_warning, journal_lock, redact
 
 
 # ---------- автопошук кандидатів у розкладі ----------
@@ -106,6 +106,9 @@ def _fetch_results(a: argparse.Namespace, token: str | None, cap: float, notes: 
     added = 0
     if res is not None:
         cost += APIFY_START_USD + APIFY_MATCH_USD * len(res)
+        warn = format_warning(res, APIFY_RESULT_FIELDS, "Apify, результаты")
+        if warn:
+            _note(notes, warn)
         fn = os.path.join(DATA_DIR, f"fs_raw_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.json")
         with open(fn, "w", encoding="utf-8") as f:
             json.dump(res, f, ensure_ascii=False)
@@ -149,6 +152,9 @@ def _fetch_schedule(a: argparse.Namespace, src: str, token: str | None, cap: flo
             sch = _apify_run({"dates": a.days, "matchStatus": ["scheduled"], "tournaments": ITF_W, "includeStatistics": False,
                               "maxResults": a.max_results}, token, cap)
             cost += APIFY_START_USD + APIFY_MATCH_USD * len(sch)
+            warn = format_warning(sch, APIFY_SCHEDULE_FIELDS, "Apify, расписание")
+            if warn:
+                _note(notes, warn)
         except SystemExit as e:
             print(f"   Apify: {str(e.code)[:300]}\n   Беру розклад з OddsPapi (неповний: лише матчі, які покриває провайдер).")
             notes.append("⚠ Расписание из OddsPapi (Apify недоступен): части турниров может не быть.")

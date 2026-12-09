@@ -1,5 +1,6 @@
 """integrations/flashscore.py (імена, імпорт результатів) і парсери введення команд (core_cmds)."""
 import argparse, contextlib, csv, glob, io, json, os, unittest
+from unittest import mock
 
 from helpers import FAV_B, ModelCase, TmpCase, run_cli
 from itfbot.core_cmds import _odds_for, _parse_kv, _quoted
@@ -79,6 +80,21 @@ class FsNames(unittest.TestCase):
             self.assertEqual(_fs_resolve("Ivanova M.", idx), ("Maria Ivanova", True))
         finally:
             flashscore._FS_LAST.clear()
+
+    def test_namesakes_slug_decides(self):
+        """T-023: при імпорті slug вибирає тезку; не підходить жодній — ім'я лишається скороченим."""
+        flashscore._FS_LAST.clear()
+        idx = _fs_index(self.elo({"Astra Sharma": 50, "Ankita Sharma": 8, "Ji Lee": 20, "Jin A Lee": 20}))
+        self.assertEqual(_fs_resolve("Sharma A.", idx), ("Astra Sharma", True))
+        self.assertEqual(_fs_resolve("Sharma A.", idx, "sharma-ankita"), ("Ankita Sharma", True))
+        self.assertEqual(_fs_resolve("Sharma A.", idx, "sharma-anandita"), ("Sharma A.", False))
+        self.assertEqual(_fs_resolve("Lee J.", idx, "lee-ji-eun"), ("Lee J.", False))         # слабкий збіг: не вгадуємо
+        idx = _fs_index(self.elo({"Ji Lee": 50, "Jin Lee": 3, "Jane Lee": 3}))
+        self.assertEqual(_fs_resolve("Lee J.", idx, "lee-ji-jin"), ("Lee J.", False))         # кілька слабких — теж не вгадуємо
+        idx = _fs_index(self.elo({"Julia Konishi Camargo Silva": 25, "Joana Silva": 25, "Aoife O'Connell": 9,
+                                  "Anna Connell": 9}))
+        self.assertEqual(_fs_resolve("Silva J.", idx, "joana-silva"), ("Joana Silva", True))
+        self.assertEqual(_fs_resolve("O'Connell A.", idx, "oconnell-aoife"), ("Aoife O'Connell", True))   # апостроф
 
     def test_compound_surnames_and_diacritics(self):
         idx = _fs_index(self.elo({"Julia Konishi Camargo Silva": 25}))
@@ -166,6 +182,14 @@ class ImportFlashscore(ModelCase):
         finally:
             os.remove(extra)
 
+    def test_import_passes_winner_slug(self):
+        """T-023: slug береться з того боку, що виграв (away -> awayPlayerSlug)."""
+        it = item(homePlayer="Zorro Z.", awayPlayer="Sharma A.", winner="away", score="1-6 2-6",
+                  homePlayerSlug="zorro-zed", awayPlayerSlug="sharma-ankita")
+        with mock.patch.object(flashscore, "_fs_resolve", wraps=flashscore._fs_resolve) as res,                 contextlib.redirect_stdout(io.StringIO()):
+            flashscore.import_flashscore_cmd(argparse.Namespace(file=None, items=[it]))
+        self.assertEqual([c.args[2] for c in res.call_args_list], ["sharma-ankita", "zorro-zed"])
+
     def test_wta_levels_only_when_asked(self):
         # I/P/PM/G з поля level — лише з a.wta_levels (tools/import_wta.py); Cito й Apify, як і раніше, дають 'S'
         wta = item(level="P", tournament="Foo WTA", matchId="wta1", tour="WTA", tournamentCategory="WTA Women - Singles")
@@ -175,7 +199,8 @@ class ImportFlashscore(ModelCase):
                                                                 wta_levels=True))
         self.assertEqual(sorted((r["match_id"], r["tourney_level"]) for r in self.fs_rows()), [("wta1", "S"), ("wta2", "P")])
         lv = {m["date"]: (m["itf"], m["lvl"]) for m in load_matches() if m["fs"]}
-        self.assertEqual(lv, {20261112: (True, "S"), 20261130: (False, "P")})
+        # 'S' з назвою без 'W15 …' load_matches читає як WTA (рішення власника 09.12.2026), а не ITF, як до того
+        self.assertEqual(lv, {20261112: (False, "WTA"), 20261130: (False, "P")})
 
     def test_match_tiebreak_in_fs_rows_is_one_game(self):
         self.run_import([item(score="6-4 3-6 10-7")])

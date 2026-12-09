@@ -249,6 +249,27 @@ class NamesAndMarketTests(helpers.TmpCase):
         self.assertFalse(s("Connie Ma", "Garcia Cid Ma."))                       # 'Ma.' — скорочення імені María (Apify)
         self.assertTrue(s("Garcia Cid Ma.", "Maria Garcia Cid"))
 
+    def test_same_player_full_names_sharing_first_name(self):
+        """T-017: у двох повних імен спільне лише ім'я — це різні гравчині; інше написання того самого слова — та сама."""
+        s = P.same_player
+        self.assertFalse(s("Maria Smith", "Maria Santilli"))
+        self.assertFalse(s("Anastasia Potapova", "Anastasia Putilina"))
+        self.assertFalse(s("Maria Sakkari", "Maria Pujol Serra"))
+        self.assertFalse(s("Anandita Sharma", "Astra Sharma"))
+        self.assertFalse(s("Jelena Kovac", "Jelena Kovacevic"))
+        self.assertFalse(s("Diana La", "Diana Tkachenko"))                         # частка теж слово імені
+        self.assertFalse(s("Maria Silva", "Silvia Maria Costache"))
+        self.assertFalse(s("Barbara Rush", "Barbara Rusu"))                        # коротке слово: лише транслітерація
+        self.assertTrue(s("Daria Lodikova", "Darya Lodikova"))
+        self.assertTrue(s("Alexandra Melnikova", "Aleksandra Melnikova"))
+        self.assertTrue(s("Anastasiia Poplavska", "Anastasiya Poplavska"))
+        self.assertTrue(s("Maria Mikhailova", "Maria Mikhaylova"))
+        self.assertTrue(s("Mia Brayotta", "Mia Celeste Brayotta"))                 # слова одного імені входять в інше
+        self.assertTrue(s("Ya-Hsuan Lee", "Yahsuan Lee"))                           # злите чи дефісне ім'я
+        self.assertTrue(s("Anna-Lena Friedsam", "Annalena Friedsam"))
+        self.assertTrue(s("Smith A.", "Anna Smith"))                               # скорочені імена — як раніше
+        self.assertTrue(s("Sharma A.", "Astra Sharma"))
+
     def test_same_player_particles_alone_do_not_match(self):
         """Спільна лише частка (de, el, van) — це не спільне прізвище."""
         s = P.same_player

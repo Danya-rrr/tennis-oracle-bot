@@ -163,10 +163,10 @@ def _odds_for(rows, t1, t2):
     return None, False
 
 
-def _resolve_sched(name, ctx):
+def _resolve_sched(name: str, ctx: dict, slug: str | None = None) -> tuple[str, str]:
     """Ім'я з розкладу -> (ім'я в базі, статус). Flashscore дає «Прізвище І.»; розклад OddsPapi — повне ім'я («Lisa Zaar»),
-    тож коли формат Flashscore нічого не знайшов, а крапки в імені немає, шукаємо як введене руками."""
-    nm, st = core_resolve_fs(name, ctx)
+    тож коли формат Flashscore нічого не знайшов, а крапки в імені немає, шукаємо як введене руками. slug — з розкладу Apify."""
+    nm, st = core_resolve_fs(name, ctx, slug)
     if st == "none" and "." not in name:
         full, st2, _c = core_resolve_any(name, ctx)
         if st2 in ("ok", "heur"):
@@ -277,8 +277,8 @@ def _pair(ctx: dict, it: dict, ts: float | None) -> Pair | None:
     h, w = str(it.get("homePlayer", "")).strip(), str(it.get("awayPlayer", "")).strip()
     if not h or not w:
         return None
-    n1, s1 = _resolve_sched(h, ctx)
-    n2, s2 = _resolve_sched(w, ctx)
+    n1, s1 = _resolve_sched(h, ctx, it.get("homePlayerSlug"))
+    n2, s2 = _resolve_sched(w, ctx, it.get("awayPlayerSlug"))
     if n1 == n2:                         # два різні імені з розкладу зійшлись на одній гравчині бази: зіставлення хибне
         n1, n2, s1, s2 = h, w, "amb", "amb"
     qual, known = item_stage(it)

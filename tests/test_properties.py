@@ -57,6 +57,17 @@ class SamePlayer(unittest.TestCase):
             other = rnd.choice([c for c in string.ascii_uppercase if c not in (first[0], last[0])])
             self.assertFalse(U.same_player(f"{first} {last}", f"{last} {other}."), (first, last, other))
 
+    def test_shared_first_name_alone_does_not_match(self):
+        """T-017: повні імена зі спільним ім'ям і прізвищами, що різняться більш ніж на дві літери, — різні гравчині."""
+        rnd = random.Random(11)
+        for _ in range(N):
+            first, l1 = person(rnd)
+            l2 = word(rnd, 4)
+            if l2.lower() in (first.lower(), l1.lower()) or abs(len(l1) - len(l2)) <= 2 and sum(
+                    x != y for x, y in zip(l1.lower(), l2.lower())) <= 2:
+                continue
+            self.assertFalse(U.same_player(f"{first} {l1}", f"{first} {l2}"), (first, l1, l2))
+
     def test_names_without_common_word_never_match(self):
         rnd = random.Random(4)
         for _ in range(N):

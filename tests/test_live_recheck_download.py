@@ -157,7 +157,9 @@ class Recheck(ModelCase):
         self.assertIn("рух: <18.5 1.90→1.20", out)
         self.assertIn("Нових ставок за правилом немає", out)
 
-    def test_api_failure_marks_checked_without_crash(self):
+    def test_api_failure_retried_once_then_marked_checked(self):
+        """T-014 (рішення власника 09.12.2026): збій запиту кефів не позначає матч перевіреним — наступний recheck повторює;
+        після OP_RECHECK_TRIES (2) невдалих спроб матч позначається, щоб не витрачати квоту. Падіння немає."""
         self.watch()
 
         def h(url, *a):
@@ -167,7 +169,35 @@ class Recheck(ModelCase):
         with FakeNet(h):
             code, out, err = run_cli("recheck")
         self.assertEqual(code, 0, err)
+        w = _op_watch_load()["F1"]
+        self.assertEqual((w["rechecked"], w["fails"]), ("", 1))
+        self.assertIn("спроба 1 з 2", out)
+        with FakeNet(h):
+            code, out, err = run_cli("recheck")
+        self.assertEqual(code, 0, err)
+        w = _op_watch_load()["F1"]
+        self.assertEqual(w["fails"], 2)
+        self.assertTrue(w["rechecked"])
+        with FakeNet(h) as net:
+            code, out, err = run_cli("recheck")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Запитів не витрачено", out)
+        self.assertEqual(net.calls, [])
+
+    def test_failed_request_then_success_marks_checked(self):
+        self.watch()
+
+        def bad(url, *a):
+            if "/markets" in url:
+                return self.handler()(url)
+            raise http_error(url, 500, "down")
+        with FakeNet(bad):
+            run_cli("recheck", "--min-share", "0.5", "--min-score", "0")
+        with FakeNet(self.handler(under=1.2)):
+            code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0")
+        self.assertEqual(code, 0, err)
         self.assertTrue(_op_watch_load()["F1"]["rechecked"])
+        self.assertIn("Нових ставок за правилом немає", out)
 
     def test_old_entries_pruned_on_save(self):
         today = datetime.date.today().toordinal()
@@ -195,7 +225,30 @@ class Download(TmpCase):
         self.assertIn("ok   wta_matches_qual_itf_2021.csv", out)
         self.assertIn("Завантажено файлів: 1", out)
         self.assertTrue(os.path.exists(self.path("data", "wta_matches_qual_itf_2021.csv")))
-        self.assertEqual(len(net.calls), 5)              # 3 файли ATP + 2 WTA на рік
+        urls = [c[0] if isinstance(c, (tuple, list)) else c for c in net.calls]
+        self.assertEqual(len(urls), 2)                   # лише 2 жіночі файли на рік: чоловічі турніри боту не потрібні
+        for u in urls:
+            self.assertTrue(str(u).startswith("https://raw.githubusercontent.com/Aneeshers/tennis-sackmann-archive/main/wta/wta_"), u)
+
+    def test_non_csv_answer_keeps_existing_file(self):
+        """Дзеркало відповіло 200, але не CSV (HTML, вказівник LFS): наявний файл бази не замінюється."""
+        good = "tourney_date,winner_name,loser_name,score\n20210104,A,B,6-1 6-1\n"
+        os.makedirs(self.path("data"), exist_ok=True)
+        with open(self.path("data", "wta_matches_qual_itf_2021.csv"), "w", encoding="utf-8") as f:
+            f.write(good)
+        with FakeNet(lambda url, *a: "version https://git-lfs.github.com/spec/v1\noid sha256:abc\n"):
+            code, out, err = run_cli("download", "--from-year", "2021", "--to-year", "2021")
+        self.assertEqual(code, 0, err)
+        self.assertIn("не схожа на CSV Sackmann", out)
+        self.assertIn("Завантажено файлів: 0", out)
+        with open(self.path("data", "wta_matches_qual_itf_2021.csv"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), good)
+
+    def test_to_year_defaults_to_current_year(self):
+        import datetime
+        with FakeNet(lambda url, *a: (_ for _ in ()).throw(http_error(url, 404, ""))) as net:
+            run_cli("download", "--from-year", str(datetime.date.today().year))
+        self.assertEqual(len(net.calls), 2)
 
     def test_no_connection_reports_and_continues(self):
         import urllib.error

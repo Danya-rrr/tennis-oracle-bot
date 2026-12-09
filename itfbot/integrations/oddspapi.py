@@ -12,7 +12,7 @@ from ..scope import classify_draw
 from .. import junior as _junior
 from .. import pick as _pick
 from .telegram import tg_send
-from ..util import _surf_norm, atomic_write
+from ..util import _surf_norm, atomic_write, format_warning
 from ..util import decode_secret as _op_decode_key
 
 
@@ -30,6 +30,8 @@ OP_FIX_FILE = os.path.join(HERE, "oddspapi_fixtures.json")
 OP_TENNIS, OP_BOOKS, OP_MAX, OP_PAUSE = 12, DECISION_BOOK, 25, 1.2
 OP_HIST_PAUSE = 5.5              # ліміт частоти /v4/historical-odds: 5 с між запитами (документація)
 OP_REF_BOOKS = (FAIR_PRICE_BOOK,)    # справедлива ціна й CLV: пишеться в журнал кефів окремо, у відбір кандидатів і ціни ставки не входить
+OP_FIX_FIELDS = ("fixtureId", "participant1Name", "participant2Name", "categoryName", "tournamentName", "startTime")  # format_warning
+OP_RECHECK_TRIES = 2         # recheck: стільки невдалих запитів кефів на матч, після чого він вважається перевіреним (T-014)
 OP_MONTH_CAP = 240           # ВНУТРІШНЯ безпечна стеля проєкту на місяць (безкоштовний ключ: 250); --oddspapi-month-cap. Діє разом із реальним лімітом провайдера
 # ---- Облік квоти. Документація OddsPapi «Requests & Quota»: кожен виклик платного ендпоінта = 1 запит незалежно від відповіді;
 # /v4/historical-odds і /v4/account безкоштовні. Джерело істини — /v4/account (request_count, request_limit); локальний лічильник лише доповнює його.
@@ -476,6 +478,9 @@ def oddspapi_prepare(day_from, day_to, a):
         mk = _op_markets()
         if fixtures is None:
             fixtures = _op_list(_op_get("fixtures", sportId=OP_TENNIS, **{"from": span[0], "to": span[1]}), "fixtures")
+            warn = format_warning(fixtures, OP_FIX_FIELDS, "OddsPapi, список матчей", get=_op_fx)
+            if warn:
+                print(warn)
             try:
                 import time as _t
                 if fixtures:                      # порожній список (збій постачальника) не закріплюємо на 3 години
@@ -622,6 +627,9 @@ def _op_board(op, f, swap):
     books = odds.get("bookmakerOdds") if isinstance(odds, dict) else None
     if not isinstance(books, dict):
         books = odds.get("bookmakers") if isinstance(odds, dict) and isinstance(odds.get("bookmakers"), dict) else {}
+        if not (isinstance(odds, dict) and ("bookmakers" in odds or "bookmakerOdds" in odds)) and not op.get("fmt"):  # раз за запуск
+            op["fmt"] = "⚠ OddsPapi: в ответе на кэфы нет bookmakerOdds/bookmakers. Формат ответа, видимо, изменился: кэфов не будет."
+            print(op["fmt"])
     full = {slug: r for slug in op["books"] for r in [_op_book_full(op["mk"], books, slug)] if r}
     refs = {slug: r for slug in OP_REF_BOOKS if slug not in full for r in [_op_book_full(op["mk"], books, slug)] if r}     # справедлива ціна; кефів ставки з неї немає
     fair = _op_fair(refs[FAIR_PRICE_BOOK][0], refs[FAIR_PRICE_BOOK][2]) if FAIR_PRICE_BOOK in refs else {}
@@ -701,7 +709,7 @@ def _op_report(op):
           + (f" | не знайдено в OddsPapi: {op['nofix']}" if op["nofix"] else "")
           + (f" | ІДЕНТИЧНІСТЬ: потребує ручної перевірки {op['amb']} (кефи не взято; `tools/xref_tool.py report`), відхилено {op['rej']}" if op.get("amb") or op.get("rej") else "")
           + (f" | без кефів через денний бюджет: {op['skipped']} (їх перевірить recheck ближче до старту)" if op["skipped"] else "")
-          + (f" | помилка: {op['err']}" if op["err"] else ""))
+          + (f" | помилка: {op['err']}" if op["err"] else "") + (f" | {op['fmt']}" if op.get("fmt") else ""))
 
 
 def odds_test_cmd(a):
@@ -757,6 +765,7 @@ def _op_watch_save(new=None, d=None):
         old = d.get(str(w["fid"]))
         if old:
             w["rechecked"] = old.get("rechecked", "")
+            w["fails"] = old.get("fails", 0)
             w["best"] = w["best"] or old.get("best", False)
         d[str(w["fid"])] = w
     today = datetime.date.today().toordinal()
@@ -809,9 +818,14 @@ def recheck_cmd(a):
             op["skipped"] += 1
             continue
         g = _op_board(op, {"id": w["fid"], "p1": w["p1"], "p2": w["p2"], "day": w.get("fday")}, w.get("swap", False))
-        w["rechecked"] = stamp
-        if g is None:
+        if g is None:                       # запит не вдався (T-014, рішення власника 09.12.2026): повтор у наступному recheck,
+            w["fails"] = int(w.get("fails") or 0) + 1                      # але не більше OP_RECHECK_TRIES спроб
+            if w["fails"] >= OP_RECHECK_TRIES:
+                w["rechecked"] = stamp
+            print(f"  {w.get('when', '')} | {w.get('t', '')[:24]} | {w.get('p1', '')} — {w.get('p2', '')}: запит кефів не вдався (спроба {w['fails']} з "
+                  f"{OP_RECHECK_TRIES}" + (", більше не повторюю)" if w["rechecked"] else ", повторю в наступному recheck)"))
             continue
+        w["rechecked"] = stamp
         meta = {"when": w["when"], "t": w["t"], "src": g["book"], "st": (w["s1"], w["s2"])}
         # як ранковий відбір: з юніорськими матчами, захисти за дорослими (junior.evaluate; рішення власника 08.12.2026)
         ev = _junior.evaluate(ctx, w["n1"], w["n2"], w["day"], lambda c, w=w, g=g, meta=meta: core_match(

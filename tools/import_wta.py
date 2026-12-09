@@ -41,7 +41,8 @@ MAX_UNRESOLVED = 0.30            # частка скорочених імен, �
 
 
 def would_be_itf(level: str, name: str) -> bool:
-    """Та сама ознака ITF, що в data.load_matches."""
+    """Ознака ITF, як у data.load_matches до 09.12.2026: 'S' — завжди ITF. load_matches тепер читає 'S' з назвою без
+    'W<число>' як WTA; тут лишено ширшу (обережнішу) ознаку: рядок TML, що міг би бути ITF, як WTA не імпортується."""
     lv, tn = (level or "").strip(), (name or "").strip()
     return lv[:1].isdigit() or lv == "S" or (lv[:1] == "W" and lv[1:2].isdigit()) or (tn[:1] == "W" and tn[1:2].isdigit())
 

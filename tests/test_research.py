@@ -92,7 +92,7 @@ class Selection(ResearchBase):
             return {"n1": n1, "n2": n2, "fav": n1, "dog": n2, "F": fav, "D": dog, "day": day, "score": score,
                     "verdict": verdict, "meta": meta, "wd": 0}
         with mock.patch.object(core_cmds, "core_match", fake_match), \
-                mock.patch.object(core_cmds, "_resolve_sched", lambda nm, ctx: (nm, "ok")):
+                mock.patch.object(core_cmds, "_resolve_sched", lambda nm, ctx, slug=None: (nm, "ok")):
             return research.assess_schedule([item(*k) for k in (keys or self.table)], ctx=core_ctx())
 
     def test_candidates_first_then_strictly_above_median(self):
@@ -148,7 +148,7 @@ class Selection(ResearchBase):
             return {"n1": n1, "n2": n2, "fav": n1, "dog": n2, "F": fav, "D": D, "day": day, "score": 80,
                     "verdict": "КАНДИДАТ", "meta": k.get("meta") or a[-1], "wd": 0, "excl": [], "conf": "середня",
                     "best": None}
-        with mock.patch.object(core_cmds, "core_match", fake_match),                 mock.patch.object(core_cmds, "_resolve_sched", lambda nm, ctx: (nm, "ok")),                 mock.patch.object(junior, "apply", lambda ctx, n1, n2, s, day, j: (marker, {"Jun B.": 6})):
+        with mock.patch.object(core_cmds, "core_match", fake_match),                 mock.patch.object(core_cmds, "_resolve_sched", lambda nm, ctx, slug=None: (nm, "ok")),                 mock.patch.object(junior, "apply", lambda ctx, n1, n2, s, day, j: (marker, {"Jun B.": 6})):
             res = research.assess_schedule([item("Jun A.", "Jun B.")], ctx=core_ctx())
         rp, = res.pairs
         self.assertEqual(rp.ev["D"], with_jun)                              # прогноз — з юніорськими
@@ -474,6 +474,11 @@ class ResearchAddLevel(ResearchBase):
         self.assertEqual(_fs_level({"level": "D", "tournament": "Hua Hin"}, True), "D")       # BJK Cup (09.12.2026)
         self.assertEqual(_fs_level({"level": "D", "tournament": "Hua Hin"}), "S")             # Cito — як раніше
         self.assertEqual(_fs_level({"level": "X", "tournament": "Hua Hin"}, True), "S")
+        # Cito: I/D/F — лише з категорією турніру, що їх підтверджує (09.12.2026)
+        for lv, cat in (("I", "wta_tour"), ("D", "billie_jean_king_cup"), ("F", "tour_finals")):
+            self.assertEqual(_fs_level({"level": lv, "tournament": "Hong Kong", "tournamentCategory": cat}), lv)
+            self.assertEqual(_fs_level({"level": lv, "tournament": "Hong Kong", "tournamentCategory": "itf"}), "S")
+        self.assertEqual(_fs_level({"level": "P", "tournament": "Hua Hin", "tournamentCategory": "wta_tour"}), "S")
 
     def test_bjk_cup_and_finals_levels(self):
         rows = [row(winner=FAV_B, loser=FAV_A, tn="BJK Cup Group II", level="BJK"),

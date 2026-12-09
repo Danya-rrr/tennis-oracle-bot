@@ -1,5 +1,5 @@
 """Дрібні спільні допоміжні функції (розбір назв і дат, лінійна алгебра, log loss)."""
-import contextlib, datetime, functools, json, math, os, re, sys, unicodedata
+import contextlib, datetime, functools, itertools, json, math, os, re, sys, unicodedata
 
 from . import config as _config
 from .config import DAY_UA
@@ -177,6 +177,27 @@ def _solve(A, y):
     return [M[i][n] / M[i][i] for i in range(n)]
 
 
+# ---------- формат живих відповідей сервісів ----------
+def format_warning(items, need: tuple[str, ...], what: str, share: float = 0.5, get=None) -> str | None:
+    """Чи на місці поля, на які спирається код (Apify, Cito, OddsPapi): формат відповіді міг змінитися, а розбір тоді мовчки
+    відкидає записи. Поле «зникло», якщо його немає (get(x, k) is None; за замовч. — ключа немає) щонайменше в share записів;
+    так само, якщо стільки записів не є об'єктами. -> текст попередження (рос., іде й у Telegram) або None. Порожній список не
+    перевіряється: «нічого немає» — не ознака зміни формату."""
+    items = list(items or [])
+    if not items:
+        return None
+    rows = [x for x in items if isinstance(x, dict)]
+    lim = share * len(items)
+    if len(items) - len(rows) >= lim:
+        return f"⚠ {what}: {len(items) - len(rows)} из {len(items)} записей — не объекты. Формат ответа, видимо, изменился."
+    absent = (lambda x, k: k not in x) if get is None else (lambda x, k: get(x, k) is None)
+    gone = [k for k in need if sum(1 for x in rows if absent(x, k)) >= lim]
+    if not gone:
+        return None
+    return (f"⚠ {what}: в большинстве из {len(items)} записей нет полей {', '.join(gone)}. Формат ответа, видимо, изменился: "
+            f"данные из него могли не попасть в базу или в прогноз.")
+
+
 # ---------- маскування секретів у тексті (T-005) ----------
 _SECRET_RES = (
     (re.compile(r"(?i)\b(api_?key|access_token|token|key)=[^&\s'\"]+"), r"\1=***"),    # ключ у рядку запиту URL
@@ -255,10 +276,54 @@ def _toks(name):
     return {x for x in t if len(x) > 1}, {x for x in t if len(x) == 1}
 
 
+def _lev1(x: str, y: str) -> bool:
+    """Расстояние Левенштейна не больше 1."""
+    if abs(len(x) - len(y)) > 1:
+        return False
+    i = 0
+    while i < min(len(x), len(y)) and x[i] == y[i]:
+        i += 1
+    return x[i + 1:] == y[i + 1:] or x[i:] == y[i + 1:] or x[i + 1:] == y[i:]
+
+
+def _translit(w: str) -> str:
+    """Свёртка частых вариантов латинской транслитерации: Aleksandra/Alexandra, Sophia/Sofia, Anastasiya/Anastasiia/Anastasia."""
+    return w.replace("ks", "x").replace("ph", "f").replace("iy", "i").replace("ii", "i").replace("y", "i")
+
+
+def _close_word(x: str, y: str) -> bool:
+    """Одно и то же слово имени в другом написании: та же первая буква и одна транслитерация (Daria/Darya); у слов от 6 букв —
+    ещё и одна опечатка (Giorgia/Georgia). Короткие с другой буквой (Rush/Rusu, Maho/Miho) — разные."""
+    tx, ty = _translit(x), _translit(y)
+    return x[0] == y[0] and (tx == ty or min(len(x), len(y)) >= 6 and _lev1(tx, ty))
+
+
+def _words_pair_up(ra: set, rb: set) -> bool:
+    """Оставшиеся слова двух полных имён попарно — одно слово в разных написаниях (_close_word)."""
+    if len(ra) != len(rb):
+        return False
+    left = sorted(rb)
+    for x in sorted(ra):
+        m = next((y for y in left if _close_word(x, y)), None)
+        if m is None:
+            return False
+        left.remove(m)
+    return True
+
+
+def _joined_same(ra: set, rb: set) -> bool:
+    """Ті самі літери з іншим поділом на слова: 'Ya-Hsuan Lee' і 'Yahsuan Lee', 'Anna-Lena' і 'Annalena'."""
+    if len(ra) > 3 or len(rb) > 3:
+        return False
+    return bool({"".join(x) for x in itertools.permutations(ra)} & {"".join(x) for x in itertools.permutations(rb)})
+
+
 def same_player(a, b):
     """Одна ли это игрок под разными написаниями: OddsPapi даёт 'Felitsata Dorofeeva-Rybas', Apify — 'Dorofeeva-Rybas F.'.
     Нужна общая фамилия (слово от 2 букв; одна общая частица de/van/el не считается, если у обоих есть и другие слова),
-    а инициалы, если есть, должны совпасть с первой буквой какого-то слова другого имени."""
+    а инициалы, если есть, должны совпасть с первой буквой какого-то слова другого имени.
+    Два полных имени (без инициалов): слова одного входят в другое ('Mia Brayotta' и 'Mia Celeste Brayotta') или остальные
+    слова попарно — одно слово в другом написании (T-017: общее имя — не общая фамилия, 'Maria Smith' и 'Maria Santilli' — разные)."""
     if a == b:
         return True
     (wa, ia), (wb, ib) = _toks(a), _toks(b)
@@ -272,6 +337,9 @@ def same_player(a, b):
         return False
     if ra and rb and not ia and not ib and all(len(x) == 2 for x in common):
         return False                               # два полных имени, общее лишь короткое слово: 'Yu Li' и 'Yu Liu' — разные
+    if not ia and not ib and wa - wb and wb - wa and not (_words_pair_up(wa - wb, wb - wa) or _words_pair_up(wb - wa, wa - wb)
+                                                          or _joined_same(wa - wb, wb - wa)):
+        return False                               # частицы тут считаются: 'Diana La' и 'Diana Tkachenko' — разные
     for ini, words, inis in ((ia, wb, ib), (ib, wa, ia)):
         if ini and not any(any(w.startswith(c) for w in words) or c in inis for c in ini):
             return False

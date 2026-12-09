@@ -47,6 +47,46 @@ class ResolveNamesakes(unittest.TestCase):
         ctx = fake_ctx({"Maria Anna Ivanova": (20, 9990), "Maria Boris Ivanova": (20, 9990)})
         self.assertEqual(core_resolve_fs("Ivanova M. A.", ctx), ("Maria Anna Ivanova", "ok"))
 
+    def test_slug_picks_namesake(self):
+        """T-023: slug гравчині з розкладу Apify вибирає серед тезок, а не досвід чи свіжість."""
+        ctx = fake_ctx({"Astra Sharma": (60, 9990), "Ankita Sharma": (5, 9990), "Annabelle Xu": (20, 9990),
+                        "Alice Xu": (20, 9990), "Ji Lee": (20, 9990), "Jin A Lee": (20, 9990)})
+        self.assertEqual(core_resolve_fs("Sharma A.", ctx), ("Astra Sharma", "heur"))            # без slug — як раніше
+        self.assertEqual(core_resolve_fs("Sharma A.", ctx, "sharma-ankita"), ("Ankita Sharma", "ok"))
+        self.assertEqual(core_resolve_fs("Sharma A.", ctx, "sharma-anandita"), ("Sharma A.", "none"))   # іншої в базі немає
+        self.assertEqual(core_resolve_fs("Xu A.", ctx, "xu-annabele"), ("Annabelle Xu", "ok"))   # інше написання
+        self.assertEqual(core_resolve_fs("Lee J.", ctx, "lee-ji-eun"), ("Ji Lee", "heur"))        # лише вкладення слів
+        self.assertEqual(core_resolve_fs("Sharma A.", ctx, "sharma"), ("Astra Sharma", "heur"))  # slug з одного слова не діє
+
+    def test_slug_does_not_override_single_candidate(self):
+        """Одна тезка: розбіжність slug — інше написання чи зміна прізвища ('Bednarz Z.' зі slug 'kolonus-zuzanna')."""
+        ctx = fake_ctx({"Zuzanna Bednarz": (30, 9990)})
+        self.assertEqual(core_resolve_fs("Bednarz Z.", ctx, "kolonus-zuzanna"), ("Zuzanna Bednarz", "ok"))
+
+    def test_slug_shorter_than_database_name_is_weak_match(self):
+        """Слова slug входять в ім'я бази (у базі друге прізвище): слабкий збіг, а не «немає в базі»."""
+        ctx = fake_ctx({"Julia Konishi Camargo Silva": (25, 9990), "Joana Silva": (25, 9990)})
+        self.assertEqual(core_resolve_fs("Silva J.", ctx, "konishi-silva-julia"), ("Julia Konishi Camargo Silva", "heur"))
+
+    def test_slug_with_initial_or_extra_base_initial(self):
+        """Slug з однією літерою ('lee-j') нічого не вирішує; зайвий ініціал у базі ('Jin A Lee' при 'lee-jin') — слабкий збіг."""
+        ctx = fake_ctx({"Ji Lee": (20, 9990), "Jin Lee": (20, 9990)})
+        self.assertEqual(core_resolve_fs("Lee J.", ctx, "lee-j"), core_resolve_fs("Lee J.", ctx))
+        ctx = fake_ctx({"Jin A Lee": (20, 9990), "Joy Lee": (20, 9990)})
+        self.assertEqual(core_resolve_fs("Lee J.", ctx, "lee-jin"), ("Jin A Lee", "heur"))
+
+    def test_slug_ignores_shortened_record(self):
+        """Скорочений запис бази ('Bednarz Z.' з імпорту) не робить тезку другою, і slug ним не перевіряється."""
+        ctx = fake_ctx({"Zuzanna Bednarz": (30, 9990), "Bednarz Z.": (3, 9990)})
+        self.assertEqual(core_resolve_fs("Bednarz Z.", ctx, "kolonus-zuzanna"), core_resolve_fs("Bednarz Z.", ctx))
+        self.assertEqual(core_resolve_fs("Bednarz Z.", ctx, "bednarz-zuzanna"), ("Zuzanna Bednarz", "ok"))  # підтвердження
+        ctx = fake_ctx({"Astra Sharma": (60, 9990), "Ankita Sharma": (5, 9990), "Sharma A.": (4, 9990)})
+        self.assertEqual(core_resolve_fs("Sharma A.", ctx, "sharma-ankita"), ("Ankita Sharma", "ok"))
+        # жодна повна тезка не підходить: лишається скорочений запис, куди імпорт і писав нерозпізнану гравчиню
+        self.assertEqual(core_resolve_fs("Sharma A.", ctx, "sharma-anandita"), ("Sharma A.", "heur"))
+        ctx = fake_ctx({"Astra Sharma": (60, 9990), "Ankita Sharma": (5, 9990)})
+        self.assertEqual(core_resolve_fs("Sharma A.", ctx, "sharma-anandita"), ("Sharma A.", "none"))
+
     def test_shortened_record_and_full_names_both_in_database(self):
         ctx = fake_ctx({"Ivanova M.": (3, 9990), "Maria Ivanova": (40, 9990)})
         nm, st = core_resolve_fs("Ivanova M.", ctx)

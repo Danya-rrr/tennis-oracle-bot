@@ -235,6 +235,10 @@ def pos_result_cmd(a):
     r = next((x for x in rows if x["id"] == str(a.id)), None)
     if r is None:
         sys.exit(f"Позиції #{a.id} немає")
+    settle = a.void or a.won or a.lost or a.payout is not None or a.total is not None or a.margin is not None or bool(a.set1)
+    if r["outcome"] and settle and not getattr(a, "force", False):     # рішення власника 09.12.2026: без --force не переписуємо
+        sys.exit(f"Позицію #{a.id} уже розраховано: {r['outcome']}, результат {float(r['profit'] or 0):+.2f} zł. "
+                 f"Щоб переписати, додай --force" + (" (кеф закриття без --force: лише --close)" if a.close else ""))
     if a.close:
         r["close_odds"] = f"{a.close:g}"
     if a.total is not None:

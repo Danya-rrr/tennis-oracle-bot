@@ -14,6 +14,8 @@ from itfbot.core.state import NoCore, NoPrior
 SCHEDULE = [{"tour": "ITF Women", "tournament": "W15 Town0", "surface": "Hard", "status": "scheduled",
              "homePlayer": h, "awayPlayer": w, "startTime": future_iso()}
             for h, w in (("Newgirl Z.", FAV_B), (FAV_A, FAV_B), ("Other Q.", "Nobody Q."))]
+RESULT = {"matchId": "x", "status": "finished", "winner": "home", "score": "6-1, 6-2", "homePlayer": "Aa A.",
+          "awayPlayer": "Bb B.", "date": "2026-11-12", "tournament": "W15 Town0"}           # імпорт у цих тестах підмінено
 JOURNALS = ("predictions.csv", "core_log.csv", "core_runs.csv")
 
 
@@ -42,7 +44,7 @@ class AutoResearchBase(ModelCase):
             return {"ok": True}
         if "run-sync-get-dataset-items" in url:
             status = json.loads(data)["matchStatus"]
-            return SCHEDULE if status == ["scheduled"] else [{"matchId": "x"}]
+            return SCHEDULE if status == ["scheduled"] else [RESULT]
         raise AssertionError(url)
 
     def sent(self):
@@ -161,6 +163,16 @@ class Telegram(AutoResearchBase):
         self.assertEqual(code, 0, err + out)
         self.assertTrue(self.sent())
         self.assertFalse([t for t in self.sent() if "пробелы в данных" in t])
+
+    def test_changed_apify_format_goes_to_chat(self):
+        """Формат живої відповіді Apify змінився (поля перейменовано): попередження в консоль і в Telegram, запуск іде далі."""
+        self.telegram_on()
+        with mock.patch(f"{__name__}.RESULT", {"id": "x", "home": "Aa A.", "away": "Bb B."}):
+            code, out, err, _m = self.run_auto("--telegram")
+        self.assertEqual(code, 0, err + out)
+        want = "⚠ Apify, результаты: в большинстве из 1 записей нет полей status, winner, score, homePlayer"
+        self.assertIn(want, out)
+        self.assertTrue([t for t in self.sent() if want in t], self.sent())
 
 
 class Failures(AutoResearchBase):

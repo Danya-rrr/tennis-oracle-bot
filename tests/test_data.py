@@ -1,8 +1,8 @@
 """data.py: розбір рахунку (сума геймів, тайбрейки, матч-тайбрейк) і читання бази Sackmann."""
 import csv, os, unittest
 
-from helpers import TmpCase
-from itfbot.data import _is_mtb, _num, load_matches, parse_games, parse_score, parse_sets
+from helpers import TmpCase, run_cli
+from itfbot.data import _is_mtb, _num, base_problems, load_matches, parse_games, parse_score, parse_sets
 
 
 class ParseScore(unittest.TestCase):
@@ -147,6 +147,51 @@ class LoadMatches(TmpCase):
                                  _row(tourney_level="S", tourney_name="Futures"), _row(tourney_level="", tourney_name="W35 Foo"),
                                  _row(tourney_level="15", tourney_name="Foo")])
         self.assertEqual([m["itf"] for m in load_matches()], [True, False, True, True, True])
+
+    def test_import_rows_with_unknown_level_and_non_itf_name_are_wta(self):
+        """Рішення власника 09.12.2026: рядок імпорту з 'S' і назвою без 'W15 …' — WTA, не ITF; колясочний WIC відкидається.
+        Sackmann-файли (без '_fs_') і назви 'W15 …' — як раніше."""
+        names = ["W15 Foo", "Hong Kong", "Antalya 4", "Billie Jean King Cup - Group I", "BJK Cup Group II",
+                 "Indian Wells Finals", "Wimbledon (United Kingdom) - Qualification", "US Open (USA) - WIC", "M15 Bar"]
+        self.write("wta_matches_fs_1.csv", [_row(tourney_level="S", tourney_name=n, winner_name=f"W{i} W", loser_name=f"L{i} L")
+                                            for i, n in enumerate(names)])
+        self.write("wta_x.csv", [_row(tourney_level="S", tourney_name="Futures", winner_name="Q Q", loser_name="R R")])
+        got = {m["w"]: (m["itf"], m["lvl"]) for m in load_matches()}
+        self.assertEqual(got, {"W0 W": (True, "15"), "W1 W": (False, "WTA"), "W2 W": (False, "WTA"), "W3 W": (False, "D"),
+                               "W4 W": (False, "D"), "W5 W": (False, "F"), "W6 W": (False, "G"), "W8 W": (True, "15"),
+                               "Q Q": (True, "S")})
+
+    def test_report_and_base_problems(self):
+        """Цілісність бази перед build: файл без потрібних колонок — помилка; порожній файл, багато битих рядків і
+        недописані .part — попередження. Справний файл нічого не дає."""
+        self.write("wta_ok.csv", [_row()])
+        self.write("wta_bad_rows.csv", [_row(tourney_date="x")] * 6 + [_row()] * 4)
+        with open(self.path("data", "wta_nocol.csv"), "w", encoding="utf-8") as f:
+            f.write("tourney_date,loser_name,score\n20240101,B B,6-1 6-1\n")
+        with open(self.path("data", "wta_empty.csv"), "w", encoding="utf-8") as f:
+            f.write(",".join(HEAD) + "\n")
+        open(self.path("data", "wta_new.csv.part"), "w").close()
+        open(self.path("data", "wta_zero.csv"), "w").close()                  # 0 байт — теж порожній файл, не помилка
+        rep = {}
+        self.assertEqual(len(load_matches(report=rep)), 5)
+        self.assertEqual(rep["wta_ok.csv"], [1, 0, []])
+        self.assertEqual(rep["wta_bad_rows.csv"], [10, 6, []])
+        errs, warns = base_problems(rep, self.path("data"))
+        self.assertEqual(errs, ["wta_nocol.csv: немає колонок winner_name"])
+        self.assertEqual(len(warns), 4, warns)
+        self.assertIn("wta_bad_rows.csv: відкинуто 6 з 10", warns[0])
+        self.assertEqual("wta_empty.csv: жодного рядка", warns[1])
+        self.assertEqual("wta_zero.csv: жодного рядка", warns[2])
+        self.assertIn("wta_new.csv.part", warns[3])
+
+    def test_build_refuses_damaged_base(self):
+        self.write("wta_ok.csv", [_row()])
+        with open(self.path("data", "wta_nocol.csv"), "w", encoding="utf-8") as f:
+            f.write("tourney_date,loser_name\n20240101,B B\n")
+        code, _out, err = run_cli("build")
+        self.assertNotEqual(code, 0)
+        self.assertIn("wta_nocol.csv: немає колонок winner_name, score", err)
+        self.assertFalse(os.path.exists(self.path("model.json")))
 
     def test_match_tiebreak_rule_depends_on_itf_and_year(self):
         self.write("wta_x.csv", [_row(score="6-4 3-6 10-7", tourney_date="20240101"),

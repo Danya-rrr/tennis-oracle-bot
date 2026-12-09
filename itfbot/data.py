@@ -18,6 +18,9 @@ def write_history_csv(name: str, header: list[str], rows: list[list]) -> str:
 
 
 # ---------- дані ----------
+NEED_COLS = ("tourney_date", "winner_name", "loser_name", "score")      # без них файл бази нічого не дає моделі
+
+
 def download(years):
     os.makedirs(DATA_DIR, exist_ok=True)
     ok = 0
@@ -29,6 +32,10 @@ def download(years):
                 try:
                     with urllib.request.urlopen(base + name, timeout=60) as r:
                         blob = r.read()
+                    head = blob[:4096].split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+                    if not all(c in head.split(",") for c in NEED_COLS):    # HTML, вказівник LFS тощо: добрий файл не чіпаємо
+                        print("err ", name, "відповідь не схожа на CSV Sackmann, файл не замінено")
+                        continue
                     with atomic_write(dst, "wb") as f:          # обрив посередині не лишає обрізаний CSV
                         f.write(blob)
                     print("ok  ", name)
@@ -132,20 +139,48 @@ def _lvl_of(lv, tn):
     return m_.group(1) if m_ else (lv or tn.split(" ")[0])
 
 
-def load_matches(wo_out=None):
-    """wo_out: якщо дати список, туди складаються матчі без гри (W/O) як (дата, переможниця, та що не вийшла, тур)."""
+_GRAND_SLAM = re.compile(r"^(australian open|french open|roland garros|wimbledon|us open)\b", re.I)
+
+
+def wta_level_by_name(tn: str) -> str | None:
+    """Рівень для рядка імпорту (_fs_) з рівнем 'S' і назвою не ITF (без 'W15 …'; рішення власника 09.12.2026).
+    ITF у Apify, sports-odds-lab і research-add завжди мають префікс 'W<число>', а без нього в сирих відповідях — лише
+    'CHALLENGER WOMEN' (WTA 125) і 'WTA - SINGLES'; у Cito — 'I' (WTA 250), BJK Cup і Finals. Тому такий рядок — WTA:
+    G (кваліфікації «Шолома»), D (Кубок Біллі Джин Кінг), F (Finals), інакше 'WTA' (рівень невідомий; лише в пам'яті,
+    у файли не пишеться). None — колясочний теніс ('US Open (USA) - WIC'): рядок відкидається."""
+    s = tn.strip().lower()
+    if re.search(r"\bwic\b", s):
+        return None
+    if "billie jean king" in s or s.startswith("bjk"):
+        return "D"
+    if re.search(r"\bfinals\b", s):
+        return "F"
+    return "G" if _GRAND_SLAM.match(s) else "WTA"
+
+
+def load_matches(wo_out: list | None = None, report: dict | None = None) -> list[dict]:
+    """wo_out: якщо дати список, туди складаються матчі без гри (W/O) як (дата, переможниця, та що не вийшла, тур).
+    report: якщо дати dict, туди пишеться {файл: [рядків, відкинутих як биті, яких колонок NEED_COLS немає]} (base_problems)."""
     rows = []
     for path in sorted(glob.glob(os.path.join(DATA_DIR, "*.csv"))):
         tour = "W" if os.path.basename(path).startswith("wta") else "M"
         fs = "_fs_" in os.path.basename(path)          # імпорт із Flashscore: дата матчу точна, а не тиждень турніру
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
-            for r in csv.DictReader(f):
+            rd = csv.DictReader(f)
+            cols = rd.fieldnames
+            st = [0, 0, [c for c in NEED_COLS if c not in cols] if cols is not None else []]   # 0 байт — порожній файл
+            if report is not None:
+                report[os.path.basename(path)] = st
+            for r in rd:
+                st[0] += 1
                 try:
                     date = int(r["tourney_date"])
                     w, l = r["winner_name"].strip(), r["loser_name"].strip()
-                except (KeyError, ValueError, AttributeError):
+                except (KeyError, ValueError, AttributeError, TypeError):
+                    st[1] += 1
                     continue
                 if not w or not l:
+                    st[1] += 1
                     continue
                 score = r.get("score", "") or ""
                 if any(t in score for t in ("W/O", "DEF", "WO")):
@@ -154,7 +189,12 @@ def load_matches(wo_out=None):
                     continue
                 lv = (r.get("tourney_level") or "").strip()
                 tn = (r.get("tourney_name") or "").strip()
-                itf = lv[:1].isdigit() or lv == "S" or (lv[:1] == "W" and lv[1:2].isdigit()) or (tn[:1] == "W" and tn[1:2].isdigit())
+                itf_name = tn[:1] in "WM" and tn[1:2].isdigit()    # 'M15 …' — чоловічий ITF у файлах atp_*_fs_*
+                if fs and lv == "S" and not itf_name:         # старі імпорти WTA з рівнем 'S' (≈ 360 рядків до 09.12.2026)
+                    lv = wta_level_by_name(tn)
+                    if lv is None:
+                        continue
+                itf = lv[:1].isdigit() or lv == "S" or (lv[:1] == "W" and lv[1:2].isdigit()) or itf_name
                 mtb = fs or (itf and date >= 20190101)
                 ps = parse_score(score, mtb)
                 pg = parse_games(score, mtb)
@@ -172,3 +212,22 @@ def load_matches(wo_out=None):
     # інакше пізніші раунди могли б потрапити в рейтинг раніше за перші (підглядання в майбутнє).
     rows.sort(key=lambda x: (x["date"], ROUND_ORDER.get(x["rd"], 9)))
     return rows
+
+
+def base_problems(report: dict, data_dir: str | None = None) -> tuple[list[str], list[str]]:
+    """Цілісність бази перед build за звітом load_matches(report=…) -> (помилки, попередження).
+    Помилка — CSV без колонок NEED_COLS (load_matches мовчки пропустив би його цілком). Попередження — файл без жодного рядка;
+    відкинуто як биті понад 1 % рядків файлу (≥ 5); недописані *.part / *.tmp у data/ (обірваний запис)."""
+    errs, warns = [], []
+    for name, (n, bad, miss) in sorted(report.items()):
+        if miss:
+            errs.append(f"{name}: немає колонок {', '.join(miss)}")
+        elif n == 0:
+            warns.append(f"{name}: жодного рядка")
+        elif bad >= 5 and bad > 0.01 * n:
+            warns.append(f"{name}: відкинуто {bad} з {n} рядків (немає дати чи імені)")
+    left = sorted(os.path.basename(p) for ext in ("*.part", "*.tmp") for p in glob.glob(os.path.join(data_dir or DATA_DIR, ext)))
+    if left:
+        warns.append("недописані файли в data/ (обірваний запис; база їх не читає): " + ", ".join(left[:5])
+                     + (f" і ще {len(left) - 5}" if len(left) > 5 else ""))
+    return errs, warns

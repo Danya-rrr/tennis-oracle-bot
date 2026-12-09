@@ -7,7 +7,7 @@ from ..core.match import _core_index, core_ctx, core_match, core_resolve_fs, ite
 from ..core.state import NoCore, _me
 from .flashscore import import_flashscore_cmd
 from ..model import build_or_skip
-from ..util import _item_when, _surf_norm, _truthy, atomic_write, load_items, redact
+from ..util import _item_when, _surf_norm, _truthy, atomic_write, format_warning, load_items, redact
 
 
 APIFY_BASE = os.environ.get("APIFY_BASE", "https://api.apify.com/v2").rstrip("/")
@@ -25,6 +25,12 @@ def _apify_token():
     return token
 
 
+# Поля відповіді акторів, без яких розбір відкидає матч або губить його суть (util.format_warning; є в усіх збережених відповідях
+# 11–12.2026). Необов'язкові (isDoubles, isQualification, tournamentStage, слаги) мають значення за замовчуванням і тут не перевіряються.
+APIFY_RESULT_FIELDS = ("status", "winner", "score", "homePlayer", "awayPlayer", "date", "tournament")
+APIFY_SCHEDULE_FIELDS = ("status", "startTime", "homePlayer", "awayPlayer", "tournament")
+SOL_FIELDS = ("status", "format", "sets", "winner", "player1", "player2", "startTime", "tournament", "matchId", "category",
+              "qualification")
 _AMBIGUOUS_RUN = "\nЗапуск міг уже початись (і платитись): перевір console.apify.com -> Runs, перш ніж запускати знову"
 
 
@@ -187,6 +193,9 @@ def sol_fill(names, token, max_usd, years=None, quiet=False):
     run = _actor_run(SOL_ACTOR, inp, token, max_usd, wait_min=60, quiet=quiet)
     items = _actor_items(run["defaultDatasetId"], token) if run.get("defaultDatasetId") else []
     usd = float(run.get("usageTotalUsd") or 0)
+    warn = format_warning(items, SOL_FIELDS, "Apify sports-odds-lab (матчи игроков)")
+    if warn:
+        print("   " + warn, file=sys.stderr)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(os.path.join(DATA_DIR, f"sol_raw_{stamp}.json"), "w", encoding="utf-8") as f:
@@ -248,8 +257,8 @@ def _fill_pick(items, budget_usd, fresh_days=21, min_share=FILL_MIN_SHARE, *, st
         h, w_ = str(it.get("homePlayer", "")).strip(), str(it.get("awayPlayer", "")).strip()
         if not h or not w_:
             continue
-        n1, s1 = core_resolve_fs(h, ctx)
-        n2, s2 = core_resolve_fs(w_, ctx)
+        n1, s1 = core_resolve_fs(h, ctx, it.get("homePlayerSlug"))
+        n2, s2 = core_resolve_fs(w_, ctx, it.get("awayPlayerSlug"))
         if n1 == n2:
             continue
         q, known = item_stage(it)

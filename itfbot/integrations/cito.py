@@ -8,7 +8,7 @@
 import argparse, datetime, json, os, sys, urllib.error, urllib.parse, urllib.request
 
 from ..config import CITO_CREDIT_RESERVE, CITO_MAX_DAYS_BACK, CITO_RUN_CREDITS, DATA_DIR, HERE
-from ..util import redact
+from ..util import format_warning, redact
 from .flashscore import import_flashscore_cmd
 
 CITO_BASE = os.environ.get("CITO_BASE", "https://api.citoapi.com").rstrip("/")
@@ -53,6 +53,9 @@ def _get(path, params, key):
     except ValueError:
         left = None
     return data, left
+
+
+CITO_FIELDS = ("winner", "loser", "sets", "match_date")       # без них _to_fs відкидає матч (util.format_warning)
 
 
 def _to_fs(it):
@@ -137,6 +140,9 @@ def cito_pull(d1, d2, max_credits=CITO_RUN_CREDITS, key=None, quiet=False):
             a = b + datetime.timedelta(days=1)
     except CitoError as e:                           # уже отримане не губимо: імпортуємо, потім повідомляємо про помилку
         err, full = e, False
+    warn = format_warning(items, CITO_FIELDS, "Cito")
+    if warn:
+        print("   " + warn, file=sys.stderr)
     conv = [x for x in (_to_fs(it) for it in items) if x]
     added = 0
     if conv:

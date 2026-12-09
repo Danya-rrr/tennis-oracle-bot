@@ -13,7 +13,7 @@ from .distributions import (
 from . import markets as _markets
 from .scoring import _ftxt, core_score, core_total
 from .state import Core, NoCore, NoPrior, P_LAST, P_N, _dstr, _me, _side_full, core_x
-from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name
+from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, slug_pick
 from ..model import load_model
 from ..players import load_aliases
 from ..util import _truthy, level_group
@@ -232,12 +232,14 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
             p, pl = mk["pu"][key], min(ml["pu"][key], mk["pu"][key])
             pp = ppl = 0.0                                    # лінії .5: повернення неможливе
         else:
-            p = _mkt_p(dm, kind, key)
-            pl = min(_mkt_p(dl, kind, key), p)
+            p, pl = _mkt_p(dm, kind, key), _mkt_p(dl, kind, key)
             pp, ppl = _mkt_push(dm, kind, key), _mkt_push(dl, kind, key)
+            if pl >= p:                                       # песимістичний розподіл тут оптимістичніший: беремо основний
+                pl, ppl = p, pp                               # цілком, разом із поверненням (рішення власника 09.12.2026)
         eff = o * (1.0 - tax)
         b = eff - 1.0
         e, el = p * eff + pp * r_push - 1.0, pl * eff + ppl * r_push - 1.0      # EV на 1 zł: виграш·eff + повернення − 1
+        el = min(el, e)                                       # песимістичний EV не вищий за основний і на цілій лінії
         bets.append({"kind": kind, "key": key, "odds": o, "p": p, "pl": pl, "pp": pp, "ppl": ppl, "be": (1.0 - pp * r_push) / eff, "e": e, "el": el,
                      "need": max((1.0 + CORE_MIN_EDGE - pp * r_push) / (p * (1.0 - tax)), (1.0 - ppl * r_push) / (pl * (1.0 - tax))) if pl > 0.02 else None,
                      "ok": e >= CORE_MIN_EDGE and el >= 0.0, "q": (el * abs(el) / b) if b > 0 else -9.0})
@@ -458,9 +460,13 @@ def _core_index(ctx):
     ctx["low"] = low
 
 
-def core_resolve_fs(name, ctx):
+def core_resolve_fs(name: str, ctx: dict, slug: str | None = None) -> tuple[str, str]:
     """Ім'я з розкладу Flashscore -> (ім'я в базі, статус). ok = збіг однозначний; heur = найімовірніша з кількох тезок;
-    none = у базі немає; amb = кілька тезок, вибрати неможливо."""
+    none = у базі немає; amb = кілька тезок, вибрати неможливо.
+    slug (Apify homePlayerSlug, 'sharma-anandita') вибирає серед кількох повних тезок (T-023): підходить одна — ok (лише
+    вкладенням слів, 'Ji Lee' при 'lee-ji-eun' — heur); жодна — скорочений запис бази ('Sharma A.', heur: туди імпорт писав
+    нерозпізнаних), а без нього none (іншої людини в базі немає); кілька — далі звичайний вибір серед них. Одна повна тезка
+    зі скороченим записом: slug, що впевнено їй підходить, дає ok, інакше — звичайний вибір; одну тезку slug не відкидає."""
     idx, low, prof = ctx["idx"], ctx["low"], ctx["C"].prof
     nm = name.strip()
     exact = low.get(nm.lower())
@@ -481,6 +487,22 @@ def core_resolve_fs(name, ctx):
         return nm, "none"
     if len(uniq) == 1:
         return next(iter(uniq)), "ok"
+    fulls = [f for f in uniq if not _fs_parse_name(f)[1]]      # скорочені записи бази ('Sharma A.') slug не оцінює
+    sp = slug_pick(fulls, slug)
+    if len(fulls) == 1:                  # одна повна тезка (і скорочений запис): slug лише підтверджує її, не відкидає
+        if sp is not None and sp[1]:
+            return fulls[0], "ok"
+        sp = None
+    if sp is not None:
+        hit, sure = sp
+        if len(hit) == 1:
+            return hit[0], "ok" if sure else "heur"
+        keep = hit or [f for f in uniq if f not in fulls]     # жодна повна тезка не підходить: лишаються скорочені записи
+        if not keep:
+            return nm, "none"
+        if len(keep) == 1:
+            return keep[0], "heur"
+        uniq = {f: uniq[f] for f in keep}
     # кілька тезок: спершу ті, хто грав за останні 2 роки бази; якщо така одна, беремо її (з позначкою "перевір")
     rec = {f: n for f, n in uniq.items() if f in prof and prof[f][P_N] and ctx["day"] - prof[f][P_LAST] <= 730}
     if len(rec) == 1:

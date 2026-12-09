@@ -225,6 +225,25 @@ class ForcedLineModels(ModelCase):
         self.assertEqual(set(e["mk"]["pu"].values()), {top})            # зажим порядку ліній спрацював
         self.assertEqual(set(e["ml"]["pu"].values()), {top})            # зажим песимістичної спрацював
 
+    def test_integer_lines_and_handicaps_keep_pessimistic_bound(self):
+        """Рішення власника 09.12.2026: на цілій лінії й форі песимістична P не вища за основну, el ≤ e; коли песимістичний
+        розподіл для ринку оптимістичніший (pl = p), повернення теж береться з основного."""
+        rnd = random.Random(20261209)
+        names = sorted(self.ctx["C"].prof)
+        quoted = [("U", 15.0, 2.0), ("U", 16.0, 1.9), ("U", 17.0, 1.7), ("H", 4.0, 2.0), ("H", 5.0, 2.3), ("H", 6.5, 2.6)]
+        seen = 0
+        for i in range(200):
+            a, b = (FAV_A, FAV_B) if i == 0 else rnd.sample(names, 2)
+            e = core_match(self.ctx, a, b, rnd.choice(("Clay", "Hard")), DAY, quoted=quoted)
+            for bet in e["bets"]:
+                seen += 1
+                msg = f"{a} / {b}: {bet['kind']}{bet['key']}"
+                self.assertLessEqual(bet["pl"], bet["p"], msg)
+                self.assertLessEqual(bet["el"], bet["e"] + 1e-12, msg)
+                if bet["pl"] == bet["p"]:
+                    self.assertEqual(bet["ppl"], bet["pp"], msg)
+        self.assertGreater(seen, 100)
+
     def test_random_coefficients_keep_order_and_pessimistic_bound(self):
         rnd = random.Random(20261205)
         names = sorted(self.ctx["C"].prof)

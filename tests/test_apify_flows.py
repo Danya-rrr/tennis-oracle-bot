@@ -160,7 +160,7 @@ class FillPickTiers(ApifyBase):
     def pick(self, budget, **kw):
         items = [{"tour": "ITF Women", "tournament": "W15 X", "status": "scheduled", "homePlayer": h, "awayPlayer": a,
                   "startTime": "2026-11-14T09:00:00"} for h, a in self.EVS]
-        with mock.patch.object(apify, "core_ctx", lambda: {}), mock.patch.object(apify, "_core_index", lambda c: None),                 mock.patch.object(apify, "core_resolve_fs", lambda nm, c: (nm, "ok")),                 mock.patch.object(apify, "core_match", lambda c, n1, n2, *a, **k: self.EVS[(n1, n2)]):
+        with mock.patch.object(apify, "core_ctx", lambda: {}), mock.patch.object(apify, "_core_index", lambda c: None),                 mock.patch.object(apify, "core_resolve_fs", lambda nm, c, slug=None: (nm, "ok")),                 mock.patch.object(apify, "core_match", lambda c, n1, n2, *a, **k: self.EVS[(n1, n2)]):
             return _fill_pick(items, budget, 21, 0.75, **kw)
 
     def test_gap_pairs_first_then_stale_by_optimistic_share(self):

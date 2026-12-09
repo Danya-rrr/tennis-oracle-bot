@@ -22,7 +22,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   pos-result    - закрити позицію за фактом (вручну або --auto з бази); pos-review - гроші, Brier, log loss, просадка, ризик
 
 БАЗА Й МОДЕЛЬ:
-  download      - качає відкриті дані Jeff Sackmann (WTA/ITF)
+  download      - качає жіночі файли архіву Jeff Sackmann (WTA/ITF) з дзеркала
   build         - Elo, PSR, профілі й розподіли геймів -> model.json і dq.json
   cito          - результати ITF Women з Cito API (безкоштовний ключ); auto робить це щодня, якщо є .cito_key
   fill          - свіжі матчі гравчинь-кандидаток (Apify, платно) разом з кефами на тотал; auto --fill-usd 1 робить це щодня
@@ -46,7 +46,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   python3 itf_bot.py card "Blinkova" "Heddar" --surface Hard --lines "15.5=2.11 14.5=1.90"
   python3 itf_bot.py analyze "Blinkova" "Heddar" --lines "16.5=1.95" --over "16.5=1.85" --level 25
 """
-import argparse, os, sys
+import argparse, datetime, os, sys
 
 from .analysis import analyze_cmd
 from .auto import auto_cmd, forecast_cmd
@@ -258,14 +258,17 @@ def _add_journals(sub):
     p.add_argument("--set1", help="рахунок 1-го сету з боку фаворитки, напр. 6-1")
     p.add_argument("--won", action="store_true"); p.add_argument("--lost", action="store_true"); p.add_argument("--void", action="store_true")
     p.add_argument("--payout", type=float, help="фактична виплата з купона"); p.add_argument("--close", type=float, help="кеф закриття (для CLV)")
+    p.add_argument("--force", action="store_true", help="переписати вже розраховану позицію")
     p = _command(sub, "pos-review", pos_review_cmd, help="підсумок позицій: гроші, точність моделі, ризик")
     p.add_argument("--bankroll", type=float)
 
 
 # ---------- база й модель ----------
 def _add_data(sub):
-    p = _command(sub, "download", lambda a: download(range(a.from_year, a.to_year + 1)), help="качає відкриті дані Sackmann у data/")
-    p.add_argument("--from-year", type=int, default=2010); p.add_argument("--to-year", type=int, default=2026)
+    p = _command(sub, "download", lambda a: download(range(a.from_year, a.to_year + 1)),
+                 help="качає жіночі файли архіву Sackmann (дзеркало; SACKMANN_BASE — інша адреса) у data/")
+    p.add_argument("--from-year", type=int, default=2010)
+    p.add_argument("--to-year", type=int, default=datetime.date.today().year, help="за замовч. поточний рік")
     p = _command(sub, "build", lambda a: build(a.tendency_k, a.shift_scale), help="data/ -> model.json і dq.json")
     _build_args(p)
     p = _command(sub, "import-flashscore", import_flashscore_cmd, help="додати результати зі скрапера в базу")

@@ -3,7 +3,7 @@ import datetime, math, unittest
 
 from itfbot.betting import devig, eff_odds, implied
 from itfbot.config import WIN_TAX, WIN_TAX_FROM
-from itfbot.util import _ascii, _days, _fnum, _item_when, _ll, _solve, _surf_norm, _tokset, _truthy
+from itfbot.util import _ascii, _days, _fnum, _item_when, _ll, _solve, _surf_norm, _tokset, _truthy, format_warning
 
 
 class EffOdds(unittest.TestCase):
@@ -105,6 +105,35 @@ class Helpers(unittest.TestCase):
     def test_item_when_bad_values_fall_back_to_today(self):
         _, day, _ = _item_when({"startTime": "garbage", "date": "nonsense"})
         self.assertEqual(day, datetime.date.today().toordinal())
+
+
+class FormatWarning(unittest.TestCase):
+    """util.format_warning: зміна формату живої відповіді сервісу помітна, а не мовчки відкидає записи."""
+    NEED = ("homePlayer", "awayPlayer", "score")
+
+    def test_ok_and_empty_are_silent(self):
+        ok = [{"homePlayer": "A", "awayPlayer": "B", "score": None}] * 3        # null — не зміна формату: ключ є
+        self.assertIsNone(format_warning(ok, self.NEED, "Apify"))
+        self.assertIsNone(format_warning([], self.NEED, "Apify"))
+        self.assertIsNone(format_warning(None, self.NEED, "Apify"))
+
+    def test_renamed_field_is_reported(self):
+        items = [{"home": "A", "awayPlayer": "B", "score": "6-1"}] * 4 + [{"homePlayer": "A", "awayPlayer": "B", "score": ""}]
+        w = format_warning(items, self.NEED, "Apify, результаты")
+        self.assertIn("Apify, результаты", w)
+        self.assertIn("homePlayer", w)
+        self.assertNotIn("awayPlayer", w)
+
+    def test_minority_of_odd_records_is_tolerated(self):
+        items = [{"homePlayer": "A", "awayPlayer": "B", "score": "6-1"}] * 3 + [{"x": 1}]
+        self.assertIsNone(format_warning(items, self.NEED, "Apify"))
+
+    def test_non_objects_and_custom_getter(self):
+        self.assertIn("не объекты", format_warning(["a", "b", {}], self.NEED, "Cito"))
+        nested = [{"participants": {"homePlayer": "A", "awayPlayer": "B"}, "score": 1}] * 2
+        get = lambda x, k: x.get(k) if k in x else x.get("participants", {}).get(k)
+        self.assertIsNone(format_warning(nested, self.NEED, "OddsPapi", get=get))
+        self.assertIn("homePlayer", format_warning(nested, self.NEED, "OddsPapi"))
 
 
 class Devig(unittest.TestCase):

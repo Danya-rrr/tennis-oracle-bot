@@ -6,7 +6,7 @@ from .. import model
 from ..config import DATA_DIR, MODEL_FILE
 from ..data import load_matches
 from ..model import load_model
-from ..util import _ascii, _days, _truthy, atomic_new_csv, load_items, same_player
+from ..util import _LATIN, _ascii, _days, _truthy, _words_pair_up, atomic_new_csv, load_items, same_player
 
 
 def _fs_parse_name(name):
@@ -52,8 +52,48 @@ def _fs_cands(idx, sur, ini):
 _FS_LAST = {}                # {"day": останній день бази, "last": {ім'я: день останнього матчу}}, якщо в моделі є Core Engine
 
 
-def _fs_resolve(name, idx):
-    """Повне ім'я з бази, якщо збіг ОДНОЗНАЧНИЙ; інакше лишає як є (скорочене), щоб не склеїти різних людей."""
+def _name_words(name: str) -> list[str]:
+    """Слова імені без діакритики, малими літерами, у порядку запису; числа (дублікати slug 'smith-anna-2') відкидаються,
+    апостроф слова не ділить ("O'Connell" -> 'oconnell')."""
+    s = re.sub(r"['’`ʼ]", "", _ascii(name).lower().translate(_LATIN))
+    return [t for t in re.split(r"[^a-z]+", s) if t]
+
+
+def _slug_fit(full: str, slug_words: list[str]) -> int:
+    """Наскільки ім'я з бази схоже на ім'я зі slug Flashscore (прізвище й ініціал тезки вже збіглися): 2 — ті самі слова,
+    інший поділ на слова ('choi on yu' і 'Onyu Choi') або інше написання (util._words_pair_up: Annabele/Annabelle);
+    1 — слова одного входять в інше (в будь-який бік) або ініціали бази підходять ('Ji Lee' при 'lee ji eun': може бути й
+    інша людина); 0 — ні."""
+    wc = _name_words(full)
+    rs, rc = [t for t in slug_words if t not in wc], [t for t in wc if t not in slug_words]
+    inis = [t for t in rc if len(t) == 1]
+    rc = [t for t in rc if len(t) > 1]
+    if rs and any(not any(w.startswith(c) for w in rs) for c in inis):     # без зайвих слів slug — лише вкладення
+        return 0
+    if not rs and not rc:
+        return 1 if inis else 2
+    if "".join(rs) == "".join(rc) or _words_pair_up(set(rs), set(rc)) or _words_pair_up(set(rc), set(rs)):
+        return 1 if inis else 2
+    return 1 if not rc or not rs else 0
+
+
+def slug_pick(names, slug: str | None) -> tuple[list[str], bool] | None:
+    """Тезки, яких підтверджує slug гравчині Flashscore ('sharma-anandita'; T-023) -> (імена, впевнено). None — slug немає;
+    ([], …) — slug не підходить жодній: це інша гравчиня, якої серед тезок немає. Є сильні збіги (_slug_fit = 2) — лише вони
+    і впевнено = True; інакше слабкі (вкладення слів) і False."""
+    words = _name_words(str(slug or "").replace("-", " "))
+    if len(words) < 2 or any(len(w) == 1 for w in words):     # 'lee-j': ініціал у slug нічого не вирішує
+        return None
+    fit = {f: _slug_fit(f, words) for f in names}
+    strong = [f for f, v in fit.items() if v == 2]
+    return (strong, True) if strong else ([f for f, v in fit.items() if v == 1], False)
+
+
+def _fs_resolve(name: str, idx: dict, slug: str | None = None) -> tuple[str, bool]:
+    """Повне ім'я з бази, якщо збіг ОДНОЗНАЧНИЙ; інакше лишає як є (скорочене), щоб не склеїти різних людей.
+    slug (Apify homePlayerSlug) вибирає серед кількох тезок лише впевнено (_slug_fit = 2); слабкий збіг чи жодного — ім'я
+    лишається скороченим. Одну знайдену тезку slug не перевіряє: розбіжність з нею на розкладах 11–12.2026 означала інше
+    написання або зміну прізвища, а не іншу людину."""
     sur, ini = _fs_parse_name(name)
     if not ini:
         return name, False
@@ -66,6 +106,14 @@ def _fs_resolve(name, idx):
         uniq[full] = n
     if len(uniq) == 1:
         return next(iter(uniq)), True
+    sp = slug_pick(uniq, slug) if len(uniq) > 1 else None
+    if sp is not None:
+        hit, sure = sp
+        if not sure:                         # жодна чи лише вкладення слів: у базу краще скорочене ім'я, ніж чуже повне
+            return name, False
+        if len(hit) == 1:
+            return hit[0], True
+        uniq = {f: uniq[f] for f in hit}
     if len(uniq) > 1:
         if _FS_LAST:                                  # серед тезок спершу ті, хто грав за останні 2 роки бази
             rec = {f: n for f, n in uniq.items() if _FS_LAST["day"] - _FS_LAST["last"].get(f, 0) <= 730}
@@ -82,15 +130,19 @@ FS_HEADER = ["tourney_date", "tourney_name", "tourney_level", "surface", "winner
              "winner_rank", "loser_rank", "round", "match_id"]
 ITF_NAME = re.compile(r"^\s*[WM](\d+)", re.I)        # назва турніру ITF: 'W15 Antalya' -> '15'
 WTA_CODES = ("C", "I", "P", "PM", "G", "D", "F")    # рівні WTA, як у Sackmann: 125, 250, 500, 1000, GS, BJK Cup, Finals
+# Cito: літера рівня -> категорія турніру, що її підтверджує (звірено на сирих відповідях 11.2026: 'I' — Гонконг і Ченнаї (WTA 250),
+# 'D' — Кубок Біллі Джин Кінг, 'F' — Indian Wells Finals). Без такої категорії літера не приймається.
+CITO_WTA = {"I": "wta_tour", "D": "billie_jean_king_cup", "F": "tour_finals"}
 
 
 def _fs_level(it: dict, wta: bool = False) -> str:
     """Рівень турніру для колонки tourney_level: явний із джерела (Cito: '15', '75', 'C' = WTA 125) або з назви ('W15 Antalya' -> '15');
     інакше 'S' (невідомо, як і раніше). Потрібен ознаці рівня турніру в моделі (T-026).
-    wta=True (research-add або tools/import_wta.py: рівень уже перевірено) — приймаються й I, P, PM, G. Для Cito та інших джерел — лише цифри
-    і 'C', як раніше: Cito шле й інші літери ('I', 'D', 'F'), значення яких не звірено."""
+    wta=True (research-add або tools/import_wta.py: рівень уже перевірено) — приймаються й I, P, PM, G. Для Cito та інших джерел — цифри,
+    'C' і I/D/F лише разом із категорією з CITO_WTA (інакше такий матч записався б як 'S' і рахувався б ITF)."""
     lv = str(it.get("level") or "").strip().upper()
-    if lv.isdigit() or lv == "C" or wta and lv in WTA_CODES:
+    cat = str(it.get("tournamentCategory") or "").strip().lower()
+    if lv.isdigit() or lv == "C" or wta and lv in WTA_CODES or CITO_WTA.get(lv) == cat:
         return lv
     m_ = ITF_NAME.match(str(it.get("tournament") or ""))
     return m_.group(1) if m_ else "S"
@@ -182,12 +234,13 @@ def import_flashscore_cmd(a):
             score = " ".join(toks) + (" RET" if retired else "")
         home, away = str(it.get("homePlayer", "")), str(it.get("awayPlayer", ""))
         wn, ln = (home, away) if win == "home" else (away, home)
+        ws, ls = (it.get("homePlayerSlug"), it.get("awayPlayerSlug"))[::1 if win == "home" else -1]
         tour_s = (str(it.get("tour", "")) + " " + str(it.get("tournamentCategory", ""))).lower()
         key = "W" if "women" in tour_s or re.match(r"^\s*w\d", str(it.get("tournament", "")).lower()) else "M"
         idx = {} if manual else idxs.get(key, {})
         abbr = 0 if manual else sum(1 for x in (wn, ln) if _fs_parse_name(x)[1])   # повні імена зіставляти не треба
-        wn, r1 = _fs_resolve(wn, idx) if idx else (wn, False)
-        ln, r2 = _fs_resolve(ln, idx) if idx else (ln, False)
+        wn, r1 = _fs_resolve(wn, idx, ws) if idx else (wn, False)
+        ln, r2 = _fs_resolve(ln, idx, ls) if idx else (ln, False)
         resolved += r1 + r2; total_names += abbr
         date_s = str(it.get("date", "")).replace("-", "")
         if not date_s.isdigit():

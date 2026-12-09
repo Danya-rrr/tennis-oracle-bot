@@ -11,11 +11,13 @@ SECRET_SOURCES = (("APIFY_TOKEN", ".apify_token"), ("ODDSPAPI_KEY", ".oddspapi_k
                   ("CITO_API_KEY", ".cito_key"))
 ALIASES_FILE = os.path.join(HERE, "aliases.csv")
 
+# Архів Sackmann для download: лише жіночі файли (бот — про жіночі ITF). Оригінальний репозиторій JeffSackmann/tennis_wta
+# віддає 404 (з 30.11.2026), тому — дзеркало Aneeshers/tennis-sackmann-archive (знімок 06.2026, CC BY-NC-SA 4.0; адресу
+# перевірено 09.12.2026). Інше джерело того самого формату — змінна оточення SACKMANN_BASE (адреса теки з CSV).
+SACKMANN_BASE = (os.environ.get("SACKMANN_BASE") or "https://raw.githubusercontent.com/Aneeshers/tennis-sackmann-archive/main/wta"
+                 ).rstrip("/") + "/"
 SOURCES = {
-    "M": ("https://raw.githubusercontent.com/JeffSackmann/tennis_atp/master/",
-          ["atp_matches_futures_{y}.csv", "atp_matches_qual_chall_{y}.csv", "atp_matches_{y}.csv"]),
-    "W": ("https://raw.githubusercontent.com/JeffSackmann/tennis_wta/master/",
-          ["wta_matches_qual_itf_{y}.csv", "wta_matches_{y}.csv"]),
+    "W": (SACKMANN_BASE, ["wta_matches_qual_itf_{y}.csv", "wta_matches_{y}.csv"]),
 }
 
 START_ELO = 1500.0

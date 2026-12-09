@@ -239,6 +239,20 @@ class PositionsEndToEnd(ModelCase):
         self.assertEqual(r1["outcome"], "V")
         self.assertEqual((r2["outcome"], r3["outcome"], r3["close_odds"]), ("W", "L", "1.8"))
 
+    def test_settled_position_needs_force_to_rewrite(self):
+        """Рішення власника 09.12.2026: розраховану позицію pos-result без --force не переписує; кеф закриття — можна."""
+        self.pos()
+        run_cli("pos-result", "1", "--won")
+        code, _, err = run_cli("pos-result", "1", "--lost")
+        self.assertNotEqual(code, 0)
+        self.assertIn("уже розраховано: W", err)
+        self.assertIn("--force", err)
+        self.assertEqual(self.rows()[0]["outcome"], "W")
+        self.assertEqual(run_cli("pos-result", "1", "--close", "1.8")[0], 0)
+        self.assertEqual((self.rows()[0]["outcome"], self.rows()[0]["close_odds"]), ("W", "1.8"))
+        self.assertEqual(run_cli("pos-result", "1", "--lost", "--force")[0], 0)
+        self.assertEqual(self.rows()[0]["outcome"], "L")
+
     def test_close_odds_alone_does_not_settle(self):
         self.pos()
         code, out, _ = run_cli("pos-result", "1", "--close", "1.75")

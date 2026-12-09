@@ -6,7 +6,7 @@ from .config import DQ_FILE, MODEL_FILE, TENDENCY_K
 from .core.distributions import CoreCollector, core_finish
 from .core.state import _dstr
 from .cutoff import until_filter
-from .data import load_matches
+from .data import base_problems, load_matches
 from .dataquality import build_block as build_dq_block
 from .dominance import DOM_NAMES, DomCollector, _state_label
 from .ratings import Elo, Totals, walk
@@ -25,8 +25,14 @@ def build_or_skip(a, out=print):
 def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
     """Збірка model.json і dq.json з data/. model_path/dq_path — куди писати замість робочих файлів; until ('РРРР-ММ-ДД') —
     відсічка без витоку (cutoff.py) для бектесту на реальних кефах."""
-    wo = []
-    matches = load_matches(wo_out=wo)
+    wo, rep = [], {}
+    matches = load_matches(wo_out=wo, report=rep)
+    errs, warns = base_problems(rep)
+    for w_ in warns:
+        print(f"⚠ База: {w_}")
+    if errs:                                  # модель без цілого файлу вийшла б мовчки гіршою: краще лишити попередню
+        sys.exit("База не пройшла перевірку, model.json не перебудовано:\n  " + "\n  ".join(errs)
+                 + "\nВиправ або прибери ці файли з data/ і запусти build ще раз.")
     if until is not None:
         cut = until_filter(until)
         matches = [m for m in matches if cut["keep"](m)]
