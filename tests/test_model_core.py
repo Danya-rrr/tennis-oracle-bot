@@ -24,6 +24,7 @@ class BuildAndLoad(ModelCase):
         self.assertTrue({"elo", "totals", "pt", "core", "deb"} <= set(d))
         self.assertEqual(d["core"]["names"], CF_NAMES)
         self.assertEqual(len(d["core"]["w"]), len(CF_NAMES))
+        self.assertEqual(d["core"]["merged"], {})          # злиття імен build (для розкладу); у синтетиці злиттів немає
 
     def test_load_model_restores_ratings_and_sets_core_raw(self):
         elo, tot, pt = load_model()

@@ -1,9 +1,10 @@
 """База Sackmann: завантаження, розбір рахунку, читання матчів."""
-import csv, datetime, glob, os, re, urllib.request, urllib.error, urllib.parse
+import csv, datetime, glob, itertools, os, re, urllib.request, urllib.error, urllib.parse
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 
 from .config import DATA_DIR, ROUND_ORDER, SOURCES, SURFACES
-from .util import _days, atomic_new_csv, atomic_write, name_rotations, same_player
+from .util import _PARTICLES, _days, _name_parts, _toks, atomic_new_csv, atomic_write, name_rotations, same_player
 
 
 def write_history_csv(name: str, header: list[str], rows: list[list]) -> str:
@@ -225,31 +226,103 @@ def _day(d: int) -> int | None:
         return None
 
 
-def _rename_rotations(matches: list[dict]) -> dict:
-    """Ім'я з іншим порядком слів -> варіант з більшою кількістю жіночих матчів, якщо ознак двох різних людей немає:
-    вони не грали одна з одною і не мають матчів в один день. Лише якщо в ОБОХ записів є матч за останні 5 років бази:
-    старі розколи прогнозам не шкодять, а впевненості менше ('Li Na', 1 матч 2016, — не чемпіонка 'Na Li', що завершила
-    2014; повернення після перерви, як у Soboleva 2024 -> 2026, датами від цього не відрізнити). Нічия — не чіпаємо."""
-    n, met, days = Counter(), set(), defaultdict(set)
+@dataclass
+class _NameStats:
+    """Жіноча частина бази для злиття імен: матчів у запису, пари, що грали між собою, дні матчів, межа «свіжості»."""
+    n: Counter
+    met: set
+    days: defaultdict
+    recent: int
+    fs: set                 # імена, що трапляються в рядках імпорту (_fs_)
+
+    def safe(self, x: str, best: str) -> bool:
+        """Ознак двох різних людей немає: більша має більше матчів, не грали одна з одною, немає матчів в один день,
+        в ОБОХ є матч за останні 5 років бази ('Li Na', 1 матч 2016, — не чемпіонка 'Na Li', що завершила 2014;
+        повернення після перерви, як у Soboleva 2024 -> 2026, датами від цього не відрізнити)."""
+        dx, db = self.days[x], self.days[best]
+        return self.n[best] > self.n[x] and frozenset((x, best)) not in self.met and not dx & db \
+            and max(dx) >= self.recent and max(db) >= self.recent
+
+
+def _name_stats(matches: list[dict]) -> _NameStats:
+    n, met, days, fs = Counter(), set(), defaultdict(set), set()
     for m in matches:
         if m["tour"] == "W":
             n[m["w"]] += 1; n[m["l"]] += 1
             met.add(frozenset((m["w"], m["l"])))
             days[m["w"]].add(m["date"]); days[m["l"]].add(m["date"])
-    low = {}
-    for k in sorted(n):
-        low.setdefault(k.lower(), k)
+            if m["fs"]:
+                fs.update((m["w"], m["l"]))
     today = int(datetime.date.today().strftime("%Y%m%d"))                   # бита дата з майбутнього не зсуває межу
     last = max((d for v in days.values() for d in v), default=0)
-    recent = min(last, today) - 50000                                      # РРРРММДД: 5 років до кінця бази
+    return _NameStats(n, met, days, min(last, today) - 50000, fs)            # РРРРММДД: 5 років до кінця бази
+
+
+def _rename_rotations(st: _NameStats) -> dict:
+    """Ім'я з іншим порядком слів -> варіант з більшою кількістю жіночих матчів, якщо _NameStats.safe.
+    Нічия — не чіпаємо."""
+    low = {}
+    for k in sorted(st.n):
+        low.setdefault(k.lower(), k)
     ren = {}
-    for x in n:
+    for x in st.n:
         alts = {low.get(r.lower()) for r in name_rotations(x)} - {None, x}
-        best = max(alts, key=lambda a: (n[a], a), default=None)        # (кількість, ім'я): однаково при кожному запуску
-        if best is not None and n[best] > n[x] and frozenset((x, best)) not in met and not days[x] & days[best] \
-                and max(days[x]) >= recent and max(days[best]) >= recent:     # обидві: нова 'Li Na' — не 'Na Li' 2014
+        best = max(alts, key=lambda a: (st.n[a], a), default=None)     # (кількість, ім'я): однаково при кожному запуску
+        if best is not None and st.safe(x, best):
             ren[x] = best
     return ren
+
+
+def _abbrev_fits(wx: set, ix: list, wf: set) -> bool:
+    """'Mediorreal A. V.' і 'Valentina Mediorreal Arias': усі слова скороченого є в повному, а кожен ініціал (з
+    повторами: 'A. A.' — два) — перша літера ІНШОГО слова повного (не частки), різні ініціали — різних слів."""
+    rest = sorted(wf - wx - _PARTICLES)
+    if not wx <= wf or len(rest) < len(ix):
+        return False
+    return any(all(w[0] == c for w, c in zip(ws, ix)) for ws in itertools.permutations(rest, len(ix)))
+
+
+def _rename_abbrev(st: _NameStats) -> dict:
+    """Рішення власника 09.12.2026: скорочений запис з імпорту ('Bassols M.' 25) -> єдина повна тезка ('Marina Bassols
+    Ribera' 566), якщо _NameStats.safe (у повної більше матчів). Кілька повних тезок — не чіпаємо; серед слів
+    скороченого має бути слово від 3 літер (Li, Ng плутаються з частками й складами імен). Джерело — лише ім'я з
+    крапкою з рядків імпорту. Кілька скорочених на одну повну (сестри 'Kovac A.' і 'Kovac M.') — лише якщо й між собою
+    вони не грали і не мають матчів в один день."""
+    full, idx = {}, defaultdict(set)
+    for x in st.n:
+        w, ini = _toks(x)
+        if not ini and w:
+            full[x] = w
+            for t in w:
+                idx[t].add(x)
+    ren = {}
+    for x in sorted(st.fs):
+        parts = _name_parts(x)
+        wx, ix = {t for t in parts if len(t) > 1}, [t for t in parts if len(t) == 1]
+        if "." not in x or not ix or not any(len(t) > 2 and t not in _PARTICLES for t in wx):
+            continue
+        if len(ix) > 1 and all(len(t) <= 3 for t in wx):    # 'Lee J. E.' (Ji-eun) — не 'Eun Ji Lee': склади переставні
+            continue
+        cands = set.intersection(*(idx.get(t, set()) for t in wx))
+        fit = [f for f in cands if _abbrev_fits(wx, ix, full[f])]
+        if len(fit) == 1 and st.safe(x, fit[0]):
+            ren[x] = fit[0]
+    by_target = defaultdict(list)
+    for x, f in ren.items():
+        by_target[f].append(x)
+    for xs in by_target.values():
+        if any(frozenset((a, b)) in st.met or st.days[a] & st.days[b] for a, b in itertools.combinations(xs, 2)):
+            for x in xs:
+                del ren[x]
+    return ren
+
+
+def _apply_renames(matches: list[dict], wo: list | None, ren: dict) -> None:
+    for m in matches:
+        if m["tour"] == "W" and (m["w"] in ren or m["l"] in ren):
+            m["w"], m["l"] = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
+    if wo is not None and ren:
+        wo[:] = [(d, ren.get(w, w), ren.get(l_, l_), t) if t == "W" else (d, w, l_, t) for d, w, l_, t in wo]
 
 
 def _drop_fs_copies(matches: list[dict]) -> list[dict]:
@@ -283,20 +356,46 @@ def _drop_fs_copies(matches: list[dict]) -> list[dict]:
 
 def merge_copies(matches: list[dict], wo: list | None = None) -> dict:
     """Рішення власника 09.12.2026, для build (після відсічки until, тож рахунки й пари — лише з того, що лишилось).
-    1) _rename_rotations: 'Mushika Mio' 4 -> 'Mio Mushika' 214 (11 пар на базі 09.12.2026), і в W/O.
+    1) _rename_rotations: 'Mushika Mio' 4 -> 'Mio Mushika' 214 (10 пар на базі 09.12.2026), і в W/O.
     2) _drop_fs_copies: рядок імпорту (_fs_), що повторює матч бази Sackmann, відкидається (≈ 74: сезонний файл з'явився
     після імпорту тих самих матчів). RET (parse_sets -> None) і W/O копії не відсіюються.
-    Змінює matches і wo на місці. -> {"renamed": [(старе, нове)], "fs_copies": відкинуто рядків}."""
-    ren = _rename_rotations(matches)
-    for m in matches:
-        if m["tour"] == "W" and (m["w"] in ren or m["l"] in ren):
-            m["w"], m["l"] = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
-    if wo is not None and ren:
-        wo[:] = [(d, ren.get(w, w), ren.get(l_, l_), t) if t == "W" else (d, w, l_, t) for d, w, l_, t in wo]
+    3) _rename_abbrev (після 1 і 2, на вже злитих іменах без копій): 'Mediorreal A. V.' 4 -> 'Valentina Mediorreal
+    Arias' 55, і в W/O.
+    Змінює matches і wo на місці. -> {"renamed": [(старе, нове)], "abbrev": [(старе, нове)], "fs_copies": відкинуто}."""
+    ren = _rename_rotations(_name_stats(matches))
+    _apply_renames(matches, wo, ren)
     keep = _drop_fs_copies(matches)
-    st = {"renamed": sorted(ren.items()), "fs_copies": len(matches) - len(keep)}
+    n_copies = len(matches) - len(keep)
     matches[:] = keep
+    ab = _rename_abbrev(_name_stats(matches))
+    _apply_renames(matches, wo, ab)
+    st = {"renamed": sorted(ren.items()), "abbrev": sorted(ab.items()), "fs_copies": n_copies}
     return st
+
+
+def merge_map(matches: list[dict]) -> dict[str, str]:
+    """{старе ім'я: нове} злиття merge_copies на копіях жіночих рядків (matches не змінюються) — те саме, що build
+    пише в model.json core.merged, якщо база відтоді не змінилась."""
+    st = merge_copies([dict(m) for m in matches if m["tour"] == "W"])
+    return dict(st["renamed"] + st["abbrev"])
+
+
+def result_index(matches: list[dict], since: int, known: dict | None = None) -> dict[frozenset, list[dict]]:
+    """Жіночі матчі від since: пара імен -> матчі. Журнали пишуть ім'я, як його знайшло зіставлення: до злиття
+    сирим ('Mediorreal A. V.'), після — злитим ('Valentina Mediorreal Arias'), а сира база лишається сирою. Тож матч
+    злитої гравчині лежить і під сирою парою, і під злитою (копія рядка зі злитими w/l: сторону фаворитки шукають за
+    іменем). known — карта з model.json, за якою писались журнали: свіжа карта її доповнює, але не скасовує (злиття
+    може зникнути з новими даними, а рядки журналу вже записані злитим іменем)."""
+    ren = dict(known or {})
+    ren.update(merge_map(matches))
+    res: dict[frozenset, list[dict]] = defaultdict(list)
+    for m in matches:
+        if m["tour"] == "W" and m["date"] >= since:
+            res[frozenset((m["w"], m["l"]))].append(m)
+            w, l_ = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
+            if (w, l_) != (m["w"], m["l"]):
+                res[frozenset((w, l_))].append(dict(m, w=w, l=l_))
+    return res
 
 
 def load_training(wo_out: list | None = None) -> list[dict]:

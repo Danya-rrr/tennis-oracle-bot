@@ -65,6 +65,7 @@ def _ctx_from(raw, dq_raw, elo, tot, pt):
     return {"dq": dq, "elo": elo, "tot": tot, "pt": pt, "C": C, "w": raw["w"], "bins": bins, "day": raw["state"]["day"], "n": raw.get("n", 0),
             "dog_prior": _prior_from(raw),
             "months": {int(k): v for k, v in (raw.get("months") or {}).items()},
+            "merged": {k.lower(): v for k, v in (raw.get("merged") or {}).items()},
             "lm": {"b": {float(k): v for k, v in raw["lm"]["b"].items()}, "use": {float(k): v for k, v in raw["lm"]["use"].items()}}
             if raw.get("lm") else None}
 
@@ -472,6 +473,9 @@ def core_resolve_fs(name: str, ctx: dict, slug: str | None = None) -> tuple[str,
     alt = swap_order(nm, low, ctx["elo"].n)          # 'Mushika Mio' -> 'Mio Mushika': інший порядок слів, основна історія
     if alt:
         return alt, "ok"
+    to = (ctx.get("merged") or {}).get(nm.lower())  # злите в build (data.merge_copies): 'Mediorreal A. V.' -> повне ім'я
+    if to and to.lower() in low:
+        return low[to.lower()], "ok"
     exact = low.get(nm.lower())
     sur, ini = _fs_parse_name(nm)
     uniq = {}

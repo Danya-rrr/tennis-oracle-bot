@@ -3,7 +3,7 @@ import csv, os, unittest
 
 from helpers import TmpCase, run_cli
 from itfbot.data import (_is_mtb, _num, base_problems, load_matches, load_training, merge_copies, parse_games,
-                         parse_score, parse_sets)
+                         parse_score, parse_sets, result_index)
 
 
 class ParseScore(unittest.TestCase):
@@ -234,10 +234,72 @@ class LoadMatches(TmpCase):
         self.assertEqual([x[2] for x in wo], ["Mio Mushika"])
         self.assertEqual(len(load_training()), 4)
 
+    def test_merge_copies_joins_abbreviated_record_to_single_full_namesake(self):
+        """Рішення власника 09.12.2026: 'Mediorreal A. V.' -> єдина повна тезка з більшою історією; ініціали — перші
+        літери інших слів повного імені. Кілька повних тезок, менша історія, гра між собою — не чіпаємо."""
+        big = lambda name, k: [_row(tourney_date=f"2026{m:02d}01", winner_name=name, loser_name=f"Q{k}{m} Q")
+                               for m in range(1, 6)]
+        self.write("wta_s.csv", big("Valentina Mediorreal Arias", 1) + big("Marina Bassols Ribera", 2)
+                   + big("Anna Smith", 3) + big("Alice Smith", 4) + big("Rosa Werner", 5) + big("Lin Kopp", 6))
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date="20261110", winner_name="Mediorreal A. V.", loser_name="Z1 Z"),
+            _row(tourney_date="20261110", winner_name="Bassols M.", loser_name="Z2 Z", score="W/O"),
+            _row(tourney_date="20261111", winner_name="Bassols M.", loser_name="Z3 Z"),
+            _row(tourney_date="20261110", winner_name="Smith A.", loser_name="Z4 Z"),          # дві тезки
+            _row(tourney_date="20261110", winner_name="Werner C.", loser_name="Z5 Z"),         # ініціал не той
+            _row(tourney_date="20261110", winner_name="Kopp L.", loser_name="Lin Kopp")])      # грали між собою
+        wo = []
+        ms = load_matches(wo_out=wo)
+        st = merge_copies(ms, wo)
+        self.assertEqual(st["abbrev"], [("Bassols M.", "Marina Bassols Ribera"),
+                                        ("Mediorreal A. V.", "Valentina Mediorreal Arias")])
+        names = {m["w"] for m in ms}
+        self.assertLessEqual({"Smith A.", "Werner C.", "Kopp L."}, names)
+        self.assertFalse({"Bassols M.", "Mediorreal A. V."} & names)
+        self.assertEqual([x[1] for x in wo], ["Marina Bassols Ribera"])
+
+    def test_abbreviated_merge_guards(self):
+        """Повтор ініціала — два різні слова; у скороченого більше матчів — ні; матч в один день — ні; сестри на одну
+        повну тезку, що грали між собою, — жодна; ім'я без крапки чи не з імпорту — не джерело."""
+        big = lambda name, k, n=5: [_row(tourney_date=f"2026{m:02d}01", winner_name=name, loser_name=f"Q{k}{m} Q")
+                                    for m in range(1, n + 1)]
+        self.write("wta_s.csv", big("Anna Smith", 1) + big("Rosa Werner", 2, 1) + big("Eva Lund", 3)
+                   + big("Anna Maria Kovac", 4) + big("Lena Ostra", 5) + big("Nina Brook", 6)
+                   + [_row(tourney_date="20260701", winner_name="Ostra L", loser_name="Q Q")])        # Sackmann, без крапки
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date="20261110", winner_name="Smith A. A.", loser_name="Z1 Z"),               # треба два слова на A
+            _row(tourney_date="20261110", winner_name="Werner R.", loser_name="Z2 Z"),
+            _row(tourney_date="20261111", winner_name="Werner R.", loser_name="Z3 Z"),                 # 2 > 1 матчу повної
+            _row(tourney_date="20260101", winner_name="Lund E.", loser_name="Z4 Z"),                   # той самий день
+            _row(tourney_date="20261110", winner_name="Kovac A.", loser_name="Kovac M."),              # сестри грали
+            _row(tourney_date="20261110", winner_name="Brook N.", loser_name="Z5 Z")])
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["abbrev"], [("Brook N.", "Nina Brook")])
+        names = {m["w"] for m in ms} | {m["l"] for m in ms}
+        self.assertLessEqual({"Smith A. A.", "Werner R.", "Lund E.", "Kovac A.", "Kovac M.", "Ostra L"}, names)
+
+    def test_result_index_finds_raw_and_merged_names(self):
+        """core-review і pos-result шукають результат за парою імен із журналу: і за сирою ('Bassols M.', записи до
+        злиття), і за злитою ('Marina Bassols Ribera'); у злитій копії w/l теж злиті (сторона фаворитки)."""
+        self.write("wta_s.csv", [_row(tourney_date=f"2026{m:02d}01", winner_name="Marina Bassols Ribera",
+                                      loser_name=f"Q{m} Q") for m in range(1, 6)])
+        self.write("wta_matches_fs_1.csv", [_row(tourney_date="20261110", winner_name="Bassols M.", loser_name="Z Z")])
+        ms = load_matches()
+        res = result_index(ms, 20261101)
+        raw, = res[frozenset(("Bassols M.", "Z Z"))]
+        merged, = res[frozenset(("Marina Bassols Ribera", "Z Z"))]
+        self.assertEqual((raw["w"], merged["w"], merged["total"]), ("Bassols M.", "Marina Bassols Ribera", raw["total"]))
+        self.assertNotIn(frozenset(("Marina Bassols Ribera", "Q1 Q")), res)              # раніше since
+        self.assertEqual(sum(m["w"] == "Bassols M." for m in ms), 1)                     # сира база не змінилась
+        # злиття з model.json, якого свіжа карта вже не дає (з новими даними зникло): журнал усе одно знаходить матч
+        old = result_index(ms, 20261101, {"Z Z": "Zoe Zed"})
+        self.assertEqual(old[frozenset(("Marina Bassols Ribera", "Zoe Zed"))][0]["l"], "Zoe Zed")
+
     def test_merge_copies_without_import_rows(self):
         self.write("wta_s.csv", [_row(), _row(winner_name="C C")])
         ms = load_matches()
-        self.assertEqual(merge_copies(ms), {"renamed": [], "fs_copies": 0})
+        self.assertEqual(merge_copies(ms), {"renamed": [], "abbrev": [], "fs_copies": 0})
         self.assertEqual(len(ms), 2)
 
     def test_report_and_base_problems(self):

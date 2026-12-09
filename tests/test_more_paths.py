@@ -31,6 +31,16 @@ class ResolveNamesakes(unittest.TestCase):
         self.assertEqual(core_resolve_fs("anna blinkova", ctx), ("Anna Blinkova", "ok"))
         self.assertEqual(core_resolve_fs("Nobody X.", ctx), ("Nobody X.", "none"))
 
+    def test_record_merged_in_build_resolves_to_full_name(self):
+        """Скорочений запис злито в build (model.json core.merged): розклад з «Mediorreal A. V.» знаходить повне ім'я,
+        а не «немає в базі»; ціль, якої в моделі немає, не підставляється."""
+        ctx = fake_ctx({"Valentina Mediorreal Arias": (55, 9990)})
+        self.assertEqual(core_resolve_fs("Mediorreal A. V.", ctx)[1], "none")                    # без карти
+        ctx["merged"] = {"mediorreal a. v.": "Valentina Mediorreal Arias", "ghost g.": "Gone Ghost"}
+        self.assertEqual(core_resolve_fs("Mediorreal A. V.", ctx), ("Valentina Mediorreal Arias", "ok"))
+        self.assertEqual(core_resolve_any("Mediorreal A. V.", ctx)[:2], ("Valentina Mediorreal Arias", "ok"))
+        self.assertEqual(core_resolve_fs("Ghost G.", ctx)[1], "none")
+
     def test_namesakes_one_recent_is_heuristic(self):
         ctx = fake_ctx({"Maria Ivanova": (20, 9990), "Marta Ivanova": (20, 100)})
         self.assertEqual(core_resolve_fs("Ivanova M.", ctx), ("Maria Ivanova", "heur"))

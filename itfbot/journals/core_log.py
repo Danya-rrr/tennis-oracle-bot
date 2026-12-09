@@ -1,12 +1,12 @@
 """Журнал відбору Core Engine (core_log.csv) і core-review."""
 import csv, datetime, os, re, sys
-from collections import defaultdict
 
 from ..config import CORE_LINES, CORE_LOG, CORE_RUNS, DAY_UA, ODDS_HI, ODDS_LO, PRIO_DAYS
 from ..core.distributions import _mkt_name
 from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord, _me
-from ..data import load_matches
+from ..data import load_matches, result_index
+from ..model import merged_names
 from .positions import _read_pos, _with_extra_cols
 from ..util import atomic_write, journal_locked
 
@@ -162,10 +162,7 @@ def core_review_cmd(a):
     need = [r for r in rows if not (r.get("total_games") or "").strip()]
     if need:
         dmin = min(r["match_day"] for r in need).replace("-", "")
-        res = defaultdict(list)
-        for m in load_matches():
-            if m["tour"] == "W" and m["date"] >= _date_shift(int(dmin), -8):
-                res[frozenset((m["w"], m["l"]))].append(m)
+        res = result_index(load_matches(), _date_shift(int(dmin), -8), merged_names())
         filled = 0
         for r in need:
             d0 = _dord(int(r["match_day"].replace("-", "")))

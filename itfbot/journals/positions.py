@@ -8,7 +8,8 @@ from ..core.distributions import _mkt_name
 from ..core.match import _conf_txt, _core_ctx_or_exit, _core_index, _is_sel, core_match, core_resolve_any
 from ..core.scoring import _ftxt
 from ..core.state import _date_shift, _dord, _me
-from ..data import load_matches
+from ..data import load_matches, result_index
+from ..model import merged_names
 from ..util import _ll, _surf_norm, atomic_write, journal_locked
 
 
@@ -201,10 +202,7 @@ def pos_result_cmd(a):
             print("Відкритих позицій з відомою датою немає.")
             return
         dmin = min(r["match_day"] for r in need).replace("-", "")
-        res = defaultdict(list)
-        for m in load_matches():
-            if m["tour"] == "W" and m["date"] >= _date_shift(int(dmin), -8):
-                res[frozenset((m["w"], m["l"]))].append(m)
+        res = result_index(load_matches(), _date_shift(int(dmin), -8), merged_names())
         done = 0
         for r in need:
             d0 = _dord(int(r["match_day"].replace("-", "")))

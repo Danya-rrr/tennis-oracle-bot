@@ -38,9 +38,12 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
         matches = [m for m in matches if cut["keep"](m)]
         wo[:] = [x for x in wo if cut["keep_wo"](x)]
     cp = merge_copies(matches, wo)              # після відсічки: копія з імпорту не губиться разом з відрізаним рядком Sackmann
-    if cp["renamed"] or cp["fs_copies"]:
+    if cp["renamed"] or cp["fs_copies"] or cp["abbrev"]:
+        pairs = lambda xs: ": " + ", ".join(f"{a_} -> {b_}" for a_, b_ in xs[:12]) + (" …" if len(xs) > 12 else "") \
+            if xs else ""
         print(f"База: копій матчів з імпорту відкинуто {cp['fs_copies']}; імена з іншим порядком слів об'єднано "
-              f"{len(cp['renamed'])}" + (": " + ", ".join(f"{a_} -> {b_}" for a_, b_ in cp["renamed"][:12]) if cp["renamed"] else ""))
+              f"{len(cp['renamed'])}{pairs(cp['renamed'])}; скорочені записи з повною тезкою {len(cp['abbrev'])}"
+              f"{pairs(cp['abbrev'])}")
     if not matches:
         sys.exit("Немає даних. Спочатку: python3 itf_bot.py download")
     gs = defaultdict(lambda: [0, 0.0])
@@ -84,6 +87,7 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
         print("Модель домінування навчена на", dc.n, "матчах: " + ", ".join(f"{DOM_NAMES[i]}={wd[i]:+.3f}" for i in range(dc.K)))
     core = core_finish(cc)
     if core:
+        core["merged"] = dict(cp["renamed"] + cp["abbrev"])   # розклад пише «Mediorreal A. V.»: core_resolve_fs шукає тут
         s_ = core["state"]
         print(f"Core Engine: навчено на {core['n']} жіночих матчах{' рівня ITF' if core['itf_only'] else ''} | профілів {len(s_['prof'])}, "
               f"активних гравчинь {s_['n_active']} | база до {_dstr(s_['day']) if s_['day'] else '— (жіночих матчів немає)'}"
@@ -141,6 +145,17 @@ def read_model(model_path):
     with open(model_path) as f:
         d = json.load(f)
     return Elo.load(d["elo"]), Totals.load(d["totals"]), d.get("pt", {}), d
+
+
+def merged_names() -> dict[str, str]:
+    """Карта злиття імен з робочої моделі (core.merged): журнали писали імена за нею. Немає моделі чи ключа — {}."""
+    if _CORE_RAW is not None:
+        return dict(_CORE_RAW.get("merged") or {})
+    try:
+        with open(MODEL_FILE, encoding="utf-8") as f:
+            return dict((json.load(f).get("core") or {}).get("merged") or {})
+    except (OSError, ValueError, AttributeError):
+        return {}
 
 
 def load_model():

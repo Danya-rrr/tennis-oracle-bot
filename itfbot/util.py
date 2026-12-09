@@ -279,9 +279,14 @@ def _toks(name):
     """Части имени без диакритики: (слова от 2 букв, инициалы). 'Dorofeeva-Rybas F.' -> ({'dorofeeva', 'rybas'}, {'f'}).
     Слова из 2 букв — тоже фамилии: Li, Ng, Ma; но короткое слово с точкой в конце — сокращённое имя ('Garcia Cid Ma.' — María;
     'St.' в середине 'Anna St. John' не трогаем)."""
-    s = re.sub(r"\b([a-z])[a-z]{1,2}\.\s*$", r"\1", _ascii(name).lower().translate(_LATIN))
-    t = re.sub(r"[^a-z ]+", " ", s).split()
+    t = _name_parts(name)
     return {x for x in t if len(x) > 1}, {x for x in t if len(x) == 1}
+
+
+def _name_parts(name: str) -> list[str]:
+    """Слова й ініціали імені за порядком, з повторами (для _toks і data._rename_abbrev: 'Smith A. A.' — два ініціали)."""
+    s = re.sub(r"\b([a-z])[a-z]{1,2}\.\s*$", r"\1", _ascii(name).lower().translate(_LATIN))
+    return re.sub(r"[^a-z ]+", " ", s).split()
 
 
 def _lev1(x: str, y: str) -> bool:
