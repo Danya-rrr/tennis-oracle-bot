@@ -4,9 +4,9 @@ from collections import defaultdict
 
 from .. import model
 from ..config import DATA_DIR, MODEL_FILE
-from ..data import load_matches
+from ..data import _day, load_matches
 from ..model import load_model
-from ..util import (_LATIN, _ascii, _days, _truthy, _words_pair_up, atomic_new_csv, atomic_write, load_items, name_rotations,
+from ..util import (_LATIN, _ascii, _truthy, _words_pair_up, atomic_new_csv, atomic_write, load_items, name_rotations,
                     same_player)
 
 
@@ -210,9 +210,12 @@ def import_flashscore_cmd(a):
     existing = defaultdict(list)
     by_sets = defaultdict(list)          # рахунок з боку переможниці -> [(день, переможниця, суперниця)]: дублі з іншим написанням імен
     for m in load_matches():
-        existing[frozenset((m["w"], m["l"]))].append(m["date"])
+        dm = _day(m["date"])                    # дата-«20240231» з бази не валить імпорт: такий рядок у порівнянні не бере участі
+        if dm is None:
+            continue
+        existing[frozenset((m["w"], m["l"]))].append(dm)
         if m["sets"]:
-            by_sets[tuple(m["sets"])].append((_days(m["date"]), m["w"], m["l"]))
+            by_sets[tuple(m["sets"])].append((dm, m["w"], m["l"]))
 
     st = defaultdict(int)
     out = {"W": [], "M": []}
@@ -265,9 +268,14 @@ def import_flashscore_cmd(a):
         if not date_s.isdigit():
             st["без дати"] += 1; continue
         d = int(date_s)
-        if any(abs(_days(d) - _days(x)) <= 10 for x in existing.get(frozenset((wn, ln)), [])):
+        dd = _day(d)
+        if dd is None:                                # «2026-02-30»: одна погана дата не валить увесь імпорт
+            st["некоректна дата"] += 1
+            print(f"⚠ Запис пропущено: неможлива дата {it.get('date')!r} ({wn} - {ln}).")
+            continue
+        if any(abs(dd - x) <= 10 for x in existing.get(frozenset((wn, ln)), [])):
             st["вже є в базі Sackmann"] += 1; continue
-        if score not in ("W/O",) and _fuzzy_dup(by_sets, score, _days(d), wn, ln, same_player):
+        if score not in ("W/O",) and _fuzzy_dup(by_sets, score, dd, wn, ln, same_player):
             st["вже є під іншим написанням імен"] += 1; continue
         sf = str(it.get("surface", "")).lower()
         surf = "Clay" if "clay" in sf else "Grass" if "grass" in sf else "Carpet" if "carpet" in sf else "Hard" if "hard" in sf else ""

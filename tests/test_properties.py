@@ -57,6 +57,13 @@ class SamePlayer(unittest.TestCase):
             other = rnd.choice([c for c in string.ascii_uppercase if c not in (first[0], last[0])])
             self.assertFalse(U.same_player(f"{first} {last}", f"{last} {other}."), (first, last, other))
 
+    def test_initial_not_satisfied_by_shared_surname(self):
+        # инициал не может совпасть с самой общей фамилией: 'Martinez M.' и 'Carla Martinez' — разные игроки
+        for a, b in (("Martinez M.", "Carla Martinez"), ("Yang Y.", "Amy Yang"), ("Kim K.", "Min Kim")):
+            self.assertFalse(U.same_player(a, b), (a, b))
+        for a, b in (("Dorofeeva-Rybas F.", "Felitsata Dorofeeva-Rybas"), ("Kim J.", "Ji Kim")):
+            self.assertTrue(U.same_player(a, b), (a, b))
+
     def test_shared_first_name_alone_does_not_match(self):
         """T-017: повні імена зі спільним ім'ям і прізвищами, що різняться більш ніж на дві літери, — різні гравчині."""
         rnd = random.Random(11)

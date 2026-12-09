@@ -1,6 +1,8 @@
 """Журнал лише для дописування з ланцюгом SHA-256 (match_xref.jsonl). Нижній шар: лише stdlib."""
 import hashlib, json, os, time
 
+from .util import journal_lock
+
 GENESIS = "0" * 64
 TS_BACKSTEP_S = 300          # допустиме відставання часу запису від попереднього (збій годинника, NTP); більше = запис «заднім числом»
 
@@ -72,17 +74,20 @@ def torn_tail(path):
 
 
 def append_record(path, rtype, data, now=None):
-    if torn_tail(path):
-        raise ValueError("журнал має обірваний останній запис (аварійне завершення), дописування зупинено: потрібне явне відновлення")
-    recs = read_ledger(path)
-    ok, msg = verify_ledger(recs)
-    if not ok:
-        raise ValueError("журнал пошкоджений, дописування зупинено: " + msg)
-    rec = {"seq": len(recs) + 1, "type": rtype, "ts": time.time() if now is None else now,
-           "prev": recs[-1]["hash"] if recs else GENESIS, "data": data}
-    rec["hash"] = _hash(rec)
-    with open(path, "a", encoding="utf-8", newline=chr(10)) as f:
-        f.write(_canon(rec) + chr(10))
-        f.flush()
-        os.fsync(f.fileno())
-    return rec
+    """Дописує запис під блокуванням файлу (journal_lock): читання ланцюга й дописування — одна операція, інакше два процеси
+    пишуть однакові seq/prev, і verify_ledger падає назавжди."""
+    with journal_lock(path):
+        if torn_tail(path):
+            raise ValueError("журнал має обірваний останній запис (аварійне завершення), дописування зупинено: потрібне явне відновлення")
+        recs = read_ledger(path)
+        ok, msg = verify_ledger(recs)
+        if not ok:
+            raise ValueError("журнал пошкоджений, дописування зупинено: " + msg)
+        rec = {"seq": len(recs) + 1, "type": rtype, "ts": time.time() if now is None else now,
+               "prev": recs[-1]["hash"] if recs else GENESIS, "data": data}
+        rec["hash"] = _hash(rec)
+        with open(path, "a", encoding="utf-8", newline=chr(10)) as f:
+            f.write(_canon(rec) + chr(10))
+            f.flush()
+            os.fsync(f.fileno())
+        return rec

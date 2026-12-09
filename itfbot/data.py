@@ -133,6 +133,26 @@ def parse_sets(score, mtb=False):
     return out or None
 
 
+def _set_valid(a: int, b: int) -> bool:
+    """Завершений сет: 6-0…6-4, 7-5, 7-6 (в т.ч. довші старі сети 9-7), супертайбрейк 10-8 та запис '1-0'."""
+    hi, lo = max(a, b), min(a, b)
+    return (hi >= 6 and hi - lo >= 2) or (hi == 7 and lo == 6) or (a, b) == (1, 0)
+
+
+def unfinished(sets: list | None, bo: int = 3) -> bool:
+    """Рахунок без позначки RET, але матч за правилами не дограно ('6-2 0-0', '6-3 2-0', '6-2 4-4'): переможниця виграла
+    менше сетів, ніж потрібно, або якийсь сет не завершений. Надлишок сетів ('7-6 6-1 6-3') — це помилка запису,
+    а не недограний матч: не чіпається. Рахунок — з боку переможниці."""
+    if not sets:
+        return False
+    need = bo // 2 + 1
+    ws = sum(1 for a, b in sets if a > b)
+    ls = sum(1 for a, b in sets if b > a)
+    if ws > need or ls >= need:
+        return False
+    return ws < need or not all(_set_valid(a, b) for a, b in sets)
+
+
 def _lvl_of(lv, tn):
     """Рівень турніру: колонка tourney_level; для старих свіжих імпортів ('S' = невідомо) — з назви ('W15 Antalya' -> '15')."""
     if lv and lv != "S":
@@ -200,13 +220,18 @@ def load_matches(wo_out: list | None = None, report: dict | None = None) -> list
                 mtb = fs or (itf and date >= 20190101)
                 ps = parse_score(score, mtb)
                 pg = parse_games(score, mtb)
+                sets = parse_sets(score, mtb)
+                bo = int(_num(r.get("best_of")) or 3)
+                ret = "RET" in score
+                if not ret and unfinished(sets, bo):    # недограний матч без «RET»: ≈ 1.2 % матчів 2025–26 у qual_itf
+                    ret, ps, pg, sets = True, None, None, None
                 rows.append({
                     "date": date, "surface": _surface(r.get("surface")), "w": w, "l": l, "tour": tour,
                     "wr": _num(r.get("winner_rank")), "lr": _num(r.get("loser_rank")),
-                    "ret": "RET" in score, "total": ps[0] if ps else None,
-                    "bo": int(_num(r.get("best_of")) or 3),
+                    "ret": ret, "total": ps[0] if ps else None,
+                    "bo": bo,
                     "gw": pg[0] if pg else None, "gl": pg[1] if pg else None,
-                    "sets": parse_sets(score, mtb),
+                    "sets": sets,
                     "rd": (r.get("round") or "").strip().upper(), "fs": fs,
                     "itf": itf, "lvl": _lvl_of(lv, tn), "tid": (r.get("tourney_id") or "").strip(),
                 })

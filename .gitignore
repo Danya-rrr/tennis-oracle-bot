@@ -33,6 +33,7 @@ __pycache__/
 /odds_oddspapi.csv.*.bak
 /oddspapi_*.json
 /oddspapi_usage.lock
+/match_xref.jsonl.lock
 /oddspapi_usage.json.tmp
 /match_xref.jsonl
 /*.log

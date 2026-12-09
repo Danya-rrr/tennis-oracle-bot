@@ -3,7 +3,7 @@ import csv, os, unittest
 
 from helpers import TmpCase, run_cli
 from itfbot.data import (_is_mtb, _num, base_problems, load_matches, load_training, merge_copies, parse_games,
-                         parse_score, parse_sets, result_index)
+                         parse_score, parse_sets, result_index, unfinished)
 
 
 class ParseScore(unittest.TestCase):
@@ -76,6 +76,17 @@ class ParseGamesAndSets(unittest.TestCase):
             self.assertEqual(parse_score(sc)[1], len(parse_sets(sc)))
 
 
+class AliasesBom(TmpCase):
+    def test_bom_in_aliases_csv_is_ignored(self):
+        from unittest import mock
+        from itfbot import players
+        p = self.path("aliases.csv")
+        with open(p, "w", encoding="utf-8-sig", newline="") as f:          # Excel сохраняет с BOM
+            f.write("alias,name" + chr(10) + "Blnkova A,Anna Blinkova" + chr(10))
+        with mock.patch.object(players, "ALIASES_FILE", p):
+            self.assertEqual(players.load_aliases(), {"blnkova a": "Anna Blinkova"})
+
+
 class Num(unittest.TestCase):
     def test_values(self):
         self.assertEqual(_num("12"), 12.0)
@@ -133,6 +144,31 @@ class LoadMatches(TmpCase):
         self.assertTrue(m["ret"])
         self.assertIsNone(m["total"])
         self.assertIsNone(m["gw"])
+
+    def test_unfinished_score_without_ret_is_marked_ret(self):
+        bad = ["6-3 2-0", "6-0 0-0", "6-2 4-4", "6-2", "7-6(4) 6-6", "3-6 7-5", "6-4 3-6 5-4"]
+        self.write("wta_x.csv", [_row(score=sc, winner_name=f"A{i} A", loser_name=f"B{i} B") for i, sc in enumerate(bad)])
+        for m in load_matches():
+            self.assertTrue(m["ret"], m)
+            self.assertIsNone(m["total"])
+            self.assertIsNone(m["gw"])
+            self.assertIsNone(m["sets"])
+
+    def test_finished_scores_stay_finished(self):
+        good = ["6-1 6-2", "7-6(4) 6-3", "6-4 3-6 10-8", "6-4 3-6 [10-8]", "7-5 6-7(3) 7-6(5)", "6-0 6-0", "6-4 3-6 1-0",
+                "6-4 6-3 6-4", "7-6 6-1 6-3"]       # два последних: лишний сет — ошибка записи, не недоигран
+        self.write("wta_x.csv", [_row(score=sc, winner_name=f"A{i} A", loser_name=f"B{i} B") for i, sc in enumerate(good)])
+        ms = load_matches()
+        self.assertEqual(len(ms), len(good))
+        for m in ms:
+            self.assertFalse(m["ret"], m)
+            self.assertIsNotNone(m["total"], m)
+
+    def test_unfinished_helper(self):
+        self.assertTrue(unfinished([(6, 2), (0, 0)]))
+        self.assertFalse(unfinished([(6, 2), (6, 4)]))
+        self.assertFalse(unfinished(None))
+        self.assertTrue(unfinished([(6, 4), (6, 4)], 5))
 
     def test_malformed_rows_skipped(self):
         self.write("wta_x.csv", [_row(tourney_date="oops"), _row(winner_name=""), _row(loser_name="  "), _row()])

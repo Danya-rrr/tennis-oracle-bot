@@ -88,6 +88,37 @@ class Recheck(ModelCase):
             code, out2, _ = run_cli("recheck")
         self.assertIn("Немає кандидатів", out2)
 
+    def test_telegram_texts_are_russian_and_rule_unproven_noted(self):
+        """Тексты Telegram recheck — на русском (нет і/ї/є), без процента по сырой модели, с оговоркой о прибыльности."""
+        from unittest import mock
+        for best, under in ((False, 3.2), (True, 1.2)):                      # ставка; отмена утренней ставки
+            self.setUp()
+            self.watch(best=best)
+            sent = []
+            with mock.patch("itfbot.integrations.oddspapi.tg_send", lambda t: sent.append(t) or (True, "")), \
+                    mock.patch("itfbot.pick.reliability", return_value=(50, "🟢", [])), FakeNet(
+                        lambda url, *a: self.handler(under=under)(url)):
+                code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
+            self.assertEqual(code, 0, err)
+            txt, = sent
+            self.assertIsNone(re.search("[іїєІЇЄ]", txt), txt)
+            self.assertIn("Прибыльность правила не подтверждена", txt)
+            self.assertNotIn("очікуван", txt)
+            if best:
+                self.assertIn("ОТМЕНЁН", txt)
+            else:
+                self.assertIn("меньше 18.5 @3.20", txt)
+                self.assertNotIn("песимист", txt)
+
+    def test_recheck_bet_text_calibrated_percent_only_for_half_lines(self):
+        from itfbot.integrations.oddspapi import _recheck_bet_text
+        b = {"kind": "U", "key": 16.5, "odds": 2.0, "p": 0.6, "pp": 0.0, "e": 0.5, "el": 0.3}
+        t = _recheck_bet_text(b, "Superbet", 0.12, 100)
+        self.assertIn("откалиброванной", t)
+        self.assertNotIn("+50%", t)
+        self.assertNotIn("откалиброванной", _recheck_bet_text(dict(b, kind="H", key=4.5), "Superbet", 0.12, None))
+        self.assertNotIn("откалиброванной", _recheck_bet_text(dict(b, key=17.0, pp=0.1), "Superbet", 0.12, None))
+
     def test_recheck_sends_green_yellow_and_blue_but_not_red(self):
         """Рішення власника 08.12.2026: у чат — 🟢, 🟡 і 🔵 за надійністю даних (pick.reliability); консоль — все."""
         from unittest import mock

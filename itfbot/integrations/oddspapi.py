@@ -4,6 +4,7 @@ import csv, datetime, http.client, json, os, re, sys, urllib.request, urllib.err
 from ..betting import devig, margin
 from .. import matchgate as _gate
 from .. import matchid as _matchid
+from .. import calibration as _cal
 from ..config import CORE_LINES, DECISION_BOOK, DECISION_EXCLUDED_BOOKS, FAIR_PRICE_BOOK, HERE
 from ..core.distributions import _mkt_name
 from ..core.match import _core_index, core_ctx, core_match, item_stage
@@ -787,6 +788,28 @@ def _op_watch_save(new=None, d=None):
         print(f"⚠ Список матчів для recheck не збережено ({e})", file=sys.stderr)
 
 
+_VERDICT_RU = {"КАНДИДАТ БЕЗ ЦІНИ": "КАНДИДАТ БЕЗ ЦЕНЫ", "КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ": "КАНДИДАТ, ПРОВЕРЬ СОПЕРНИЦУ",
+               "СЛАБКИЙ": "СЛАБЫЙ", "НЕ ПРОЙШОВ": "НЕ ПРОШЁЛ", "ВИКЛЮЧЕНО": "ИСКЛЮЧЕНО"}
+
+
+def _ru_verdict(v: str) -> str:
+    """Вердикт ядра (украинский) -> текст для Telegram; сам вердикт и пороги не меняются."""
+    return _VERDICT_RU.get(v, v)
+
+
+def _recheck_bet_text(b: dict, book: str, tax: float, stake: float | None) -> str:
+    """Сообщение Telegram о ставке в recheck (на русском). Процент ожидания — только для линий «меньше» на .5 по P с поправкой
+    calibration (сырая P модели завышает; пороги решения не меняются), для остальных рынков процента нет."""
+    name = _mkt_name(b["kind"], b["key"]).replace("менше", "меньше")        # _mkt_name — общий, на украинском
+    s = f"✔ СТАВКА: {name} @{b['odds']:.2f} ({book})"
+    if b["kind"] == "U" and not b.get("pp"):
+        e_cal = _cal.under(b["p"]) * b["odds"] * (1.0 - tax) - 1.0
+        s += f", ожидание по откалиброванной вероятности {100 * e_cal:+.0f}%"
+    if stake:
+        s += f", ставка {stake:.0f} zł"
+    return s + "\nПрибыльность правила не подтверждена."
+
+
 def recheck_cmd(a):
     """Кандидати з ранкового відбору, що стартують у найближчі години: ще один запит кефів і вердикт.
     Якщо кеф дійшов до «від», пише СТАВКА (і в Telegram з --telegram). Нічого не ставить."""
@@ -854,17 +877,20 @@ def recheck_cmd(a):
         if was_best and not ev["best"]:
             txt = f"✘ СИГНАЛ СКАСОВАНО: вранішня ставка більше не проходить перевірку ({ev['verdict']})"
             print("      " + txt)                      # скасування — у чат за будь-якого кольору (09.12.2026)
-            msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{txt}")
+            tg_txt = f"✘ СИГНАЛ ОТМЕНЁН: утренняя ставка больше не проходит проверку ({_ru_verdict(ev['verdict'])})"
+            msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{tg_txt}")
         if ev["best"]:
             b = ev["best"]
             txt = (f"✔ СТАВКА: {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f} ({g['book']}), очікуваний результат {100 * b['e']:+.0f}% "
                    f"(песимістично {100 * b['el']:+.0f}%)" + (f", ставка {ev['stake']:.0f} zł" if ev.get("stake") else ""))
             print("      " + txt)
             if chat:
-                msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{txt}")
+                msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n"
+                            f"{_recheck_bet_text(b, g['book'], a.tax, ev.get('stake'))}")
     _op_watch_save(d=d)
     _op_report(op)
     if msgs and getattr(a, "telegram", False):
-        tg_send("ITF bot · кефи перед стартом\n\n" + "\n\n".join(msgs) + "\n\nПеревір кеф у своїй конторі. Ставки робиш лише ти.")
+        tg_send("ITF bot · коэффициенты перед стартом\n\n" + "\n\n".join(msgs)
+                + "\n\nПроверь коэффициент в своей конторе. Ставки делаешь только ты. Прибыльность правила не подтверждена.")
     if not msgs:
         print("Нових ставок за правилом немає.")

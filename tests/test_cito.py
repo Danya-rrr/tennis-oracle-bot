@@ -169,6 +169,24 @@ class Pull(ModelCase):
         self.assertNotIn("sekret-key-123", str(cm.exception))
         self.assertIn("401", str(cm.exception))
 
+    def test_non_ascii_key_is_cito_error_not_crash(self):
+        def h(url, data, headers):
+            raise UnicodeEncodeError("latin-1", "ключ", 0, 1, "ordinal not in range")
+        with FakeNet(h), self.assertRaises(CitoError) as cm:
+            cito_pull(YDAY, YDAY, quiet=True)
+        self.assertIn(".cito_key", str(cm.exception))
+
+    def test_key_file_utf16_is_decoded(self):
+        old = cito.CITO_KEY_FILE
+        cito.CITO_KEY_FILE = self.path("cito16")
+        try:
+            with open(cito.CITO_KEY_FILE, "wb") as f:
+                f.write(("k-123" + chr(13) + chr(10)).encode("utf-16"))
+            with mock.patch.dict("os.environ", {"CITO_API_KEY": ""}):
+                self.assertEqual(cito.cito_key(), "k-123")
+        finally:
+            cito.CITO_KEY_FILE = old
+
     def test_error_midway_keeps_fetched_pages(self):
         n = []
 

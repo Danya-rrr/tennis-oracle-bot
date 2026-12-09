@@ -192,6 +192,34 @@ class Register(Base):
         self.assertEqual(self.reg(D("oddspapi", "1"))["action"], "known")
 
 
+class ConcurrentWriters(Base):
+    """Два процеси пишуть в один журнал: без блокування seq/prev розходяться, і verify_ledger падає назавжди."""
+
+    CODE = ("import sys; sys.path.insert(0, sys.argv[1]); from itfbot import ledger as L, matchid as M\n"
+            "for i in range(15):\n"
+            "    t = sys.argv[3] + str(i)\n"
+            "    M.register(M.make_desc('oddspapi', t, 'Ann ' + t + 'qq', 'Bea Zz' + t,\n"
+            "                           1_900_000_000.0 + 86400 * (i + 100 * ord(sys.argv[3])), tournament='Tour ' + t,\n"
+            "                           category='ITF Women'),\n"
+            "               path=sys.argv[2], now=1_900_000_000.0 + i)\n"
+            "    L.append_record(sys.argv[2], 'note', {'i': i}, now=1_900_000_000.0 + i)\n")
+
+    def test_parallel_processes_keep_chain_valid(self):
+        import os, subprocess, sys
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        procs = [subprocess.Popen([sys.executable, "-c", self.CODE, root, self.x, tag]) for tag in ("a", "b", "c")]
+        for pr in procs:
+            self.assertEqual(pr.wait(timeout=120), 0)
+        recs = L.read_ledger(self.x)
+        self.assertEqual(sum(1 for r in recs if r["type"] == "note"), 3 * 15)          # ни одна запись не потеряна
+        self.assertTrue(L.verify_ledger(recs)[0], L.verify_ledger(recs)[1])
+
+    def test_nested_calls_in_one_process_do_not_deadlock(self):
+        self.reg(D("oddspapi", "1"))
+        self.reg(D("oddspapi", "2", p1="Cat Gamma"))
+        self.assertTrue(L.verify_ledger(L.read_ledger(self.x))[0])
+
+
 # ---------- метадані Apify ----------
 # ---------- сумісність зі старими журналами ----------
 

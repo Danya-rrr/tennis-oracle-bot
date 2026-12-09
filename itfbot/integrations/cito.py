@@ -8,7 +8,7 @@
 import argparse, datetime, json, os, sys, urllib.error, urllib.parse, urllib.request
 
 from ..config import CITO_CREDIT_RESERVE, CITO_MAX_DAYS_BACK, CITO_RUN_CREDITS, DATA_DIR, HERE
-from ..util import atomic_write, format_warning, redact
+from ..util import atomic_write, decode_secret, format_warning, redact
 from .flashscore import import_flashscore_cmd
 
 CITO_BASE = os.environ.get("CITO_BASE", "https://api.citoapi.com").rstrip("/")
@@ -24,8 +24,8 @@ class CitoError(Exception):
 def cito_key(required=True):
     k = os.environ.get("CITO_API_KEY", "").strip()
     if not k and os.path.exists(CITO_KEY_FILE):
-        with open(CITO_KEY_FILE, encoding="utf-8") as f:
-            k = f.read().strip()
+        with open(CITO_KEY_FILE, "rb") as f:
+            k = decode_secret(f.read())              # UTF-16/BOM від PowerShell не псують ключ (інакше помилка в заголовку)
     if not k and required:
         sys.exit(f"Потрібен ключ Cito API: змінна CITO_API_KEY або файл {CITO_KEY_FILE} (одним рядком)")
     return k
@@ -43,6 +43,8 @@ def _get(path, params, key):
         raise CitoError(redact(f"HTTP {e.code}: {e.read()[:300].decode('utf-8', 'replace')}"))
     except (urllib.error.URLError, OSError) as e:
         raise CitoError(redact(f"мережа: {e}"))
+    except UnicodeEncodeError:                       # не-ASCII у ключі (x-api-key): CitoError, а не падіння всього auto
+        raise CitoError("ключ Cito містить недопустимі символи (не ASCII): перевір файл .cito_key")
     try:
         data = json.loads(body.decode("utf-8"))
     except ValueError:

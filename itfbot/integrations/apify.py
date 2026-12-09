@@ -1,5 +1,5 @@
 """Apify: результати й розклад (tagadanar), матчі гравчинь-кандидаток із кефами (sports-odds-lab, fill)."""
-import argparse, csv, datetime, http.client, json, math, os, re, sys, urllib.request, urllib.error, urllib.parse
+import argparse, csv, datetime, http.client, io, json, math, os, re, sys, urllib.request, urllib.error, urllib.parse
 
 from ..config import (APIFY_CAP_MARGIN, APIFY_MATCH_USD, APIFY_START_USD, CORE_MIN_SHARE, DATA_DIR, FAV_MIN_N, FILL_MIN_SHARE,
                       FILL_STALE_DAYS, HERE)
@@ -7,7 +7,8 @@ from ..core.match import _core_index, core_ctx, core_match, core_resolve_fs, ite
 from ..core.state import NoCore, _me
 from .flashscore import import_flashscore_cmd
 from ..model import build_or_skip
-from ..util import _item_when, _surf_norm, _truthy, atomic_write, format_warning, load_items, redact
+from ..util import (_ascii, _item_when, _surf_norm, _truthy, atomic_write, decode_secret, format_warning, journal_lock,
+                    load_items, redact, same_player)
 
 
 APIFY_BASE = os.environ.get("APIFY_BASE", "https://api.apify.com/v2").rstrip("/")
@@ -18,7 +19,8 @@ LAST_RUN = os.path.join(DATA_DIR, ".cp_last_run")             # номер ос�
 def _apify_token():
     token = os.environ.get("APIFY_TOKEN", "").strip()
     if not token and os.path.exists(TOKEN_FILE):
-        token = open(TOKEN_FILE).read().strip()
+        with open(TOKEN_FILE, "rb") as f:
+            token = decode_secret(f.read())          # UTF-16 / BOM від PowerShell не псують ключ
     if not token:
         sys.exit("Потрібен токен Apify. Візьми його на console.apify.com -> Settings -> API & Integrations і збережи:\n"
                  f'  read -s -P "Токен: " t; echo $t > {TOKEN_FILE}; chmod 600 {TOKEN_FILE}; set -e t')
@@ -62,6 +64,12 @@ def _apify_call(method, path, token, body=None, params=None, timeout=120, idempo
             sys.exit(f"Немає зв'язку з Apify: {getattr(e, 'reason', e)}")
 
 
+def _run_left(rid: str) -> str:
+    """Що сказати, коли втрачено зв'язок із платним запуском: він міг піти далі й тарифікується; вдруге не запускати."""
+    return (f" Запуск {rid} міг продовжитись в Apify і тарифікуватись (до стелі витрат); номер збережено в "
+            f"data/{os.path.basename(LAST_RUN)}. Перевір console.apify.com -> Runs, вдруге той самий платний запуск не стартуй.")
+
+
 def _actor_run(actor, inp, token, max_usd, wait_min=240, quiet=False):
     """Запускає актор асинхронно зі стелею витрат і чекає завершення. -> дані запуску (status, defaultDatasetId, usageTotalUsd)."""
     import time as _t
@@ -83,9 +91,12 @@ def _actor_run(actor, inp, token, max_usd, wait_min=240, quiet=False):
         if st in ("SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"):
             return run
         if _t.time() - t0 > wait_min * 60:
-            sys.exit(f"Запуск {rid} іде довше {wait_min} хв. Він працює далі в Apify: console.apify.com -> Runs")
+            sys.exit(redact(f"Запуск {rid} іде довше {wait_min} хв.{_run_left(rid)}", token))
         _t.sleep(RUN_POLL)
-        run = (_apify_call("GET", f"actor-runs/{rid}", token) or {}).get("data") or {}
+        try:
+            run = (_apify_call("GET", f"actor-runs/{rid}", token) or {}).get("data") or {}
+        except SystemExit as e:
+            sys.exit(redact(f"{e.code}\nОпитування запуску {rid} не вдалось.{_run_left(rid)}", token))
         if not quiet and _t.time() - last > 60:
             last = _t.time()
             print(f"  … {run.get('status')}, {int((_t.time() - t0) / 60)} хв, витрачено ≈ ${float(run.get('usageTotalUsd') or 0):.2f}")
@@ -134,6 +145,13 @@ def _sol_mark(names: list[str]) -> None:
         print(f"⚠ Кеш гравчинь не записано ({e}): наступний fill може запропонувати їх знову.")
 
 
+def _with_matches(names: list[str], items: list) -> list[str]:
+    """Лише ті з names, для кого актор повернув матчі (гравчиня без відповіді не «свіжа»: її можна спробувати ще раз)."""
+    got = {str(x) for it in items if isinstance(it, dict) for x in (it.get("player1"), it.get("player2")) if x}
+    folded = {_ascii(g).lower() for g in got}
+    return [nm for nm in names if _ascii(nm).lower() in folded or any(same_player(nm, g) for g in got)]
+
+
 def _sol_to_fs(it):
     """Рядок актора -> формат імпорту з Flashscore (той самий, що в auto), щоб пройти те саме зіставлення імен і відсів дублів."""
     st = str(it.get("status") or "").lower()
@@ -157,7 +175,13 @@ def _sol_to_fs(it):
             "isQualification": bool(it.get("qualification"))}
 
 
+_SOL_ODDS_HEAD = ["start", "match_id", "tournament", "qual", "p1", "p2", "winner", "total_games", "book", "line", "open_under",
+                  "close_under", "open_over", "close_over"]
+
+
 def _sol_save_odds(items):
+    """Дописує нові кефи (match_id, book, line) в odds_history.csv: під блокуванням, один write цілих рядків (обрив не лишає
+    половину рядка), перед дописом перевіряється кінцевий перенос рядка. Дублі всередині однієї пачки теж відсіюються."""
     rows = []
     for it in items:
         for o in it.get("totalGamesOdds") or []:
@@ -166,21 +190,32 @@ def _sol_save_odds(items):
                          o.get("bookmaker", ""), o.get("line", ""), o.get("openingUnder", ""), o.get("lastUnder", ""), o.get("openingOver", ""), o.get("lastOver", "")])
     if not rows:
         return 0
-    seen = set()
-    if os.path.exists(SOL_ODDS):
-        with open(SOL_ODDS, newline="", encoding="utf-8") as f:
-            seen = {(r.get("match_id"), r.get("book"), r.get("line")) for r in csv.DictReader(f)}
-    new = not os.path.exists(SOL_ODDS)
-    n = 0
-    with open(SOL_ODDS, "a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        if new:
-            w.writerow(["start", "match_id", "tournament", "qual", "p1", "p2", "winner", "total_games", "book", "line", "open_under", "close_under", "open_over", "close_over"])
+    with journal_lock(SOL_ODDS):
+        seen, head, glue = set(), True, ""
+        if os.path.exists(SOL_ODDS) and os.path.getsize(SOL_ODDS):
+            with open(SOL_ODDS, newline="", encoding="utf-8") as f:
+                seen = {(r.get("match_id"), r.get("book"), r.get("line")) for r in csv.DictReader(f)}
+            head = False
+            with open(SOL_ODDS, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                glue = "" if f.read(1) == b"\n" else "\r\n"          # попередній обрив: дописуємо з нового рядка
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        if head:
+            w.writerow(_SOL_ODDS_HEAD)
+        n = 0
         for r in rows:
-            if (str(r[1]), str(r[8]), str(r[9])) not in seen:
+            key = (str(r[1]), str(r[8]), str(r[9]))
+            if key not in seen:
+                seen.add(key)
                 w.writerow(r)
                 n += 1
-    return n
+        if n:
+            with open(SOL_ODDS, "ab") as f:
+                f.write((glue + buf.getvalue()).encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+        return n
 
 
 def sol_fill(names, token, max_usd, years=None, quiet=False):
@@ -207,7 +242,7 @@ def sol_fill(names, token, max_usd, years=None, quiet=False):
     # Оплачені відповіді вже на диску: кеш пишеться тут, щоб збій далі не змусив платити за тих самих гравчинь удруге.
     # Збій чи обрив запуску: гравчині не «свіжі», інакше _fill_pick пропустить їх на 21 день.
     if run.get("status") == "SUCCEEDED":
-        _sol_mark(names)
+        _sol_mark(_with_matches(names, items))
     try:
         n_odds = _sol_save_odds(items)
         status = f"; статус запуску {run.get('status')}" if run.get("status") != "SUCCEEDED" else ""
@@ -338,7 +373,12 @@ def _apify_run(inp, token, max_usd):
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
     try:
         with urllib.request.urlopen(req, timeout=280) as r:
-            return json.loads(r.read().decode("utf-8"))
+            res = json.loads(r.read().decode("utf-8"))
+        cap_n = inp.get("maxResults")
+        if isinstance(res, list) and isinstance(cap_n, int) and cap_n > 0 and len(res) >= cap_n:
+            print(f"⚠ Apify віддав {len(res)} записів — це ліміт maxResults={cap_n}: частину матчів могло бути обрізано "
+                  f"(збільш --max-results, стеля витрат зросте).", file=sys.stderr)
+        return res
     except urllib.error.HTTPError as e:
         sys.exit(redact(f"Apify відповів помилкою {e.code}: {e.read().decode('utf-8', 'ignore')}", token)[:330])
     except urllib.error.URLError as e:

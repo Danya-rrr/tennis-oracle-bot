@@ -354,7 +354,8 @@ def same_player(a, b):
                                                           or _joined_same(wa - wb, wb - wa)):
         return False                               # частицы тут считаются: 'Diana La' и 'Diana Tkachenko' — разные
     for ini, words, inis in ((ia, wb, ib), (ib, wa, ia)):
-        if ini and not any(any(w.startswith(c) for w in words) or c in inis for c in ini):
+        rest = words - common                      # инициал не опирается на саму общую фамилию: 'Martinez M.' и 'Carla Martinez' — разные
+        if ini and not any(any(w.startswith(c) for w in (rest or words)) or c in inis for c in ini):
             return False
     return True
 

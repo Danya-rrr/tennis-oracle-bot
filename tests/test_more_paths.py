@@ -1,5 +1,6 @@
 """Зіставлення тезок (core_resolve_fs), друк картки, опитування запуску Apify."""
 import re, unittest
+from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, run_cli
 from netfake import FakeNet
@@ -166,6 +167,43 @@ class ActorRunPolling(TmpCase):
         self.assertEqual(run["status"], "SUCCEEDED")
         self.assertEqual(open(apify.LAST_RUN).read(), "run9")
         self.assertEqual(len(net.calls), 4)
+
+    def test_poll_failure_and_timeout_name_the_run_and_warn_about_billing(self):
+        def h(url, data, headers):
+            if "/runs" in url and data is not None:
+                return {"data": {"id": "run77", "status": "RUNNING"}}
+            raise TimeoutError("timed out")
+        with FakeNet(h), mock.patch("time.sleep"), self.assertRaises(SystemExit) as cm:
+            apify._actor_run("some~actor", {}, "TOK", 0.5, wait_min=5, quiet=True)
+        msg = str(cm.exception)
+        self.assertIn("run77", msg)
+        self.assertIn("тарифікуватись", msg)
+        self.assertNotIn("TOK", msg.replace("TOKEN", ""))
+        with FakeNet(lambda *a: {"data": {"id": "run78", "status": "RUNNING"}}), mock.patch("time.sleep"),                 self.assertRaises(SystemExit) as cm:
+            apify._actor_run("some~actor", {}, "TOK", 0.5, wait_min=-1, quiet=True)
+        self.assertIn("run78", str(cm.exception))
+        self.assertIn("тарифікуватись", str(cm.exception))
+
+    def test_run_sync_warns_when_result_limit_reached(self):
+        import contextlib, io
+        err = io.StringIO()
+        with FakeNet(lambda *a: [{"i": 1}, {"i": 2}]), contextlib.redirect_stderr(err):
+            self.assertEqual(len(apify._apify_run({"maxResults": 2}, "TOK", 1.0)), 2)
+            self.assertIn("maxResults=2", err.getvalue())
+            err.truncate(0)
+            apify._apify_run({"maxResults": 3}, "TOK", 1.0)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_token_file_utf16_is_decoded(self):
+        old = apify.TOKEN_FILE
+        apify.TOKEN_FILE = self.path("tok16")
+        try:
+            with open(apify.TOKEN_FILE, "wb") as f:
+                f.write(("abc123" + chr(13) + chr(10)).encode("utf-16"))
+            with mock.patch.dict("os.environ", {"APIFY_TOKEN": ""}):
+                self.assertEqual(apify._apify_token(), "abc123")
+        finally:
+            apify.TOKEN_FILE = old
 
     def test_missing_run_id_exits(self):
         with FakeNet(lambda *a: {"data": {}}):

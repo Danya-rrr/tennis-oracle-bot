@@ -22,7 +22,7 @@ import hashlib, os, re, time, unicodedata
 from . import ledger as _ledger
 from . import scope as _scope
 from .config import HERE
-from .util import _LATIN
+from .util import _LATIN, journal_lock
 
 XREF_FILE = os.path.join(HERE, "match_xref.jsonl")
 START_TOL_S = 3600
@@ -210,10 +210,15 @@ def _same_review_open(view, desc):
 
 # ---------- реєстрація ----------
 def register(desc, path=None, now=None):
-    """Додає матч із джерела. -> dict(uid, level, action, reasons). action: created | linked | known | moved | review | conflict | skipped.
+    """Додає матч із джерела (під блокуванням журналу: стан читається і дописується як одна операція).
+    -> dict(uid, level, action, reasons). action: created | linked | known | moved | review | conflict | skipped.
     Нічого не зливає без однозначного збігу; без запису, якщо стан уже відображає цей опис (повторний імпорт безпечний)."""
     path = path or XREF_FILE
-    now = time.time() if now is None else now
+    with journal_lock(path):
+        return _register(desc, path, time.time() if now is None else now)
+
+
+def _register(desc, path, now):
     if is_doubles(desc):
         return {"uid": None, "level": NONE, "action": "skipped", "reasons": ["парна гра"]}
     view = build_view(_ledger.read_ledger(path))
@@ -271,6 +276,11 @@ def resolve(rid, action, uid=None, path=None, note=None, now=None):
     """Ручне рішення щодо запису review. action: 'confirm' (прив'язати до uid, рівень verified) або 'reject' (це окремий матч: новий uid)."""
     path = path or XREF_FILE
     now = time.time() if now is None else now
+    with journal_lock(path):
+        return _resolve(rid, action, uid, path, note, now)
+
+
+def _resolve(rid, action, uid, path, note, now):
     view = build_view(_ledger.read_ledger(path))
     rv = view["reviews"].get(rid)
     if rv is None or rv["status"] != "open":

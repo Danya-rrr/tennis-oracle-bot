@@ -172,6 +172,14 @@ class ImportFlashscore(ModelCase):
         rows = self.fs_rows()
         self.assertEqual([r["score"] for r in rows], ["W/O"])          # walkover потрапляє лише як W/O (в профіль)
 
+    def test_impossible_date_skips_record_not_import(self):
+        code, out, err = self.run_import([item(matchId="bad", date="2026-02-30"), item(matchId="ok1")])
+        self.assertEqual(code, 0, err)
+        self.assertIn("2026-02-30", out)
+        self.assertIn("некоректна дата 1", out)
+        r, = self.fs_rows()
+        self.assertEqual(r["tourney_date"], "20261112")
+
     def test_retirement_marked_and_excluded_from_totals(self):
         self.run_import([item(statusDetail="retired", score="6-1 2-1")])
         r, = self.fs_rows()

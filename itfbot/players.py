@@ -9,7 +9,7 @@ from .model import load_model
 def load_aliases():
     if not os.path.exists(ALIASES_FILE):
         return {}
-    with open(ALIASES_FILE, newline="", encoding="utf-8") as f:
+    with open(ALIASES_FILE, newline="", encoding="utf-8-sig") as f:      # Excel/PowerShell пишуть BOM
         return {r["alias"].strip().lower(): r["name"].strip() for r in csv.DictReader(f) if r.get("alias") and r.get("name")}
 
 

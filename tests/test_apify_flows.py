@@ -54,6 +54,43 @@ class Fill(ApifyBase):
         r, = list(csv.DictReader(open(fs[0], encoding="utf-8")))
         self.assertEqual((r["winner_name"], r["loser_name"], r["score"]), (FAV_B, FAV_A, "6-1 6-2"))
 
+    def test_same_match_twice_in_one_call_writes_one_row(self):
+        item = {"matchId": "dup1", "startTime": "2026-11-12T10:00:00", "tournament": "W15 Foo", "player1": "A A", "player2": "B B",
+                "totalGamesOdds": [{"bookmaker": "x", "line": 16.5, "openingUnder": 1.8, "lastUnder": 1.7}]}
+        self.assertEqual(_sol_save_odds([item, dict(item)]), 1)
+        rows = list(csv.DictReader(open(self.path("odds_history.csv"), encoding="utf-8")))
+        self.assertEqual(len(rows), 1)
+
+    def test_odds_append_after_truncated_tail_starts_new_line(self):
+        item = {"matchId": "m1", "startTime": "2026-11-12T10:00:00", "tournament": "W15 Foo", "player1": "A A", "player2": "B B",
+                "totalGamesOdds": [{"bookmaker": "x", "line": 16.5}]}
+        self.assertEqual(_sol_save_odds([item]), 1)
+        with open(self.path("odds_history.csv"), "ab") as f:
+            f.write(b"2026-11-12T10:00,half,W15")                          # обрив посеред рядка, без перевода строки
+
+        item2 = dict(item, matchId="m2")
+        self.assertEqual(_sol_save_odds([item2]), 1)
+        lines = open(self.path("odds_history.csv"), encoding="utf-8").read().splitlines()
+        self.assertEqual(lines[2], "2026-11-12T10:00,half,W15")
+        self.assertIn("m2", lines[3])
+
+    def test_players_without_matches_are_not_marked_fresh(self):
+        open(self.path(".apify_token"), "w").write("tok")
+        item = {"status": "finished", "format": "SINGLES", "sets": [[6, 1], [6, 2]], "winner": 1, "player1": "Heddar H.",
+                "player2": "Nobody Else N.", "gender": "WOMEN", "tournament": "W15 Foo", "startTime": "2026-11-12T10:00:00",
+                "matchId": "sol3"}
+
+        def h(url, data, headers):
+            if "/runs" in url and data is not None:
+                return {"data": {"id": "r1", "status": "SUCCEEDED", "defaultDatasetId": "d1", "usageTotalUsd": 0.03}}
+            if "datasets/d1/items" in url:
+                return [item]
+            raise AssertionError(url)
+        with FakeNet(h):
+            code, _out, err = run_cli("fill", "Heddar H.", "Zzyzx Q.", "--yes", "--no-build")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(list(json.load(open(self.path("data", ".sol_players.json"), encoding="utf-8"))), ["Heddar H."])
+
     def test_failed_run_does_not_mark_players_fresh(self):
         """T-013: невдалий запуск не записує гравчинь у «свіжі» (інакше _fill_pick пропустив би їх на 21 день)."""
         open(self.path(".apify_token"), "w").write("tok")
