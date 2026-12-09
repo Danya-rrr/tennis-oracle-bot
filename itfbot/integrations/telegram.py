@@ -7,7 +7,7 @@ from .. import pick as _pick
 from ..core import markets as _mk
 from ..core.match import _db_gaps
 from ..core.state import _dstr, _me
-from ..util import redact
+from ..util import decode_secret, redact
 
 
 # ---------- Telegram: отчёт ежедневного отбора и сообщение о сбое ----------
@@ -17,13 +17,22 @@ DAY_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 TG_PAUSE = 3.2                       # секунд между сообщениями: в группе Telegram ограничивает ≈ 20 сообщений в минуту
 
 
+def _read_secret(path: str) -> str:
+    """Файл токена/чата -> строка; кодировку (UTF-16 из PowerShell, BOM) и пробелы разбирает util.decode_secret. Нет файла — ''."""
+    try:
+        with open(path, "rb") as f:
+            return decode_secret(f.read())
+    except OSError:
+        return ""
+
+
 def _tg_conf():
     tok = os.environ.get("TELEGRAM_TOKEN", "").strip()
     chat = os.environ.get("TELEGRAM_CHAT", "").strip()
-    if not tok and os.path.exists(TG_TOKEN_FILE):
-        tok = open(TG_TOKEN_FILE).read().strip()
-    if not chat and os.path.exists(TG_CHAT_FILE):
-        chat = open(TG_CHAT_FILE).read().strip()
+    if not tok:
+        tok = _read_secret(TG_TOKEN_FILE)
+    if not chat:
+        chat = _read_secret(TG_CHAT_FILE)
     return tok, chat
 
 
@@ -85,7 +94,7 @@ def tg_test_cmd(a):
         try:
             upd = _tg_call(tok, "getUpdates", {})
         except Exception as e:
-            sys.exit(f"Не удалось обратиться к Telegram: {e}")
+            sys.exit(redact(f"Не удалось обратиться к Telegram: {e}", tok))
         chats = {}
         for u in upd.get("result", []):
             c = (u.get("message") or u.get("channel_post") or {}).get("chat") or {}
@@ -282,6 +291,9 @@ def _junior_lines(e: dict) -> list[str]:
     return [txt]
 
 
+PICK_CAVEAT = "заход ≠ выгода: прибыльность не доказана, сверь с кэфом"      # у главного выбора нет кэфа: P — не ценность
+
+
 def _match_msg(e: dict) -> str:
     """Сообщение матча (решение владельца 08.12.2026): все рынки, как у конторы, БЕЗ кэфов — что вероятнее всего
     и с какой вероятностью; рейтинг надёжности данных пары; один главный выбор (pick.main_pick). Строки — из расклада
@@ -301,6 +313,8 @@ def _match_msg(e: dict) -> str:
     pk = _pick.main_pick(e)
     out += ["", f"➡ ГЛАВНЫЙ ВЫБОР: {_pick_text(pk)}" if pk
             else f"➡ Главного выбора нет: ни один рынок не набрал {PICK_P:.0%}"]
+    if pk:
+        out.append(PICK_CAVEAT)
     out += _junior_lines(e) + _warns(e)
     if col != _pick.GREEN and why:
         out.append("ℹ Рейтинг снижен: " + "; ".join(why))

@@ -59,7 +59,7 @@ def _auto_run(a):
     if not a.no_results:
         added, cost = _fetch_results(a, token, cap, notes)
         pending_build = _after_results(a, added, two_pass or prepare, notes)
-        _review_yesterday(a, notes)            # огляд — у запуску з результатами (вранці); вечірній --no-results його не повторює
+        _review_safely(a, notes)               # огляд — у запуску з результатами (вранці); вечірній --no-results його не повторює
     sch, usd = _fetch_schedule(a, src, token, cap, notes)
     cost += usd
     a.items = sch
@@ -92,12 +92,58 @@ def _auto_run(a):
     _print_cost(a, cost, fill_unknown, cap)
 
 
+def _last_import_day() -> datetime.date | None:
+    """День последнего импорта результатов Flashscore по файлам data/wta_matches_fs_<РРРРММДД>*.csv (дата в имени — день
+    импорта). Без сети. Нет файлов (или дата из будущего) -> None."""
+    best = None
+    # fs_raw_*.json пишется при любом непустом ответе Apify, даже в день без новых матчей (CSV тогда не создаётся)
+    files = glob.glob(os.path.join(DATA_DIR, "wta_matches_fs_*.csv")) + glob.glob(os.path.join(DATA_DIR, "fs_raw_*.json"))
+    for fn in files:
+        m = re.match(r"(?:wta_matches_fs|fs_raw)_(\d{8})", os.path.basename(fn))
+        try:
+            d = datetime.datetime.strptime(m.group(1), "%Y%m%d").date() if m else None
+        except ValueError:
+            d = None
+        if d is not None and d <= datetime.date.today() and (best is None or d > best):
+            best = d
+    return best
+
+
+def _results_days(a: argparse.Namespace) -> list[str]:
+    """Дни запроса результатов. Задан --results-days — как есть. Иначе «вчера и сегодня»; но если последний импорт был раньше
+    вчерашнего (пропущен день), то окно от (день импорта − 1) до сегодня — это Apify-токен last7days (окно Apify — 7 дней;
+    дольше назад результатов не отдаёт). Импорт вчера или сегодня — как раньше: окно и так закрывает всё. Дату определить
+    нельзя — как раньше."""
+    given = getattr(a, "results_days", None)
+    if given:
+        return list(given)
+    last = _last_import_day()
+    if last is not None and last < datetime.date.today() - datetime.timedelta(days=1):
+        gap = (datetime.date.today() - last).days
+        print(f"   Последний импорт результатов {last.isoformat()} ({gap} дн. назад): беру окно last7days, чтобы не оставить дыру в базе"
+              + (" (старше 7 дней Apify результатов не отдаёт)." if gap > 6 else "."))
+        return ["last7days"]
+    return ["yesterday", "today"]
+
+
+def _import_results(fn: str, notes: list[str]) -> int:
+    """import-flashscore для оплаченного файла. Сбой импорта (в том числе SystemExit) не останавливает запуск: файл остаётся на
+    диске, а команду для повтора видно в предупреждении. -> сколько матчей добавлено."""
+    try:
+        return import_flashscore_cmd(argparse.Namespace(file=fn)) or 0
+    except (Exception, SystemExit) as e:
+        _note(notes, f"⚠ Результаты получены (оплачены), но не импортированы: {_why(e, 200)}. Файл сохранён: {fn}; "
+                     f"повтор: {_me()} import-flashscore {fn}. База и разбор вчерашних прогнозов — без них.")
+        return 0
+
+
 def _fetch_results(a: argparse.Namespace, token: str | None, cap: float, notes: list[str]) -> tuple[int, float]:
     """Результати (Apify -> data/fs_raw_*.json -> import-flashscore) і Cito. -> (нових матчів у базі, витрачено $)."""
-    print(f"1/3 Результати ({', '.join(a.results_days)})...")
+    days = _results_days(a)
+    print(f"1/3 Результати ({', '.join(days)})...")
     cost = 0.0
     try:
-        res = _apify_run({"dates": a.results_days, "matchStatus": ["finished"], "tournaments": ITF_W, "includeStatistics": False,
+        res = _apify_run({"dates": days, "matchStatus": ["finished"], "tournaments": ITF_W, "includeStatistics": False,
                           "maxResults": a.max_results}, token, cap)
     except SystemExit as e:
         res = None
@@ -112,7 +158,7 @@ def _fetch_results(a: argparse.Namespace, token: str | None, cap: float, notes: 
         fn = os.path.join(DATA_DIR, f"fs_raw_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.json")
         with atomic_write(fn, encoding="utf-8") as f:            # оплачена відповідь: не лишати обрізаний JSON
             json.dump(res, f, ensure_ascii=False)
-        added = import_flashscore_cmd(argparse.Namespace(file=fn)) or 0
+        added = _import_results(fn, notes)
     if not getattr(a, "no_cito", False):     # безкоштовно, з кваліфікацією; без ключа .cito_key нічого не робить (T-026)
         try:
             c_added, c_used = cito_daily()
@@ -128,10 +174,11 @@ def _fetch_results(a: argparse.Namespace, token: str | None, cap: float, notes: 
 def _after_results(a: argparse.Namespace, added: int, staged: bool, notes: list[str]) -> bool:
     """Перебудова після результатів. staged (--research, --prepare): одразу і без зупинки запуску — відбір пар має йти
     по свіжій базі. -> True, якщо перебудову відкладено до кінця добору (звичайний auto з --fill-usd)."""
-    if added and getattr(a, "fill_usd", 0) > 0 and not staged:
+    fresh = bool(added) or _data_newer_than_model()      # импорт был, а build не состоялся (сбой, обрыв) -> data/ новее модели
+    if fresh and getattr(a, "fill_usd", 0) > 0 and not staged:
         print("2/3 Нові матчі є; модель перебудую один раз, після підтягування гравчинь.")
         return True
-    if added:
+    if fresh:
         print("2/3 Перебудова моделі (кілька хвилин)...")
         if staged:
             _build_or_note(a, notes)
@@ -162,11 +209,30 @@ def _fetch_schedule(a: argparse.Namespace, src: str, token: str | None, cap: flo
                 sch = oddspapi_schedule(a.days)
             except SystemExit as e2:
                 raise SystemExit(f"Розкладу немає. Apify: {str(e.code)[:300]}\nOddsPapi: {e2.code}")
+        else:
+            if not sch:                                   # сбой актора отдаёт []: не затирать расписание пустым без попытки OddsPapi
+                sch = _empty_schedule_fallback(a, notes)
     else:
         sch = oddspapi_schedule(a.days)
     with atomic_write(os.path.join(HERE, "schedule.json"), "w", encoding="utf-8") as f:     # обірваний запис не лишає битого розкладу
         json.dump(sch, f, ensure_ascii=False)
     return sch, cost
+
+
+def _empty_schedule_fallback(a: argparse.Namespace, notes: list[str]) -> list[dict]:
+    """Apify ответил, но матчей нет: сбой актора или пустые дни. Пробуем OddsPapi (неполный, но не пустой); нет данных и там —
+    честно пустое расписание, как раньше, и предупреждение. -> список матчей."""
+    print("   Apify вернул пустое расписание (сбой актора или нет матчей). Пробую OddsPapi.")
+    try:
+        alt = oddspapi_schedule(a.days)
+    except SystemExit as e:
+        _note(notes, f"⚠ Расписание Apify пустое, OddsPapi недоступен ({_why(e)}): прогнозов может не быть.")
+        return []
+    if alt:
+        _note(notes, "⚠ Расписание Apify пустое; взято из OddsPapi: части турниров может не быть.")
+    else:
+        _note(notes, "⚠ Расписание пустое и у Apify, и у OddsPapi: прогнозов не будет.")
+    return alt
 
 
 def _fill_token(a: argparse.Namespace, token: str | None, notes: list[str]) -> str | None:
@@ -460,8 +526,20 @@ def _data_newer_than_model() -> bool:
     return any(os.path.getmtime(fn) > built for fn in glob.glob(os.path.join(DATA_DIR, "*.csv")))
 
 
+def _review_safely(a, notes):
+    """_review_yesterday для _auto_run. Сбой записи журнала (файл открыт в Excel — PermissionError, занятая блокировка —
+    LockTimeout; оба OSError) не останавливает запуск: предупреждение уходит в notes (и в Telegram вместе с прогнозами)."""
+    try:
+        _review_yesterday(a, notes)
+    except OSError as e:
+        _note(notes, f"⚠ {os.path.basename(_pred.PRED_LOG)} не обновлён, разбор вчерашних прогнозов пропущен "
+                     f"({_why(e)}; открыт в Excel?). Прогнозы дня это не затрагивает.")
+    except Exception as e:                           # разбор вторичен: прогнозы дня важнее
+        _note(notes, f"⚠ Разбор вчерашних прогнозов не удался ({_why(e)}). Прогнозы дня это не затрагивает.")
+
+
 def _review_yesterday(a, notes):
-    """Дописує факт у predictions.csv і друкує (з --telegram ще й надсилає) огляд учорашніх прогнозів."""
+    """Дописывает факт в predictions.csv и печатает (с --telegram ещё и отправляет) обзор вчерашних прогнозов."""
     with journal_lock(_pred.PRED_LOG):              # прочитане тут fill_results переписує: один цикл під блокуванням (T-003)
         rows = _pred.read()
         if not rows:

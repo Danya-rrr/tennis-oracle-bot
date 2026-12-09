@@ -1,6 +1,6 @@
 """Поправка ймовірностей (itfbot/calibration.py), журнал прогнозів predictions.csv, огляд учорашніх прогнозів,
 auto без Apify (результати пропускаються, розклад з OddsPapi). Синтетична база в ізоляції; мережа — заглушка."""
-import csv, datetime, json, os, re, unittest
+import argparse, csv, datetime, json, os, re, unittest
 from unittest import mock
 from urllib.parse import parse_qs
 
@@ -460,6 +460,226 @@ class NamesAndMarketTests(helpers.TmpCase):
         self.assertIn("W15 ", out)
 
 
+class JournalLeaksTests(helpers.TmpCase):
+    """Аудит 09.12.2026: прогноз не перезаписывается расчётом без времени старта после старта; кэф открытия — не кэф закрытия;
+    налог по умолчанию — из config; порядок сопоставления детерминирован."""
+
+    def test_record_without_start_time_does_not_overwrite_started_match(self):
+        at = lambda h: datetime.datetime.combine(TODAY, datetime.time(h, 0))          # время в fake_ev: «Пн 01.01 10:00»
+        self.assertEqual(P.record([fake_ev(TODAY, 0.75, None)], now=at(8)), (1, 0))
+        self.assertEqual(P.record([fake_ev(TODAY, 0.70, None)], now=at(9)), (0, 1))      # до 10:00 — обновление, как раньше
+        self.assertEqual(P.record([fake_ev(TODAY, 0.20, None)], now=at(11)), (0, 0))     # 10:00 прошло, нового времени нет
+        self.assertEqual(P.read()[0]["m16.5"], "0.700")
+        old = datetime.datetime.combine(TODAY + datetime.timedelta(days=2), datetime.time(0, 5))
+        self.assertEqual(P.record([fake_ev(TODAY, 0.10, None)], now=old), (0, 0))        # прошедший день — тоже начался
+        self.assertEqual(P.read()[0]["m16.5"], "0.700")
+
+    def test_record_with_result_is_never_overwritten_even_without_start_time(self):
+        P.record([fake_ev(YDAY, 0.75, None)])
+        rows = P.read()
+        rows[0].update(total_games="15", fav_won="1", result="6-1 6-2")
+        P._save(rows)
+        self.assertEqual(P.record([fake_ev(YDAY, 0.30, None)]), (0, 0))
+        self.assertEqual((P.read()[0]["m16.5"], P.read()[0]["total_games"]), ("0.750", "15"))
+
+    def _history(self, **cells):
+        row = {"start": YDAY.isoformat() + " 10:00", "book": "Superbet.pl", "p1": FAV_A, "p2": FAV_B, "line": "16.5"}
+        row.update(cells)
+        with open(P.ODDS_HIST, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, list(row))
+            w.writeheader()
+            w.writerow(row)
+
+    def _done_row(self):
+        return {"match_day": YDAY.isoformat(), "p1": FAV_A, "p2": FAV_B, "total_games": "15", "close": ""}
+
+    def test_fill_close_takes_only_closing_odds_not_opening(self):
+        self._history(open_under="1.85", close_under="")
+        rows = [self._done_row()]
+        self.assertEqual(P.fill_close(rows), 0)                                   # только кэф открытия — закрытия нет
+        self.assertEqual(rows[0]["close"], "")
+        self._history(open_under="1.85", close_under="1.72")
+        self.assertEqual(P.fill_close(rows), 1)
+        self.assertEqual(rows[0]["close"], "16.5:Superbet.pl=1.72")
+
+    def test_default_tax_comes_from_config(self):
+        from itfbot.config import DEFAULT_TAX
+        P.record([fake_ev(TODAY, 0.75, None)])
+        r, = P.read()
+        self.assertEqual(r["k16.5"], f"{cal.need(0.75, 0.5, DEFAULT_TAX):.2f}")
+        ev = fake_ev(TODAY, 0.75, None, n1="Xena Yellow", n2="Zoe Wills")
+        ev["tax"] = 0.06
+        P.record([ev])
+        low = {x["p1"]: x for x in P.read()}["Xena Yellow"]
+        self.assertEqual(low["k16.5"], f"{cal.need(0.75, 0.5, 0.06):.2f}")
+        self.assertNotEqual(low["k16.5"], r["k16.5"])
+
+    def test_assign_order_is_deterministic_and_nearest_first(self):
+        from itfbot.journals import resmatch
+        row = {"match_day": "2026-11-14", "p1": "A One", "p2": "B Two"}
+        m1 = {"w": "A One", "l": "B Two", "date": 20261114}
+        m2 = {"w": "B Two", "l": "A One", "date": 20261114}
+        m3 = {"w": "A One", "l": "B Two", "date": 20261117}
+        for order in ([m1, m2, m3], [m3, m2, m1], [m2, m3, m1]):
+            got = resmatch.assign([row], lambda r, o=order: list(o), today="2026-12-09")
+            self.assertIs(got[0], m1)                                             # ближайший, затем по (w, l): не по адресу объекта
+        self.assertEqual(resmatch.assign([row], lambda r: [m3], today="2026-12-09")[0], m3)
+        far = {"w": "A One", "l": "B Two", "date": 20261118}
+        self.assertEqual(resmatch.assign([row], lambda r: [far], today="2026-12-09"), {})      # вне окна ±3 дня
+
+    def test_assign_skips_future_and_optionally_today_and_groups_rows_of_one_match(self):
+        from itfbot.journals import resmatch
+        m = {"w": "A One", "l": "B Two", "date": 20261109}
+        mk = lambda d: {"match_day": d, "p1": "A One", "p2": "B Two"}
+        self.assertEqual(resmatch.assign([mk("2026-11-10")], lambda r: [m], today="2026-11-09"), {})        # будущий день
+        self.assertEqual(resmatch.assign([mk("2026-11-09")], lambda r: [m], today="2026-11-09", include_today=False), {})
+        self.assertEqual(resmatch.assign([mk("2026-11-09")], lambda r: [m], today="2026-11-09"), {0: m})
+        rows = [mk("2026-11-09"), mk("2026-11-09"), mk("2026-11-08")]            # два рядка одного матча и соседний день
+        got = resmatch.assign(rows, lambda r: [m], today="2026-11-20")
+        self.assertEqual(sorted(got), [0, 1])                                    # матч базы — одной группе, но всей группе
+        self.assertIs(got[0], got[1])
+
+
+class JournalWriteFailureTests(CoreBase):
+    """Ошибка записи журнала (файл открыт в Excel -> PermissionError) — предупреждение, а не остановка (аудит 09.12.2026)."""
+
+    def _core(self, *extra):
+        p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
+        return run_cli("core", p, "--min-share", "0.5", "--min-score", "0", *extra)
+
+    def test_permission_errors_do_not_stop_run_and_telegram_still_arrives(self):
+        from itfbot import core_cmds
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        denied = PermissionError(13, "Permission denied")
+        with mock.patch.object(core_cmds, "core_log", side_effect=denied), \
+                mock.patch.object(core_cmds, "_append_run", side_effect=denied), \
+                mock.patch.object(core_cmds._pred, "record", side_effect=denied), \
+                FakeNet(lambda *a: {"ok": True}) as net:
+            code, out, err = self._core("--telegram")
+        self.assertEqual(code, 0, err + out)
+        for name in ("core_log.csv", "core_runs.csv", "predictions.csv"):
+            self.assertIn(f"{name} не записано", out)
+        msgs = [parse_qs(c[1].decode("utf-8"))["text"][0] for c in net.calls if "telegram" in c[0]]
+        self.assertEqual(len(msgs), 2)                                            # зведення + матч: прогнозы дошли
+        self.assertIn("Журналы не записаны", msgs[0])
+        self.assertIn("predictions.csv", msgs[0])
+
+    def test_rerun_after_failed_prediction_write_does_not_duplicate_predictions(self):
+        from itfbot import core_cmds
+        with mock.patch.object(core_cmds._pred, "record", side_effect=PermissionError(13, "denied")):
+            self.assertEqual(self._core()[0], 0)
+        self.assertEqual(len(self.log()), 1)                                      # core_log дописан, predictions нет
+        self.assertEqual(P.read(), [])
+        self.assertEqual(self._core()[0], 0)
+        self.assertEqual(len(P.read()), 1)                                        # повтор записал прогноз ровно один раз
+        self.assertEqual(len(self.log()), 2)                                      # core_log — по снимку на запуск (так и задумано)
+        self.assertEqual(self._core()[0], 0)
+        self.assertEqual(len(P.read()), 1)                                        # дальше predictions обновляется, не дублируется
+
+    def test_card_survives_locked_core_log(self):
+        from itfbot import core_cmds
+        with mock.patch.object(core_cmds, "core_log", side_effect=PermissionError(13, "denied")):
+            code, out, err = run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")
+        self.assertEqual(code, 0, err)
+        self.assertIn("core_log.csv не записано", out)
+
+    def test_review_yesterday_failure_is_a_note_not_a_stop(self):
+        from itfbot import auto
+        P.record([fake_ev(YDAY, 0.75, None)])
+        notes = []
+        with mock.patch.object(auto._pred, "fill_results", side_effect=PermissionError(13, "denied")):
+            auto._review_safely(None, notes)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("predictions.csv не обновлён", notes[0])
+        notes.clear()
+        with mock.patch.object(auto._pred, "fill_results", side_effect=ValueError("boom")):
+            auto._review_safely(None, notes)
+        self.assertIn("Разбор вчерашних прогнозов не удался", notes[0])
+
+
+class AutoAuditTests(helpers.TmpCase):
+    """auto: окно результатов, перестройка модели после неудачного build, сбой импорта, пустое расписание (аудит 09.12.2026)."""
+
+    def _import_file(self, day):
+        with open(self.path("data", f"wta_matches_fs_{day.strftime('%Y%m%d')}.csv"), "w", encoding="utf-8") as f:
+            f.write("x\n")
+
+    def test_results_window_default_explicit_and_gap(self):
+        from itfbot import auto
+        ns = lambda days=None: argparse.Namespace(results_days=days)
+        self.assertEqual(auto._results_days(ns()), ["yesterday", "today"])               # нет файлов импорта — как раньше
+        self._import_file(TODAY - datetime.timedelta(days=1))
+        self.assertEqual(auto._results_days(ns()), ["yesterday", "today"])               # импорт вчера — окно и так закрывает всё
+        self._import_file(TODAY + datetime.timedelta(days=3))                            # дата из будущего игнорируется
+        self.assertEqual(auto._results_days(ns()), ["yesterday", "today"])
+        os.remove(self.path("data", f"wta_matches_fs_{(TODAY + datetime.timedelta(days=3)).strftime('%Y%m%d')}.csv"))
+        os.remove(self.path("data", f"wta_matches_fs_{(TODAY - datetime.timedelta(days=1)).strftime('%Y%m%d')}.csv"))
+        self._import_file(TODAY - datetime.timedelta(days=4))                            # пропущены дни
+        self.assertEqual(auto._results_days(ns()), ["last7days"])
+        self.assertEqual(auto._results_days(ns(["2026-11-01"])), ["2026-11-01"])         # явный --results-days не трогаем
+
+    def test_raw_response_without_new_rows_counts_as_import_day(self):
+        """День без новых матчей: CSV не создаётся, но fs_raw_*.json есть — окно не раздувается до last7days каждый день."""
+        from itfbot import auto
+        ns = argparse.Namespace(results_days=None)
+        self._import_file(TODAY - datetime.timedelta(days=4))
+        with open(self.path("data", f"fs_raw_{(TODAY - datetime.timedelta(days=1)).strftime('%Y%m%d')}_0800.json"), "w") as f:
+            f.write("[]")
+        self.assertEqual(auto._results_days(ns), ["yesterday", "today"])
+
+    def test_cli_default_for_results_days_is_unset(self):
+        from itfbot import cli
+        self.assertIsNone(cli.build_parser().parse_args(["auto"]).results_days)
+        self.assertEqual(cli.build_parser().parse_args(["auto", "--results-days", "last7days"]).results_days, ["last7days"])
+
+    def test_after_results_builds_when_data_is_newer_than_model(self):
+        from itfbot import auto
+        a = argparse.Namespace(fill_usd=0)
+        with mock.patch.object(auto, "build_or_skip") as build, mock.patch.object(auto, "_data_newer_than_model", return_value=True):
+            self.assertFalse(auto._after_results(a, 0, False, []))
+            build.assert_called_once()
+        with mock.patch.object(auto, "build_or_skip") as build, mock.patch.object(auto, "_data_newer_than_model", return_value=False):
+            self.assertFalse(auto._after_results(a, 0, False, []))
+            build.assert_not_called()
+        with mock.patch.object(auto, "build_or_skip") as build, mock.patch.object(auto, "_data_newer_than_model", return_value=True):
+            self.assertTrue(auto._after_results(argparse.Namespace(fill_usd=1.0), 0, False, []))   # с --fill-usd: после добора
+            build.assert_not_called()
+
+    def test_import_failure_does_not_stop_the_run(self):
+        from itfbot import auto
+        a = argparse.Namespace(results_days=["yesterday"], max_results=10, no_cito=True)
+        notes = []
+        for boom in (SystemExit("битый файл"), ValueError("плохой JSON")):
+            with mock.patch.object(auto, "_apify_run", return_value=[]), \
+                    mock.patch.object(auto, "import_flashscore_cmd", side_effect=boom):
+                added, _cost = auto._fetch_results(a, "tok", 1.0, notes)
+            self.assertEqual(added, 0)
+        self.assertEqual(len(notes), 2)
+        self.assertIn("не импортированы", notes[0])
+        self.assertIn("import-flashscore", notes[0])
+
+    def test_empty_apify_schedule_tries_oddspapi_and_never_raises(self):
+        from itfbot import auto
+        a = argparse.Namespace(days=["today"], max_results=10)
+        item = {"homePlayer": "A", "awayPlayer": "B"}
+        notes = []
+        with mock.patch.object(auto, "_apify_run", return_value=[]), \
+                mock.patch.object(auto, "oddspapi_schedule", return_value=[item]):
+            sch, _ = auto._fetch_schedule(a, "apify", "tok", 1.0, notes)
+        self.assertEqual(sch, [item])
+        self.assertIn("Расписание Apify пустое; взято из OddsPapi", notes[-1])
+        with mock.patch.object(auto, "_apify_run", return_value=[]), \
+                mock.patch.object(auto, "oddspapi_schedule", side_effect=SystemExit("нет ключа")):
+            sch, _ = auto._fetch_schedule(a, "apify", "tok", 1.0, notes)
+        self.assertEqual(sch, [])
+        self.assertIn("OddsPapi недоступен", notes[-1])
+        with mock.patch.object(auto, "_apify_run", return_value=[item]), \
+                mock.patch.object(auto, "oddspapi_schedule", side_effect=AssertionError("не нужен")):
+            sch, _ = auto._fetch_schedule(a, "apify", "tok", 1.0, notes)               # непустой ответ — OddsPapi не трогаем
+        self.assertEqual(sch, [item])
+
+
 def op_fixture(p1, p2, status=0, cat="ITF Women", tn="Town0", days=1):
     st = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)).replace(hour=9, minute=0, second=0, microsecond=0)
     return {"fixtureId": f"f-{p1}", "participant1Name": p1, "participant2Name": p2, "statusId": status, "categoryName": cat,
@@ -674,6 +894,31 @@ class TelegramLayoutTests(helpers.TmpCase):
         with mock.patch.object(T, "TG_MAX_MATCHES", 1):
             _h, only = self.msgs(evs)
         self.assertIn("11:00", only.splitlines()[0])                             # равный рейтинг — раньше по времени
+
+    def test_pick_carries_profitability_caveat_and_no_pick_does_not(self):
+        from itfbot.integrations.telegram import PICK_CAVEAT
+        _head, one = self.msgs([tg_ev("12:00", 0.80)])
+        lines = one.splitlines()
+        i = next(k for k, ln in enumerate(lines) if ln.startswith("➡ ГЛАВНЫЙ ВЫБОР"))
+        self.assertEqual(lines[i + 1], PICK_CAVEAT)
+        self.assertIn("прибыльность не доказана", PICK_CAVEAT)
+        from itfbot import pick as PK
+        with mock.patch.object(PK, "main_pick", return_value=None):
+            _head, one = self.msgs([tg_ev("12:00", 0.80)])
+        self.assertIn("Главного выбора нет", one)
+        self.assertNotIn(PICK_CAVEAT, one)
+
+    def test_token_file_is_read_with_decode_secret(self):
+        """Файл из PowerShell (UTF-16 с BOM) и пробелы/кавычки не портят токен."""
+        from itfbot.integrations import telegram as T
+        with open(T.TG_TOKEN_FILE, "wb") as f:
+            f.write(b"\xff\xfe" + "123:ABC_def\r\n".encode("utf-16-le"))
+        with open(T.TG_CHAT_FILE, "wb") as f:
+            f.write(b'\xef\xbb\xbf" -1001 "\n')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TELEGRAM_TOKEN", None)
+            os.environ.pop("TELEGRAM_CHAT", None)
+            self.assertEqual(T._tg_conf(), ("123:ABC_def", "-1001"))
 
     def test_no_candidates_is_said_plainly(self):
         msgs = self.msgs([])

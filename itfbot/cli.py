@@ -3,7 +3,8 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
 
 ЩОДЕННА РОБОТА (методологія "сильна проти слабкої", жіночі ITF, тотал геймів «менше»):
   auto          - ЩОДЕННА КОМАНДА: результати -> огляд учорашніх прогнозів -> розклад -> прогнози на сьогодні/завтра:
-                  імовірність «менше» 13.5–18.5 з поправкою (itfbot/calibration.py) і чесний кеф; --telegram надсилає все в чат.
+                  найімовірніші результати ринків і «головний вибір» (P ≥ 70 %, з поправкою calibration) у чаті без кефів;
+                  у консолі «менше» 13.5–18.5 з мінімальним кефом «від» для кожної лінії; --telegram надсилає чат-повідомлення.
                   Без коштів на Apify результати пропускаються, а розклад береться з OddsPapi (--schedule-source oddspapi — одразу)
                   --research: два проходи з добором даних про гравчинь пар вище середнього (research.csv)
                   --prepare: ранок, крок 1 — без прогнозів: пари «сильна — слабка» й обидві гравчині -> research.csv
@@ -126,7 +127,9 @@ def _command(sub, name, fn, **kw):
 def _add_auto(sub):
     p = _command(sub, "auto", auto_cmd, help="сам тягне результати й розклад і дає прогнози на Under")
     p.add_argument("--days", nargs="+", default=["today", "tomorrow"])
-    p.add_argument("--results-days", nargs="+", default=["yesterday", "today"], dest="results_days")
+    p.add_argument("--results-days", nargs="+", default=None, dest="results_days",
+                   help="дні результатів (yesterday today last7days або дати); без нього — вчора й сьогодні, а якщо імпорт пропустив "
+                        "день, то last7days")
     p.add_argument("--no-results", action="store_true", dest="no_results", help="не тягнути результати (дешевше, але база не оновиться)")
     p.add_argument("--no-cito", action="store_true", dest="no_cito", help="не брати результати з Cito API (за замовч. беруться, якщо є ключ .cito_key)")
     p.add_argument("--no-build", action="store_true", dest="no_build", help="не перебудовувати model.json після нових результатів")

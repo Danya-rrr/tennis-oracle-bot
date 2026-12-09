@@ -16,10 +16,11 @@ from collections import defaultdict
 
 from .. import calibration as cal
 from .. import pick as _pick
-from ..config import CORE_LINES, FULL_SHIFT_ID, HERE, MODEL_FILE
+from ..config import CORE_LINES, DEFAULT_TAX, FULL_SHIFT_ID, HERE, MODEL_FILE
 from ..core.match import _is_sel
-from ..core.state import _date_shift, _dord
+from ..core.state import _date_shift
 from ..data import load_matches
+from . import resmatch as _resmatch
 from ..util import _toks, atomic_write, journal_lock, journal_locked, same_player   # noqa: F401 (_toks, same_player — для старих викликів P.*)
 
 PRED_LOG = os.path.join(HERE, "predictions.csv")
@@ -165,10 +166,26 @@ def _pick_cells(ev: dict) -> dict[str, str]:
             "alt_fav": alt["fav"] if alt else ""}
 
 
+def _started(old: dict, md: str, now: datetime.datetime) -> bool:
+    """Начался ли матч уже записанной строки — по её дню и времени из колонки start ('Ср 25.11 11:30', местное время).
+    Нужен, когда у нового расчёта времени старта нет (m['ts'] is None): без этого он перезаписал бы прогноз, записанный до
+    старта, расчётом после него. Время неизвестно — по дню: прошедший день = начался; сегодня без времени = нет."""
+    if md < now.date().isoformat():
+        return True
+    w = str(old.get("start") or "").split()
+    try:
+        hh, mm = (int(x) for x in w[-1].split(":"))
+        day = datetime.date.fromisoformat(md)
+        return datetime.datetime.combine(day, datetime.time(hh, mm)) <= now
+    except (IndexError, ValueError):
+        return False
+
+
 @journal_locked("PRED_LOG")
 def record(evs, now=None):
     """Дописывает или обновляет прогнозы. Прогноз фиксируется до старта: начавшийся матч (по времени расписания) не записывается
-    и не обновляется; строка с результатом тоже не меняется. -> (новых, обновлённых)."""
+    и не обновляется; строка с результатом тоже не меняется. Если у нового расчёта времени старта нет, начавшимся считается
+    матч, время которого прошло по уже записанной строке (_started). -> (новых, обновлённых)."""
     rows, gone = merge_dups(read())
     pos = {_key(r["match_day"], r["p1"], r["p2"]): i for i, r in enumerate(rows)}
     now = now or datetime.datetime.now()
@@ -193,11 +210,13 @@ def record(evs, now=None):
         for L, p, pl, _need in ev["lines"]:
             if p is not None and L in CORE_LINES:
                 r[f"m{L:g}"], r[f"u{L:g}"] = f"{p:.3f}", f"{cal.under(p):.3f}"
-                k = cal.need(p, pl, ev.get("tax", 0.12)) if pl is not None else None
+                k = cal.need(p, pl, ev.get("tax", DEFAULT_TAX)) if pl is not None else None
                 r[f"k{L:g}"] = f"{k:.2f}" if k else ""
         if i is not None:
             old = rows[i]
             if (old.get("total_games") or "").strip():
+                continue
+            if m.get("ts") is None and _started(old, md, now):      # время старта нового расчёта неизвестно, а у строки оно прошло
                 continue
             r["first_ts"] = old.get("first_ts") or ts
             for k, v in old.items():                # колонки не из COLS (другая версия бота) остаются в строке
@@ -233,24 +252,15 @@ def fill_results(rows=None, today=None):
             for t in _toks(m["w"])[0] | _toks(m["l"])[0]:
                 res[t].append(m)
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    # Пары (строка, матч базы) в пределах 3 дней, ближайшие первыми. Матч базы достаётся одной строке: перенесённый матч
-    # (строка D и строка D+1 той же пары) иначе получил бы один результат дважды и дважды попал бы в разбор (T-013).
-    pairs = []
-    for i, r in enumerate(need):
-        d0 = _dord(int(r["match_day"].replace("-", "")))
-        cand = {id(m): m for t in _toks(r["p1"])[0] | _toks(r["p2"])[0] for m in res.get(t, ())}.values()
-        for m in cand:
-            dist = abs(_dord(m["date"]) - d0)
-            if dist <= 3 and ((same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"]))
-                              or (same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"]))):
-                pairs.append((dist, m["w"] not in (r["p1"], r["p2"]), i, id(m), m))
-    pairs.sort(key=lambda x: x[:4])
-    filled, used_r, used_m = 0, set(), set()
-    for _dist, _inexact, i, mid, m in pairs:
-        if i in used_r or mid in used_m:
-            continue
-        used_r.add(i)
-        used_m.add(mid)
+    # Сопоставление — общее с pos-result --auto и core-review (resmatch.assign): ближайший по дате матч в пределах 3 дней,
+    # матч базы достаётся одной строке: перенесённый матч (строка D и строка D+1 той же пары) иначе получил бы один результат
+    # дважды и дважды попал бы в разбор (T-013).
+    def cands(r):
+        found = {id(m): m for t in _toks(r["p1"])[0] | _toks(r["p2"])[0] for m in res.get(t, ())}.values()
+        return [m for m in found if (same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"]))
+                or (same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"]))]
+    filled = 0
+    for i, m in _resmatch.assign(need, cands, today).items():
         r = need[i]
         if m["total"] is None or m["ret"]:
             r.update(total_games="RET", fav_won="", result="не доиграно")
@@ -294,7 +304,7 @@ def fill_close(rows):
                     or (same_player(o["p1"], r["p2"]) and same_player(o["p2"], r["p1"]))):
                 continue
             try:
-                L, k = float(o["line"]), float(o.get("close_under") or o.get("open_under") or 0)
+                L, k = float(o["line"]), float(o.get("close_under") or 0)
             except ValueError:
                 continue
             if L in CORE_LINES and k > 1:

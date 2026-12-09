@@ -22,7 +22,7 @@ from .journals.core_log import core_log
 from .journals import predictions as _pred
 from . import calibration as _cal
 from .journals.positions import DAY_CAP_PCT
-from .util import LockTimeout, _fnum, _item_when, _surf_norm, _tokset, _truthy, load_items
+from .util import _fnum, _item_when, _surf_norm, _tokset, _truthy, load_items, redact
 from . import books as _books
 
 
@@ -145,8 +145,11 @@ def card_cmd(a):
                               a.min_share, a.min_score, {"t": a.tournament or "", "src": q["book"]}, manual)) for q in quotes]
         print(_books.render(_books.compare(per)))
     if not a.no_log:
-        core_log([ev])
-        print(f"\nЗаписано в журнал {os.path.basename(CORE_LOG)}. Після матчів: {_me()} core-review")
+        try:
+            core_log([ev])
+            print(f"\nЗаписано в журнал {os.path.basename(CORE_LOG)}. Після матчів: {_me()} core-review")
+        except OSError as e:                              # файл відкритий в Excel: картка вже надрукована
+            print(f"\n⚠ {os.path.basename(CORE_LOG)} не записано: {redact(e)}. Закрий файл і повтори card.")
     print("Нагадування: частоти взято з минулих матчів. Травм, погоди й мотивації модель не знає; очікуваний результат є оцінкою моделі, а не доведеною перевагою.")
 
 
@@ -229,12 +232,15 @@ def core_scan_cmd(a: argparse.Namespace) -> None:
     _print_day_cap(top, getattr(a, "bankroll", None))
     _print_cards(top, ctx["C"], getattr(a, "cards", 3))
     _print_rejected(weak, excluded, getattr(a, "min_score", CORE_MIN_SCORE), getattr(a, "show_unknown", 10))
-    if not getattr(a, "no_log", False) and scan.evs:
-        _write_journals(scan)
+    warns = _write_journals(scan) if not getattr(a, "no_log", False) and scan.evs else []
     print("Оцінка 0–100 показує відповідність гіпотезі, а не ймовірність. "
           "Ставка має сенс, лише коли кеф контори після податку вищий за чесний.")
     if getattr(a, "telegram", False):
-        ok, msg = tg_send_many(_tg_messages(scan.stats, top, len(weak), len(excluded), ctx, a.tax, today))
+        msgs = _tg_messages(scan.stats, top, len(weak), len(excluded), ctx, a.tax, today)
+        if warns:                                     # в первое сообщение, а не отдельным: чат не засоряется
+            msgs[0] += ("\n⚠ Журналы не записаны: " + "; ".join(warns) + ". Закрой файл и повтори запуск до начала матчей, "
+                        "чтобы прогноз попал в журнал.")
+        ok, msg = tg_send_many(msgs)
         print(("✔ " if ok else "✘ ") + msg)
 
 
@@ -499,22 +505,36 @@ def _print_rejected(weak: list[dict], excluded: list[dict], min_score: float, li
             print(f"  {e['meta']['when']} | {e['n1']} — {e['n2']} | " + "; ".join(_ftxt(fl) for fl in e["excl"]))
 
 
-def _write_journals(scan: Scan) -> None:
-    """core_log.csv, core_runs.csv і predictions.csv. Зайнятий журнал не зупиняє відбір."""
+def _write_journals(scan: Scan) -> list[str]:
+    """core_log.csv, core_runs.csv і predictions.csv. Збій запису (файл відкритий в Excel — PermissionError, зайняте
+    блокування — LockTimeout; обидва OSError) не зупиняє відбір: прогнози все одно мають дійти в Telegram. Журнали пишуться
+    незалежно один від одного; core_log дописується щоразу (знімок кожного запуску), predictions оновлюється за ключем
+    (день + пара), тож повтор запуску після збою нічого в predictions не дублює. -> попередження (рос.) для Telegram."""
+    warns: list[str] = []
+
+    def fail(path: str, e: OSError) -> None:
+        print(f"⚠ {os.path.basename(path)} не записано: {redact(e)}")
+        warns.append(f"{os.path.basename(path)} не записан ({type(e).__name__}; открыт в Excel?)")
     try:
         core_log(scan.evs)
-    # журнал довго тримає інша команда: прогнози все одно мають дійти в Telegram
-    except LockTimeout as e:
-        print(f"⚠ {os.path.basename(CORE_LOG)} не записано: {e}")
-    _append_run(scan.stats["усього"], scan.evs)
+    except OSError as e:                                  # журнал довго тримає інша команда або він відкритий в Excel
+        fail(CORE_LOG, e)
+    try:
+        _append_run(scan.stats["усього"], scan.evs)
+    except OSError as e:
+        fail(CORE_RUNS, e)
     try:
         n_new, n_upd = _pred.record(scan.evs)
-    except LockTimeout as e:
+    except OSError as e:
         n_new = n_upd = 0
-        print(f"⚠ {os.path.basename(_pred.PRED_LOG)} не записано: {e}")
+        fail(_pred.PRED_LOG, e)
+    if warns:                                             # сбой записи уже выведен выше: «записано N» тут было бы неправдой
+        print(f"\nЖурнали записані не повністю ({len(warns)}): див. попередження вище. Після матчів: {_me()} pred-review")
+        return warns
     print(f"\nУ журнал {os.path.basename(CORE_LOG)} записано {len(scan.evs)} матчів "
           "(відібрані й відхилені); прогнози в "
           f"{os.path.basename(_pred.PRED_LOG)}: нових {n_new}, оновлено {n_upd}. Після матчів: {_me()} pred-review")
+    return warns
 
 
 def _append_run(found: int, evs: list[dict]) -> None:

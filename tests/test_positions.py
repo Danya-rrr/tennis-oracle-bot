@@ -281,6 +281,61 @@ class PositionsEndToEnd(ModelCase):
         self.assertEqual((r1["outcome"], r2["outcome"], r3["outcome"]), ("W", "W", "W"))       # <15.5; 9>8.5; 6-0 з боку фаворитки
         self.assertIn("Розраховано з бази: 3", out)
 
+    def _base_match(self, day, w, l, score="6-0 6-3"):
+        """Матч в базе (файл с уникальным именем, убирается после теста: каталог общий на класс)."""
+        stamp = day.replace("-", "")
+        path = self.path("data", f"wta_matches_fs_{stamp}_{w[:3]}{l[:3]}{len(os.listdir(self.path('data')))}.csv")
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            wr = csv.DictWriter(f, COLS)
+            wr.writeheader()
+            wr.writerow({"tourney_id": "x", "tourney_name": "W15 X", "surface": "Hard", "tourney_level": "S", "tourney_date": stamp,
+                         "winner_name": w, "loser_name": l, "score": score, "best_of": 3, "round": "R32"})
+        self.addCleanup(os.remove, path)
+
+    def test_pos_result_auto_does_not_take_rematch_a_week_later(self):
+        """Аудит 09.12.2026: окно было ±7 дней и бралась первая встреча пары; рематч через неделю закрывал чужую позицию."""
+        self.pos()                                                   # u15.5 на DAY (2026-11-14)
+        self._base_match("2026-11-21", FAV_B, FAV_A)
+        code, out, _ = run_cli("pos-result", "--auto")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.rows()[0]["outcome"], "")
+        self.assertIn("Розраховано з бази: 0", out)
+
+    def test_pos_result_auto_takes_nearest_match_not_the_first(self):
+        self.pos()
+        self._base_match("2026-11-17", FAV_B, FAV_A, "6-4 6-4")      # на 3 дні пізніше
+        self._base_match("2026-11-14", FAV_B, FAV_A, "6-0 6-3")      # у день позиції
+        run_cli("pos-result", "--auto")
+        r, = self.rows()
+        self.assertEqual((r["total_games"], r["outcome"]), ("15", "W"))
+
+    def test_pos_result_auto_skips_today_and_future_positions(self):
+        today = datetime.date.today()
+        for d in (today, today + datetime.timedelta(days=2)):
+            run_cli("pos", FAV_A, FAV_B, "--market", "u15.5", "--odds", "2.11", "--stake", "10", "--date", d.isoformat())
+        self._base_match((today - datetime.timedelta(days=1)).isoformat(), FAV_B, FAV_A)     # вчерашняя встреча пары
+        code, out, _ = run_cli("pos-result", "--auto")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r["outcome"] for r in self.rows()], ["", ""])
+        self.assertIn("Розраховано з бази: 0", out)
+
+    def test_pos_result_auto_two_positions_on_one_pair_share_one_match(self):
+        self.pos()
+        self.pos(market="h8.5", odds="1.9", stake="50")
+        self._base_match("2026-11-14", FAV_B, FAV_A, "6-0 6-3")
+        self._base_match("2026-11-16", FAV_B, FAV_A, "6-4 6-4")      # рематч через два дня не должен ни занять, ни отнять результат
+        code, out, _ = run_cli("pos-result", "--auto")
+        r1, r2 = self.rows()
+        self.assertEqual((r1["outcome"], r2["outcome"]), ("W", "W"), out)
+        self.assertEqual((r1["total_games"], r2["total_games"]), ("15", "15"))
+        self.assertIn("Розраховано з бази: 2", out)
+
+    def test_pos_result_auto_never_rewrites_settled_position(self):
+        self.pos("--result", "L")
+        self._base_match("2026-11-14", FAV_B, FAV_A)
+        run_cli("pos-result", "--auto")
+        self.assertEqual(self.rows()[0]["outcome"], "L")
+
     def test_pos_result_auto_retirement_left_open(self):
         self.pos()
         extra = self.path("data", "wta_matches_fs_20261114.csv")

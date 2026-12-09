@@ -23,6 +23,18 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(B.QuoteError):
             B.parse_quotes(["superbet 16.5=1.9", "sb 17.5=2.0"])            # одна контора двічі
 
+    def test_leading_minus_is_handicap_like_in_positions(self):
+        """Аудит 09.12.2026: «betclic -8.5=1.90» читалось как тотал «меньше 8.5». Теперь, как positions._parse_market, это фора."""
+        from itfbot.journals.positions import _parse_market
+        for tok, kind, line in (("-8.5", "H", 8.5), ("−9.5", "H", 9.5), ("h-8.5", "H", 8.5), ("h8.5", "H", 8.5),
+                                ("u16.5", "U", 16.5), ("<15.5", "U", 15.5), ("16,5", "U", 16.5)):
+            self.assertEqual(B.parse_quote(f"betclic {tok}=1.90")["quoted"], [(kind, line, 1.9)], tok)
+        for tok in ("-8.5", "h8.5"):
+            self.assertEqual(B.parse_quote(f"sb {tok}=1.9")["quoted"][0][:2], _parse_market(tok))    # то же, что у pos
+        for bad in ("+8.5", "u-8.5", "<-8.5", "h+8.5", "h", "-", "0", "h0"):
+            with self.assertRaises(B.QuoteError, msg=bad):
+                B.parse_quote(f"betclic {bad}=1.9")
+
     def test_compare_picks_best_after_tax_and_labels_every_offer(self):
         def ev(odds, ok=True):
             return {"bets": [{"kind": "U", "key": 16.5, "odds": odds, "e": 0.1, "el": 0.01, "ok": ok, "p": 0.7}], "best": None}

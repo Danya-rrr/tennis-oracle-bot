@@ -7,6 +7,7 @@ from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord, _me
 from ..data import load_matches, result_index
 from ..model import merged_names
+from . import resmatch as _resmatch
 from .positions import _read_pos, _with_extra_cols
 from ..util import atomic_write, journal_locked
 
@@ -163,25 +164,23 @@ def core_review_cmd(a):
     if need:
         dmin = min(r["match_day"] for r in need).replace("-", "")
         res = result_index(load_matches(), _date_shift(int(dmin), -8), merged_names())
+        found = _resmatch.assign(need, lambda r: res.get(frozenset((r["p1"], r["p2"])), []))   # матч бази — одній парі й дню
         filled = 0
-        for r in need:
-            d0 = _dord(int(r["match_day"].replace("-", "")))
-            for m in res.get(frozenset((r["p1"], r["p2"])), []):
-                if abs(_dord(m["date"]) - d0) <= 7:
-                    if m["total"] is None or m["ret"]:
-                        r["total_games"], r["result"] = "RET", "не дограно"
-                    else:
-                        fav_w = m["w"] == r["fav"]
-                        r["total_games"] = str(m["total"])
-                        if m["gw"] is not None:
-                            r["fav_margin"] = str(m["gw"] - m["gl"] if fav_w else m["gl"] - m["gw"])
-                        if m["sets"]:
-                            x, y = m["sets"][0]
-                            r["set1"] = f"{x}-{y}" if fav_w else f"{y}-{x}"
-                        r["result"] = ("фаворитка виграла " if fav_w else "фаворитка програла ") + \
-                            (" ".join(f"{x}-{y}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
-                    filled += 1
-                    break
+        for i, m in found.items():
+            r = need[i]
+            if m["total"] is None or m["ret"]:
+                r["total_games"], r["result"] = "RET", "не дограно"
+            else:
+                fav_w = m["w"] == r["fav"]
+                r["total_games"] = str(m["total"])
+                if m["gw"] is not None:
+                    r["fav_margin"] = str(m["gw"] - m["gl"] if fav_w else m["gl"] - m["gw"])
+                if m["sets"]:
+                    x, y = m["sets"][0]
+                    r["set1"] = f"{x}-{y}" if fav_w else f"{y}-{x}"
+                r["result"] = ("фаворитка виграла " if fav_w else "фаворитка програла ") + (
+                    " ".join(f"{x}-{y}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
+            filled += 1
         if filled:
             _write_core_log(rows, "w")
         print(f"Результатів знайдено в базі й дописано: {filled}. Без результату лишилось: {len(need) - filled} "

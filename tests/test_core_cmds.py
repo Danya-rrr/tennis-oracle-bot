@@ -344,6 +344,28 @@ class CoreReview(CoreBase):
         self.assertEqual(len(self.log()), 1)
         self.assertEqual(self.log()[0]["total_games"], "15")
 
+    def _base_match(self, day, w, l, score="6-1 6-2"):
+        stamp = day.replace("-", "")
+        path = self.path("data", f"wta_matches_fs_{stamp}.csv")
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            wr = csv.DictWriter(f, COLS)
+            wr.writeheader()
+            wr.writerow({"tourney_id": "x", "tourney_name": "W15 X", "surface": "Hard", "tourney_level": "S", "tourney_date": stamp,
+                         "winner_name": w, "loser_name": l, "score": score, "best_of": 3, "round": "R32"})
+        self.addCleanup(os.remove, path)
+
+    def test_rematch_a_week_later_is_not_taken_as_the_result(self):
+        """Аудит 09.12.2026: окно ±7 дней брало первую встречу пары; теперь узкое окно и ближайший по дате матч."""
+        run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")
+        self._base_match("2026-11-21", FAV_B, FAV_A)
+        code, out, _ = run_cli("core-review")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.log()[0]["total_games"], "")
+        self.assertIn("дописано: 0", out)
+        self._base_match("2026-11-15", FAV_B, FAV_A, "6-4 6-4")        # встреча на следующий день ближе недельной
+        run_cli("core-review")
+        self.assertEqual(self.log()[0]["total_games"], "20")
+
     def test_retirement_marked(self):
         run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")
         with open(self.path("data", "wta_matches_fs_20261114.csv"), "w", newline="", encoding="utf-8") as f:

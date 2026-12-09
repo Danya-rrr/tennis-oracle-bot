@@ -7,9 +7,10 @@ from ..config import DAY_CAP_PCT, DEFAULT_TAX, HERE, MAX_STAKE_PCT, WIN_TAX_FROM
 from ..core.distributions import _mkt_name
 from ..core.match import _conf_txt, _core_ctx_or_exit, _core_index, _is_sel, core_match, core_resolve_any
 from ..core.scoring import _ftxt
-from ..core.state import _date_shift, _dord, _me
+from ..core.state import _date_shift, _me
 from ..data import load_matches, result_index
 from ..model import merged_names
+from . import resmatch as _resmatch
 from ..util import _ll, _surf_norm, atomic_write, journal_locked
 
 
@@ -191,6 +192,34 @@ def pos_cmd(a):
         print(f"   Після матчу: {_me()} pos-result {nid} --total <геймів> --margin <різниця геймів фаворитки> --set1 6-1   (або --auto, якщо результат уже в базі)")
 
 
+def _auto_settle(need: list[dict]) -> int:
+    """Розрахунок відкритих позицій із бази. Матч шукає resmatch.assign (ближчий за датою у вікні ±3 дні, один матч на одну
+    пару й день; позиції на сьогоднішні й майбутні матчі не розраховуються: результат у базі міг би належати іншому матчу
+    тієї ж пари). Усі позиції одного матчу (різні ринки) беруть той самий результат. -> скільки розраховано."""
+    dmin = min(r["match_day"] for r in need).replace("-", "")
+    res = result_index(load_matches(), _date_shift(int(dmin), -8), merged_names())
+    found = _resmatch.assign(need, lambda r: res.get(frozenset((r["p1"], r["p2"])), []), include_today=False)
+    done = 0
+    for i, m in sorted(found.items()):
+        r = need[i]
+        if m["total"] is None or m["ret"]:
+            print(f"   #{r['id']}: матч не дограно. Розрахуй вручну за правилами букмекера: pos-result {r['id']} --void | --won | --lost")
+            continue
+        fav_w = m["w"] == r["fav"]
+        r["total_games"] = str(m["total"])
+        if m["gw"] is not None:
+            r["fav_margin"] = str(m["gw"] - m["gl"] if fav_w else m["gl"] - m["gw"])
+        if m["sets"]:
+            x, y = m["sets"][0]
+            r["set1"] = f"{x}-{y}" if fav_w else f"{y}-{x}"
+        won = _pos_won(r["kind"], r["key"], m["total"], r["fav_margin"] or None, r["set1"])
+        if won is not None:
+            _pos_settle(r, won)
+            done += 1
+            print(f"   #{r['id']}: {r['p1']} — {r['p2']} | {_pos_name(r)} → {r['outcome']} ({float(r['profit']):+.2f} zł), геймів {m['total']}")
+    return done
+
+
 @journal_locked("POS_FILE")
 def pos_result_cmd(a):
     rows = _read_pos()
@@ -201,30 +230,7 @@ def pos_result_cmd(a):
         if not need:
             print("Відкритих позицій з відомою датою немає.")
             return
-        dmin = min(r["match_day"] for r in need).replace("-", "")
-        res = result_index(load_matches(), _date_shift(int(dmin), -8), merged_names())
-        done = 0
-        for r in need:
-            d0 = _dord(int(r["match_day"].replace("-", "")))
-            for m in res.get(frozenset((r["p1"], r["p2"])), []):
-                if abs(_dord(m["date"]) - d0) > 7:
-                    continue
-                if m["total"] is None or m["ret"]:
-                    print(f"   #{r['id']}: матч не дограно. Розрахуй вручну за правилами букмекера: pos-result {r['id']} --void | --won | --lost")
-                    break
-                fav_w = m["w"] == r["fav"]
-                r["total_games"] = str(m["total"])
-                if m["gw"] is not None:
-                    r["fav_margin"] = str(m["gw"] - m["gl"] if fav_w else m["gl"] - m["gw"])
-                if m["sets"]:
-                    x, y = m["sets"][0]
-                    r["set1"] = f"{x}-{y}" if fav_w else f"{y}-{x}"
-                won = _pos_won(r["kind"], r["key"], m["total"], r["fav_margin"] or None, r["set1"])
-                if won is not None:
-                    _pos_settle(r, won)
-                    done += 1
-                    print(f"   #{r['id']}: {r['p1']} — {r['p2']} | {_pos_name(r)} → {r['outcome']} ({float(r['profit']):+.2f} zł), геймів {m['total']}")
-                break
+        done = _auto_settle(need)
         _write_pos(rows)
         print(f"Розраховано з бази: {done}. Лишилось відкритих: {sum(1 for r in rows if not r['outcome'])} (результати потрапляють у базу через auto або import-flashscore).")
         return
