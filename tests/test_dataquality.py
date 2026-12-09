@@ -222,25 +222,36 @@ class AnalyzeIntegration(ModelCase):
                 self.assertEqual(a["markets"][0][k], none["markets"][0][k], k)
             self.assertEqual(a["data_quality"]["status"], st)
 
+    @staticmethod
+    def open_gates():
+        """Достовірність тестової пари «недостатня» і сама закрила б ставку; тут вона «висока», щоб статус даних був
+        єдиним, що вирішує (з 09.12.2026 ставкою стає лише «менше» .5 з поправкою — тому 16.5/17.5, а не 18.5)."""
+        from unittest import mock
+        return mock.patch("itfbot.analysis.reliability", return_value=("висока", []))
+
     def test_insufficient_never_becomes_a_bet_and_records_reason(self):
-        ev = self.ev([("U", 18.5, 9.0), ("U", 17.5, 9.0)])
-        base = analyze_match(ev, odds_age_s=60, level=25)
-        a = analyze_match(ev, odds_age_s=60, level=25, dq=self.fake(DQ.INSUFFICIENT))
+        ev = self.ev([("U", 16.5, 9.0), ("U", 17.5, 9.0)])
+        with self.open_gates():
+            base = analyze_match(ev, odds_age_s=60, level=25)
+            a = analyze_match(ev, odds_age_s=60, level=25, dq=self.fake(DQ.INSUFFICIENT))
         self.assertEqual(a["decision"], "NO_BET")
         self.assertIsNone(a["stake"])
         self.assertTrue(all(x["decision"] == "NO_BET" for x in a["markets"]))
         self.assertTrue(any("INSUFFICIENT_DATA" in g and "тест-причина" in g for g in a["match_level_reasons"]))
         self.assertIn("ДАНІ: INSUFFICIENT_DATA", render(a))
-        self.assertEqual(base["decision"] in ("BET", "NO_BET"), True)
+        self.assertEqual(base["decision"], "BET")                    # без статусу ця ж ставка проходить
 
     def test_caution_does_not_block_by_default_but_strict_does(self):
-        ev = self.ev([("U", 18.5, 9.0)])
-        none = analyze_match(ev, odds_age_s=60, level=25)
-        a = analyze_match(ev, odds_age_s=60, level=25, dq=self.fake(DQ.CAUTION))
-        self.assertEqual(a["decision"], none["decision"])
+        ev = self.ev([("U", 16.5, 9.0)])
+        with self.open_gates():
+            none = analyze_match(ev, odds_age_s=60, level=25)
+            a = analyze_match(ev, odds_age_s=60, level=25, dq=self.fake(DQ.CAUTION))
+            s = analyze_match(ev, odds_age_s=60, level=25, dq=self.fake(DQ.CAUTION), dq_strict=True)
+        self.assertEqual(none["decision"], "BET")
+        self.assertEqual(a["decision"], "BET")                       # CAUTION лише позначається
         self.assertIn("невизначеність", render(a))
-        s = analyze_match(ev, odds_age_s=60, level=25, dq=self.fake(DQ.CAUTION), dq_strict=True)
         self.assertEqual(s["decision"], "NO_BET")
+        self.assertTrue(any("--dq-strict" in g for g in s["match_level_reasons"]))
 
     def test_old_model_without_dq_block_is_marked_unassessed_not_eligible(self):
         u = DQ.unassessed()

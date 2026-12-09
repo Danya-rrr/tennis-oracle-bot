@@ -7,6 +7,8 @@ import helpers
 from helpers import FAV_A, FAV_B, make_rows, write_db
 from test_leakage import spoil_from, weekly_rows
 
+from itfbot import calibration
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 import calib_fit             # noqa: E402
@@ -34,24 +36,32 @@ class OddsBacktestTests(helpers.TmpCase):
                 "open_under": op, "close_under": cl}
 
     def test_bets_settled_with_book_tax_and_best_of_books(self):
-        self.write([self.row("m1", "2025-08-01T10:00", 12, "Superbet.pl", "18.5", "3.0", "2.9"),
-                    self.row("m1", "2025-08-01T10:00", 12, "Betclic.pl", "18.5", "3.2", "3.1"),
-                    self.row("m2", "2025-08-02T10:00", 22, "Superbet.pl", "18.5", "3.0", "2.9"),
-                    self.row("m0", "2025-01-01T10:00", 12, "Superbet.pl", "18.5", "3.0", "2.9"),      # до першої відсічки
-                    self.row("mx", "2025-08-03T10:00", 12, "STS.pl", "18.5", "9.0", "9.0")])        # не контора власника
+        # 18.5 ставкою не стає (рішення власника 26.11 і 09.12.2026): лінія з поправкою, поріг — calibration.need
+        (p1, pl1), (p2, pl2) = self.line_probability("16.5"), self.line_probability("16.5", "2025-08-02T10:00")
+        k = round(1.02 * max(calibration.need(p1, pl1, 0.12), calibration.need(p2, pl2, 0.12)), 2)
+        cl, op_, bc = str(k), str(round(k + 0.1, 2)), str(round(k + 0.2, 2))
+        self.write([self.row("m1", "2025-08-01T10:00", 12, "Superbet.pl", "16.5", op_, cl),
+                    self.row("m1", "2025-08-01T10:00", 12, "Betclic.pl", "16.5", bc, bc),
+                    self.row("m2", "2025-08-02T10:00", 22, "Superbet.pl", "16.5", op_, cl),
+                    self.row("m0", "2025-01-01T10:00", 12, "Superbet.pl", "16.5", op_, cl),      # до першої відсічки
+                    self.row("mx", "2025-08-03T10:00", 12, "STS.pl", "16.5", "9.0", "9.0")])   # не контора власника
         with contextlib.redirect_stdout(io.StringIO()):
             res = OB.run(self.csv, ["2025-06-01"])
         self.assertEqual(res["matches"], 3)                                 # STS відкинуто
         self.assertEqual(res["skipped"]["before_first_cut"], 1)
         sb = res["bets"]["superbet.pl|close|core"]
-        self.assertEqual(len(sb), 2, res["stats"])                          # обидва матчі пройшли правило за кефа 2.9
+        self.assertEqual(len(sb), 2, res["stats"])                          # обидва матчі пройшли правило за кефа k
         by = {b["match"]: b for b in sb}
-        self.assertAlmostEqual(by["m1"]["profit"], 2.9 * 0.88 - 1.0)        # 12 < 18.5 — виграш після податку
-        self.assertEqual(by["m2"]["profit"], -1.0)                          # 22 > 18.5 — програш
+        self.assertAlmostEqual(by["m1"]["profit"], k * 0.88 - 1.0)          # 12 < 16.5 — виграш після податку
+        self.assertEqual(by["m2"]["profit"], -1.0)                          # 22 > 16.5 — програш
+        # «обіцяно» — P рішення, тобто з поправкою calibration, а не сира P моделі
+        self.assertAlmostEqual(by["m1"]["p"], calibration.under(p1))
+        self.assertAlmostEqual(by["m1"]["pl"], calibration.under(pl1))
         best = {b["match"]: b for b in res["bets"]["best|close|core"]}
-        self.assertEqual(best["m1"]["book"], "betclic.pl")                 # 3.1 > 2.9 за однакового податку
+        self.assertEqual(best["m1"]["book"], "betclic.pl")                 # k + 0.2 > k за однакового податку
+        self.assertAlmostEqual(best["m1"]["profit"], (k + 0.2) * 0.88 - 1.0)
         op = {b["match"]: b for b in res["bets"]["superbet.pl|open|core"]}
-        self.assertAlmostEqual(op["m1"]["clv"], 3.0 / 2.9 - 1.0)
+        self.assertAlmostEqual(op["m1"]["clv"], (k + 0.1) / k - 1.0)
         s = res["scenarios"]["superbet.pl|close|core"]
         self.assertEqual((s["bets"], s["wins"]), (2, 1))
         self.assertIn("найкраща з трьох", OB.render(res))
@@ -88,15 +98,25 @@ class OddsBacktestTests(helpers.TmpCase):
         res3, dump3 = self.run_dump(spoil_from(base, "20240318"), [first, second])
         self.assertNotEqual(self.of_cut(res3, dump3, first)[0], early[0])
 
-    def line_probability(self, line):
-        self.write([self.row("p", "2025-08-01T10:00", 12, "Superbet.pl", line, "2.9", "2.9")])
-        _res, dump = self.run_dump(make_rows(), ["2025-06-01"])
-        return dump[0]["p"], dump[0]["pl"]
+    def line_probability(self, line, start="2025-08-01T10:00"):
+        """Сирі P і песимістична P матчу FAV_B – FAV_A на лінії line (дамп; без округлення — як у core_match)."""
+        self.write([self.row("p", start, 12, "Superbet.pl", line, "2.9", "2.9")])
+        real, got = OB.core_match, []
+
+        def spy(*args, **kw):
+            ev = real(*args, **kw)
+            got.append((ev["mk"]["pu"][float(line)], min(ev["ml"]["pu"][float(line)], ev["mk"]["pu"][float(line)])))
+            return ev
+
+        with mock.patch.object(OB, "core_match", spy):
+            _res, dump = self.run_dump(make_rows(), ["2025-06-01"])
+        self.assertEqual((dump[0]["p"], dump[0]["pl"]), (round(got[0][0], 5), round(got[0][1], 5)))
+        return got[0]
 
     def best_with_zero_tax_betclic(self, first_book, second_book, odds):
-        """Лінія 17.5 з безнадійним кефом у first_book і 18.5 з кефом odds у second_book; податок Betclic = 0."""
-        self.write([self.row("m", "2025-08-01T10:00", 12, first_book, "17.5", "1.01", "1.01"),
-                    self.row("m", "2025-08-01T10:00", 12, second_book, "18.5", odds, odds)])
+        """Лінія 16.5 з безнадійним кефом у first_book і 17.5 з кефом odds у second_book; податок Betclic = 0."""
+        self.write([self.row("m", "2025-08-01T10:00", 12, first_book, "16.5", "1.01", "1.01"),
+                    self.row("m", "2025-08-01T10:00", 12, second_book, "17.5", odds, odds)])
         calls, real = [], OB.core_match
 
         def spy(*args, **kw):
@@ -110,12 +130,12 @@ class OddsBacktestTests(helpers.TmpCase):
         return res, calls
 
     def test_best_scenario_uses_tax_of_each_lines_book(self):
-        p, pl = self.line_probability("18.5")
-        k = round(1.01 * max(1.1 / p, 1.0 / pl), 3)                   # проходить правило без податку, але не з податком 12 %
-        self.assertLess(p * k * 0.88 - 1.0, 0.10)
+        p, pl = self.line_probability("17.5")
+        k = round(1.01 * calibration.need(p, pl, 0.0), 3)            # проходить правило без податку, але не з податком 12 %
+        self.assertLess(k, calibration.need(p, pl, 0.12))
         res, calls = self.best_with_zero_tax_betclic("Superbet.pl", "Betclic.pl", str(k))
         bets = res["bets"]["best|close|core"]
-        self.assertEqual([(b["line"], b["book"]) for b in bets], [(18.5, "betclic.pl")], res["stats"])
+        self.assertEqual([(b["line"], b["book"]) for b in bets], [(17.5, "betclic.pl")], res["stats"])
         self.assertAlmostEqual(bets[0]["profit"], k - 1.0)
         for odds, tax in calls:                                       # кожен виклик: лише лінії контор з переданим податком
             self.assertEqual(len(odds), 1)

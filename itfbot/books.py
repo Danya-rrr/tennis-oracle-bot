@@ -93,32 +93,37 @@ def parse_quotes(texts):
 def compare(per_book):
     """per_book: [(quote, ev)] — ev з core_match для кефів цієї контори. -> {rows: [...], best_bet: {book, name, ev} | None}.
     Рядок на кожну лінію: пропозиції всіх контор (кеф, кеф після податку, очікуваний результат, чи проходить правило) і найкраща
-    за кефом після податку (за рівності — порядок контор у config.USER_BOOKS)."""
+    за кефом після податку (за рівності — порядок контор у config.USER_BOOKS). Очікуваний результат і правило — як у
+    core_match: на «менше» .5 з поправкою — за P з поправкою calibration; ринок без поправки ставкою не стає, причина —
+    cal_why рядка (рішення власника 09.12.2026)."""
     order = list(USER_BOOKS)
     lines = {}
     for q, ev in per_book:
         for b in ev["bets"]:
             lines.setdefault((b["kind"], b["key"]), []).append(
                 {"book": q["book"], "name": q["name"], "odds": b["odds"], "tax": q["tax"], "eff": b["odds"] * (1.0 - q["tax"]),
-                 "e": b["e"], "el": b["el"], "ok": b["ok"], "p": b["p"]})
+                 "e": b["e"], "el": b["el"], "ok": b["ok"], "p": b["p"], "cal_why": b.get("cal_why") or ""})
     rows = []
     for (kind, key), offers in sorted(lines.items(), key=lambda x: (x[0][0] != "U", x[0][1])):
         offers.sort(key=lambda o: (-o["eff"], order.index(o["book"])))
-        rows.append({"kind": kind, "key": key, "market": _mkt_name(kind, key), "offers": offers, "best": offers[0]["book"]})
+        rows.append({"kind": kind, "key": key, "market": _mkt_name(kind, key), "offers": offers,
+                     "best": offers[0]["book"], "cal_why": offers[0]["cal_why"]})
     cand = [(q, ev) for q, ev in per_book if ev.get("best")]
     best = max(cand, key=lambda x: x[1]["best"]["q"]) if cand else None
     return {"rows": rows, "best_bet": {"book": best[0]["book"], "name": best[0]["name"], "ev": best[1]} if best else None}
 
 
 def render(cmp):
-    out = ["\nПОРІВНЯННЯ КОНТОР (та сама модель; різниця лише в кефі після податку):"]
+    out = ["\nПОРІВНЯННЯ КОНТОР (та сама модель; різниця лише в кефі після податку; "
+           "очікуваний результат на «менше» .5 — з поправкою calibration):"]
     for r in cmp["rows"]:
         parts = []
         for i, o in enumerate(r["offers"]):
             mark = "✔" if o["ok"] else "✘"
             parts.append(f"{'★ ' if i == 0 else ''}{o['name']} @{o['odds']:.2f} (після податку {o['tax']:.0%}: {o['eff']:.2f}; "
                          f"{100 * o['e']:+.0f}%, песим. {100 * o['el']:+.0f}% {mark})")
-        out.append(f"   {r['market']}: " + " | ".join(parts))
+        why = f"  ✘ ставкою не стає: {r['cal_why']}" if r.get("cal_why") else ""
+        out.append(f"   {r['market']}: " + " | ".join(parts) + why)
     bb = cmp["best_bet"]
     if bb:
         b, ev = bb["ev"]["best"], bb["ev"]

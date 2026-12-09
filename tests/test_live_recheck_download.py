@@ -32,10 +32,12 @@ class Recheck(ModelCase):
         oddspapi._op_watch_save([w], {})
         return w
 
-    def handler(self, under=1.8):
+    def handler(self, under=1.8, line="16.5"):
+        # «менше 16.5»: з 09.12.2026 ставкою стає лише лінія .5 з поправкою calibration (13.5–17.5, рішення власника);
+        # для цієї пари поріг «від» за P з поправкою ≈ 1.77, тож @3.20 правило проходить, а @1.20 — ні
         def h(url, *a):
             if "/markets" in url:
-                return [{"marketId": 500, "marketName": "Total Games", "period": "result", "handicap": "18.5",
+                return [{"marketId": 500, "marketName": "Total Games", "period": "result", "handicap": line,
                          "outcomes": [{"outcomeId": 10, "outcomeName": "Over"}, {"outcomeId": 11, "outcomeName": "Under"}]},
                         {"marketId": 121, "marketName": "Winner", "period": "result", "outcomes": [{"outcomeId": 1, "outcomeName": "1"}, {"outcomeId": 2, "outcomeName": "2"}]}]
             if "/odds" in url:
@@ -62,7 +64,7 @@ class Recheck(ModelCase):
         self.assertIn("Немає кандидатів", out)
 
     def test_recheck_finds_bet_marks_checked_and_notifies(self):
-        self.watch(lines={"18.5": 2.0})                       # попередній кеф тієї самої лінії: має бути видно рух
+        self.watch(lines={"16.5": 2.0})                       # попередній кеф тієї самої лінії: має бути видно рух
         open(self.path(".telegram_token"), "w").write("1:T")
         open(self.path(".telegram_chat"), "w").write("5")
         calls = []
@@ -76,17 +78,36 @@ class Recheck(ModelCase):
             code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
         self.assertEqual(code, 0, err)
         self.assertIn("✔ СТАВКА", out)
-        self.assertIn("менше 18.5 @3.20", out)
+        self.assertIn("менше 16.5 @3.20", out)
+        self.assertIn("очікуваний результат (з поправкою)", out)
         self.assertEqual(len(calls), 1)
         w = _op_watch_load()["F1"]
         self.assertTrue(w["best"])
         self.assertTrue(w["rechecked"])
-        self.assertEqual(w["lines"], {"18.5": 3.2})
-        self.assertIn("рух: <18.5 2.00→3.20", out)
+        self.assertEqual(w["lines"], {"16.5": 3.2})
+        self.assertIn("рух: <16.5 2.00→3.20", out)
         # другий запуск: цей матч уже перевірено, запитів немає
         with FakeNet(lambda *a: self.fail("повторний запит")):
             code, out2, _ = run_cli("recheck")
         self.assertIn("Немає кандидатів", out2)
+
+    def test_line_18_5_is_not_a_bet_even_at_high_odds(self):
+        """Решение владельца 09.12.2026: «меньше 18.5» (NO_ADVICE_LINES) поправки не имеет и ставкой не становится —
+        раньше этот фейк (<18.5 @3.20) давал СТАВКУ. В чат ничего не уходит, кэф и движение видны в консоли."""
+        from unittest import mock
+        self.watch(lines={"18.5": 2.0})
+        sent = []
+        with mock.patch("itfbot.integrations.oddspapi.tg_send", lambda t: sent.append(t) or (True, "")), \
+                mock.patch("itfbot.pick.reliability", return_value=(50, "🟢", [])), \
+                FakeNet(lambda url, *a: self.handler(under=3.2, line="18.5")(url)):
+            code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000",
+                                     "--telegram")
+        self.assertEqual(code, 0, err)
+        self.assertIn("рух: <18.5 2.00→3.20", out)
+        self.assertNotIn("✔ СТАВКА", out)
+        self.assertIn("Нових ставок за правилом немає", out)
+        self.assertFalse(_op_watch_load()["F1"]["best"])
+        self.assertEqual(sent, [])
 
     def test_telegram_texts_are_russian_and_rule_unproven_noted(self):
         """Тексты Telegram recheck — на русском (нет і/ї/є), без процента по сырой модели, с оговоркой о прибыльности."""
@@ -107,17 +128,26 @@ class Recheck(ModelCase):
             if best:
                 self.assertIn("ОТМЕНЁН", txt)
             else:
-                self.assertIn("меньше 18.5 @3.20", txt)
+                self.assertIn("меньше 16.5 @3.20", txt)
+                self.assertIn("откалиброванной", txt)
                 self.assertNotIn("песимист", txt)
 
     def test_recheck_bet_text_calibrated_percent_only_for_half_lines(self):
+        """С 09.12.2026 core_match сам считает e по P с поправкой (решение владельца): текст берёт b["e"],
+        а не сырую P."""
+        from itfbot import calibration as cal
         from itfbot.integrations.oddspapi import _recheck_bet_text
-        b = {"kind": "U", "key": 16.5, "odds": 2.0, "p": 0.6, "pp": 0.0, "e": 0.5, "el": 0.3}
-        t = _recheck_bet_text(b, "Superbet", 0.12, 100)
+        pc = cal.under(0.6)
+        b = {"kind": "U", "key": 16.5, "odds": 2.0, "p": 0.6, "pc": pc, "cal": True, "pp": 0.0,
+             "e": pc * 2.0 * 0.88 - 1.0, "el": -0.1}
+        t = _recheck_bet_text(b, "Superbet", 100)
         self.assertIn("откалиброванной", t)
-        self.assertNotIn("+50%", t)
-        self.assertNotIn("откалиброванной", _recheck_bet_text(dict(b, kind="H", key=4.5), "Superbet", 0.12, None))
-        self.assertNotIn("откалиброванной", _recheck_bet_text(dict(b, key=17.0, pp=0.1), "Superbet", 0.12, None))
+        self.assertIn(f"{100 * b['e']:+.0f}%", t)
+        self.assertNotIn(f"{100 * (0.6 * 2.0 * 0.88 - 1.0):+.0f}%", t)             # не по сырой P модели
+        no_cal = dict(b, pc=None, cal=False, e=0.5)
+        self.assertNotIn("откалиброванной", _recheck_bet_text(dict(no_cal, kind="H", key=4.5), "Superbet", None))
+        self.assertNotIn("откалиброванной", _recheck_bet_text(dict(no_cal, key=17.0, pp=0.1), "Superbet", None))
+        self.assertNotIn("+50%", _recheck_bet_text(dict(no_cal, key=18.5), "Superbet", None))
 
     def test_recheck_sends_green_yellow_and_blue_but_not_red(self):
         """Рішення власника 08.12.2026: у чат — 🟢, 🟡 і 🔵 за надійністю даних (pick.reliability); консоль — все."""
@@ -181,11 +211,11 @@ class Recheck(ModelCase):
         self.assertFalse(_op_watch_load()["F2"]["best"])
 
     def test_recheck_without_bet_reports_line_movement(self):
-        self.watch(lines={"18.5": 1.9})
+        self.watch(lines={"16.5": 1.9})
         with FakeNet(self.handler(under=1.2)):
             code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0")
         self.assertEqual(code, 0, err)
-        self.assertIn("рух: <18.5 1.90→1.20", out)
+        self.assertIn("рух: <16.5 1.90→1.20", out)
         self.assertIn("Нових ставок за правилом немає", out)
 
     def test_api_failure_retried_once_then_marked_checked(self):

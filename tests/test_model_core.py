@@ -4,13 +4,14 @@ from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, future_iso, make_rows, run_cli, write_db
 from test_leakage import spoil_from, weekly_rows
-from itfbot import model
+from itfbot import calibration as cal, model
 from itfbot.core import distributions as dist_mod
 from itfbot.analysis import analyze_match
-from itfbot.config import CF_NAMES, CORE_LINES, DEFAULT_TAX, MAX_STAKE_PCT, WIN_TAX_FROM
+from itfbot.config import CF_NAMES, CORE_LINES, CORE_MIN_EDGE, DEFAULT_TAX, MAX_STAKE_PCT, WIN_TAX_FROM
 from itfbot.core_cmds import _scan_items
 from itfbot.integrations import oddspapi
 from itfbot.integrations.oddspapi import _op_watch_item
+from itfbot.core import match as core_match_mod
 from itfbot.core.match import _core_index, _db_gaps, _is_sel, core_ctx, core_match, core_print, core_resolve_any
 from itfbot.core.state import NoCore, NoPrior, _dord
 from itfbot.model import _deb_band, build, load_model
@@ -95,10 +96,13 @@ class CoreMatch(ModelCase):
         b, = e["bets"]
         eff = 2.0 * (1 - DEFAULT_TAX)
         self.assertAlmostEqual(b["be"], 1 / eff)
-        self.assertAlmostEqual(b["e"], b["p"] * eff - 1.0)
-        self.assertAlmostEqual(b["el"], b["pl"] * eff - 1.0)
+        # рішення власника 09.12.2026: EV лінії .5 — за P з поправкою (до того тут було b["p"] / b["pl"], сирі)
+        self.assertEqual((b["pc"], b["plc"]), (cal.under(b["p"]), cal.under(b["pl"])))
+        self.assertAlmostEqual(b["e"], b["pc"] * eff - 1.0)
+        self.assertAlmostEqual(b["el"], b["plc"] * eff - 1.0)
         self.assertEqual(b["ok"], b["e"] >= 0.10 and b["el"] >= 0.0)
         self.assertLessEqual(b["pl"], b["p"])
+        self.assertLessEqual(b["plc"], b["pc"])
 
     def test_integer_lines_include_push_probability_in_ev(self):
         from itfbot.config import PUSH_REFUND_FULL
@@ -133,18 +137,31 @@ class CoreMatch(ModelCase):
         self.assertEqual(es, sorted(es))
 
     def test_stake_respects_caps(self):
-        e = self.ev(quoted=[("U", 18.5, 2.4)], bankroll=100000.0)
-        if e["verdict"] == "СТАВКА":
-            eff = 2.4 * (1 - DEFAULT_TAX)
-            self.assertLessEqual(e["stake"], math.floor(WIN_TAX_FROM / eff) + 1e-9)
-            self.assertLessEqual(e["best"]["f"], MAX_STAKE_PCT + 1e-12)
-            self.assertLessEqual(e["stake"] * eff, WIN_TAX_FROM + eff)
-        else:
-            self.assertIsNone(e["stake"])
+        # 18.5 з 09.12.2026 ставкою не стає (NO_ADVICE_LINES), тож перевіряються й лінії, що можуть дати СТАВКУ
+        bets = 0
+        for L in (15.5, 16.5, 17.5, 18.5):
+            e = self.ev(quoted=[("U", L, 2.4)], bankroll=100000.0, min_share=0.0, min_score=0.0)
+            if e["verdict"] == "СТАВКА":
+                bets += 1
+                eff = 2.4 * (1 - DEFAULT_TAX)
+                self.assertLessEqual(e["stake"], math.floor(WIN_TAX_FROM / eff) + 1e-9)
+                self.assertLessEqual(e["best"]["f"], MAX_STAKE_PCT + 1e-12)
+                self.assertLessEqual(e["stake"] * eff, WIN_TAX_FROM + eff)
+            else:
+                self.assertIsNone(e["stake"])
+        self.assertGreater(bets, 0)
 
     def test_no_bankroll_no_stake(self):
-        e = self.ev(quoted=[("U", 18.5, 2.4)])
+        # 18.5 з 09.12.2026 ставкою не стає: беремо лінію з поправкою і кеф вище calibration.need — ставка справді є
+        e0 = self.ev(min_share=0.0, min_score=0.0)
+        L, p, pl, k = next(x for x in e0["lines"] if x[0] in (16.5, 17.5) and x[3] and x[3] < 5.0)
+        quoted = [("U", L, round(k + 0.05, 2))]
+        e = self.ev(quoted=quoted, min_share=0.0, min_score=0.0)
+        self.assertEqual(e["verdict"], "СТАВКА")
+        self.assertGreater(e["best"]["f"], 0.0)
         self.assertIsNone(e["stake"])
+        with_bank = self.ev(quoted=quoted, min_share=0.0, min_score=0.0, bankroll=1000.0)
+        self.assertGreater(with_bank["stake"], 0.0)
 
     def test_verdict_thresholds(self):
         e = self.ev(min_share=0.99)
@@ -261,6 +278,180 @@ class ForcedLineModels(ModelCase):
                 self.assertEqual(e["lm_used"], [L for L in CORE_LINES if use[L]])
                 self.check(e, f"ітерація {i}: {a} / {b}, {surf}, qual={qual}")
         self.assertGreater(applied, 100)
+
+
+def _fp(x) -> str:
+    """Відбиток значення для знімка: числа з 9 знаками, словники за відсортованими ключами."""
+    if isinstance(x, float):
+        return f"{x:.9f}"
+    if isinstance(x, (list, tuple)):
+        return "[" + ",".join(_fp(v) for v in x) + "]"
+    if isinstance(x, dict):
+        return "{" + ",".join(f"{k}:{_fp(x[k])}" for k in sorted(x, key=str)) + "}"
+    return repr(x)
+
+
+SELECTION_DIGEST = "25d205f37a5919b9436fcfd491bb73f5c980c0520e24316ffbf2b458b0d36fea"
+
+
+class SelectionPinned(ModelCase):
+    """Рішення власника 09.12.2026 переводить СТАВКУ і розмір ставки на ймовірність з поправкою calibration.
+    Знімок того, що НЕ змінюється: оцінка, частка, вердикти відбору (ВИКЛЮЧЕНО / НЕ ПРОЙШОВ / СЛАБКИЙ / КАНДИДАТ*,
+    усі КАНДИДАТ-вердикти і СТАВКА згорнуті в «КАНДИДАТ»), сирі p/pl у lines і bets, повернення й беззбитковість.
+    Знято до зміни core_match."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.ctx = core_ctx()
+
+    def snapshot(self) -> list:
+        rnd = random.Random(20261209)
+        names = sorted(self.ctx["C"].prof)
+        pool = [("U", L) for L in CORE_LINES] + [("U", 16.0), ("U", 17.0), ("U", 19.5), ("H", 6.5), ("H", 8.0),
+                                                 ("S", "6-0"), ("S", "6-1")]
+        out = []
+        for i in range(60):
+            a, b = (FAV_A, FAV_B) if i == 0 else (FAV_B, "Nobody Anywhere") if i == 1 else rnd.sample(names, 2)
+            quoted = [(k, key, round(rnd.uniform(1.3, 4.0), 2)) for k, key in rnd.sample(pool, rnd.randint(1, 5))]
+            e = core_match(self.ctx, a, b, rnd.choice(("Clay", "Hard")), DAY, rnd.random() < 0.3, "ok",
+                           "amb" if i == 2 else "ok", quoted=quoted, bankroll=1000.0, min_share=rnd.choice((0.0, 0.64)),
+                           min_score=rnd.choice((0.0, 60.0)), lvl=rnd.choice(("W15 Town", "W75 Town", None)))
+            verdict = "КАНДИДАТ" if e["verdict"] == "СТАВКА" or e["verdict"].startswith("КАНДИДАТ") else e["verdict"]
+            out.append([e["n1"], e["n2"], e["fav"], e["share"], e["share_lo"], e["score"], list(e["subs"]), e["excl"],
+                        [c for c, _ in e["neg"]], e["conf"], verdict, [(L, p, pl) for L, p, pl, _n in e["lines"]],
+                        [(x["kind"], x["key"], x["odds"], x["p"], x["pl"], x["pp"], x["ppl"], x["be"])
+                         for x in e["bets"]],
+                        e["mk"]["pu"], e["ml"]["pu"]])
+        return out
+
+    def test_selection_fields_unchanged(self):
+        import hashlib
+        snap = self.snapshot()
+        verdicts = {row[10] for row in snap}
+        self.assertEqual({"КАНДИДАТ", "НЕ ПРОЙШОВ", "СЛАБКИЙ", "ВИКЛЮЧЕНО"}, verdicts)    # покрито всі вердикти
+        got = hashlib.sha256(_fp(snap).encode()).hexdigest()
+        self.assertEqual(got, SELECTION_DIGEST, "змінилися оцінка, частка, вердикти відбору або сирі p/pl")
+
+    def test_other_markets_and_bankroll_do_not_change_selection(self):
+        """Кефи U входять в оцінку (категорія ринку core_score), а кефи фори, сету й банк — лише в рішення
+        про ставку."""
+        u = [("U", 15.5, 9.0), ("U", 18.5, 9.0)]
+        for a, b in ((FAV_A, FAV_B), (FAV_B, "Nobody Anywhere")):
+            e0 = core_match(self.ctx, a, b, "Hard", DAY, quoted=u, min_share=0.0, min_score=0.0)
+            more = [("U", 16.0, 9.0), ("H", 6.5, 9.0), ("S", "6-0", 9.0)]
+            e1 = core_match(self.ctx, a, b, "Hard", DAY, quoted=u + more, bankroll=1000.0, min_share=0.0, min_score=0.0)
+            for key in ("share", "share_lo", "score", "subs", "excl", "conf", "mk", "ml"):
+                self.assertEqual(e0[key], e1[key], key)
+            self.assertEqual([x[:3] for x in e0["lines"]], [x[:3] for x in e1["lines"]])
+            self.assertTrue(e0["verdict"].startswith("КАНДИДАТ") or e0["verdict"] == "СТАВКА", e0["verdict"])
+
+
+class CalibratedBetDecision(ModelCase):
+    """Рішення власника 09.12.2026: СТАВКА і розмір ставки — за P з поправкою calibration (KNOTS і пороги ті самі).
+    Фора, рахунок 1-го сету, цілі лінії, лінії поза CORE_LINES і «менше 18.5» (NO_ADVICE_LINES) показуються,
+    але ставкою не стають."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.ctx = core_ctx()
+
+    def ev(self, quoted, bankroll=1000.0):
+        return core_match(self.ctx, FAV_B, FAV_A, "Hard", DAY, quoted=quoted, bankroll=bankroll, min_share=0.0,
+                          min_score=0.0)
+
+    def line(self) -> tuple[float, float, float]:
+        """Лінія .5 з поправкою (не 18.5), де сира P помітно вища за поправлену -> (L, p, pl)."""
+        e = self.ev([])
+        self.assertEqual(e["verdict"], "КАНДИДАТ")
+        self.assertGreater(e["D"]["n"], 0)
+        for L, p, pl, _n in e["lines"]:
+            if L not in cal.NO_ADVICE_LINES and 0.6 <= p <= 0.95 and pl > 0.4:
+                return L, p, pl
+        self.fail("у синтетиці немає придатної лінії")
+
+    @staticmethod
+    def raw_need(p: float, pl: float, pp: float = 0.0, ppl: float = 0.0) -> float:
+        """Колишній поріг «від» за сирою P (правило без поправки)."""
+        r = 1.0 - DEFAULT_TAX
+        return max((1.0 + CORE_MIN_EDGE - pp * r) / (p * r), (1.0 - ppl * r) / (pl * r))
+
+    def test_raw_edge_without_calibrated_edge_is_not_a_bet(self):
+        L, p, pl = self.line()
+        o = round(self.raw_need(p, pl) + 0.01, 2)
+        eff = o * (1.0 - DEFAULT_TAX)
+        self.assertGreaterEqual(p * eff - 1.0, CORE_MIN_EDGE)              # за сирою P правило проходило б
+        self.assertGreaterEqual(pl * eff - 1.0, 0.0)
+        e = self.ev([("U", L, o)])
+        b, = e["bets"]
+        self.assertEqual((b["p"], b["pl"]), (p, pl))                        # сирі P лишаються в записі
+        self.assertEqual((b["pc"], b["plc"], b["cal"], b["cal_why"]), (cal.under(p), cal.under(pl), True, ""))
+        self.assertAlmostEqual(b["e"], cal.under(p) * eff - 1.0)
+        self.assertAlmostEqual(b["el"], cal.under(pl) * eff - 1.0)
+        self.assertLess(b["e"], CORE_MIN_EDGE)
+        self.assertAlmostEqual(b["need"], cal.need(p, pl, DEFAULT_TAX))
+        self.assertGreater(b["need"], o)
+        self.assertFalse(b["ok"])
+        self.assertEqual((e["verdict"], e["best"], e["stake"]), ("КАНДИДАТ БЕЗ ЦІНИ", None, None))
+
+    def test_calibrated_pass_is_a_bet_sized_by_calibrated_pessimistic(self):
+        L, p, pl = self.line()
+        k = cal.need(p, pl, DEFAULT_TAX)
+        below = self.ev([("U", L, round(k - 0.02, 2))])
+        self.assertEqual((below["verdict"], below["best"]), ("КАНДИДАТ БЕЗ ЦІНИ", None))
+        o = round(k + 0.02, 2)
+        e = self.ev([("U", L, o)], bankroll=1000.0)
+        best = e["best"]
+        self.assertEqual(e["verdict"], "СТАВКА")
+        self.assertIs(best, e["bets"][0])
+        self.assertTrue(best["ok"] and best["cal"])
+        eff = o * (1.0 - DEFAULT_TAX)
+        plc = cal.under(pl)
+        f = min(0.25 * (plc * eff - 1.0) / (eff - 1.0), best["cap_pct"])
+        self.assertLessEqual(best["cap_pct"], MAX_STAKE_PCT)
+        self.assertAlmostEqual(best["f"], f)
+        self.assertAlmostEqual(e["stake"], min(f * 1000.0, math.floor(WIN_TAX_FROM / eff)))
+        raw_f = 0.25 * (pl * eff - 1.0) / (eff - 1.0)
+        self.assertLess(best["f"], min(raw_f, best["cap_pct"]) + 1e-12)      # не більше, ніж за сирою песимістичною
+        self.assertLess(f, raw_f)
+
+    def test_markets_without_calibration_never_become_a_bet(self):
+        probe = [("H", 6.5, 2.0), ("S", "6-0", 2.0), ("U", 16.0, 2.0), ("U", 18.5, 2.0), ("U", 19.5, 2.0)]
+        quoted = []
+        for b in self.ev(probe)["bets"]:
+            self.assertGreater(b["pl"], 0.02, b["key"])
+            quoted.append((b["kind"], b["key"], round(2.0 * self.raw_need(b["p"], b["pl"], b["pp"], b["ppl"]), 2)))
+        for q in [[x] for x in quoted] + [quoted]:
+            e = self.ev(q, bankroll=1000.0)
+            for b in e["bets"]:
+                msg = f"{b['kind']}{b['key']}"
+                self.assertGreaterEqual(b["e"], CORE_MIN_EDGE, msg)          # сирий EV великий: колись це була б СТАВКА
+                self.assertGreaterEqual(b["el"], 0.0, msg)
+                self.assertFalse(b["ok"], msg)
+                self.assertFalse(b["cal"], msg)
+                self.assertTrue(b["cal_why"], msg)
+                self.assertEqual((b["pc"], b["plc"]), (None, None), msg)
+            self.assertEqual((e["verdict"], e["best"], e["stake"]), ("КАНДИДАТ БЕЗ ЦІНИ", None, None), q)
+        L, p, pl = self.line()
+        e = self.ev(quoted + [("U", L, round(cal.need(p, pl, DEFAULT_TAX) + 0.02, 2))])
+        self.assertEqual(e["verdict"], "СТАВКА")              # серед них ставкою стає лише лінія з поправкою
+        self.assertEqual((e["best"]["kind"], e["best"]["key"]), ("U", L))
+
+    def test_line_thresholds_follow_calibration_without_double_correction(self):
+        e = self.ev([])
+        for L, p, pl, need in e["lines"]:
+            self.assertEqual((p, pl), (e["mk"]["pu"][L], min(e["ml"]["pu"][L], e["mk"]["pu"][L])))   # сирі P
+            self.assertEqual(need, cal.need(p, pl, DEFAULT_TAX), L)
+        # вивід бере сирі p, pl з lines і сам викликає calibration.need: поріг той самий, а не поправка двічі
+        k_by = {L: need for L, _p, _pl, need in e["lines"]}
+        entries = cal.entries(e, DEFAULT_TAX)
+        self.assertTrue(entries)
+        for L, k in entries:
+            self.assertEqual(k, k_by[L])
+        L, p, pl = self.line()
+        b, = self.ev([("U", L, 2.0)])["bets"]
+        self.assertEqual(b["need"], k_by[L])
 
 
 def rows_with_newcomers(years=(2023, 2024, 2025), base=None):
@@ -522,6 +713,18 @@ class DogPriorSwitch(TmpCase):
         self.assertGreater(mixed, 100)
 
     def test_analyze_is_never_softer_on_random_probabilities(self):
+        def synth_bet(kind: str, key: float, o: float, p: float, pl: float, pp: float, need: float | None) -> dict:
+            """Запис bets як у core/match._bet_row (09.12.2026): «менше» .5 з поправкою — EV за pc/plc; фора й ціла
+            лінія — сирі EV, cal=False, pc=None (ставкою не стають)."""
+            why = core_match_mod._no_cal(kind, key, base["mk"]["pu"])
+            pc, plc = (None, None) if why else (cal.under(p), cal.under(pl))
+            wp, wpl = (p, pl) if why else (pc, plc)
+            eff = o * 0.88
+            e = wp * eff + pp * 0.88 - 1.0
+            return {"kind": kind, "key": key, "odds": o, "p": p, "pl": pl, "pc": pc, "plc": plc, "pp": pp, "ppl": pp,
+                    "be": (1.0 - pp * 0.88) / eff, "e": e, "el": min(wpl * eff + pp * 0.88 - 1.0, e), "need": need,
+                    "cal": not why, "cal_why": why}
+
         """Випадкові ймовірності обох оцінок: тут є й ставки, і випадки, де без пріора заважає лише ринок чи вердикт."""
         _, on, dq = self.build_pair()
         ctx = self.ctx(on, dq, True)
@@ -537,17 +740,14 @@ class DogPriorSwitch(TmpCase):
                     o, pp = round(rnd.uniform(1.3, 4.0), 2), 0.0 if key % 1 else rnd.uniform(0.0, 0.08)
                     p = min(p0 + rnd.uniform(-0.05, 0.05), 1.0 - pp)
                     pl = max(p - rnd.uniform(0.0, 0.1), 0.03)
-                    eff = o * 0.88
-                    bets.append({"kind": kind, "key": key, "odds": o, "p": p, "pl": pl, "pp": pp, "ppl": pp,
-                                 "be": (1.0 - pp * 0.88) / eff, "e": p * eff + pp * 0.88 - 1.0,
-                                 "el": pl * eff + pp * 0.88 - 1.0, "need": rnd.choice((None, rnd.uniform(1.1, 3.0)))})
+                    bets.append(synth_bet(kind, key, o, p, pl, pp, rnd.choice((None, rnd.uniform(1.1, 3.0)))))
                 lines = [(L, min(p0 + j / 100, 1.0), p0 - 0.05, rnd.choice((None, rnd.uniform(1.1, 3.0))))
                          for j, L in enumerate(CORE_LINES)]
                 return bets, lines
             bets, lines = variant()
             old_bets, old_lines = variant()
-            old_bets = [dict(o, odds=b["odds"], e=o["p"] * b["odds"] * 0.88 + o["pp"] * 0.88 - 1.0,
-                             el=o["pl"] * b["odds"] * 0.88 + o["pp"] * 0.88 - 1.0) for b, o in zip(bets, old_bets)]
+            old_bets = [synth_bet(o["kind"], o["key"], b["odds"], o["p"], o["pl"], o["pp"], o["need"])
+                        for b, o in zip(bets, old_bets)]
             verdicts = ("КАНДИДАТ", "КАНДИДАТ", "КАНДИДАТ", "СЛАБКИЙ")
             n = rnd.uniform(100.0, 5000.0)
             none = {"excl": [], "neg": [], "data": []}

@@ -21,6 +21,9 @@ from ..util import _ll, _surf_norm, atomic_write, journal_locked
 # Бот ставок не робить: це лише облік того, що ти поставив сам.
 # =====================================================================================
 POS_FILE = os.path.join(HERE, "positions.csv")
+# З цього дня (рішення власника 09.12.2026) СТАВКА, edge і поріг «від» на «менше» .5 рахуються за P з поправкою
+# calibration, до того — за сирою P. Формат журналів той самий, тож підсумки до й після рахуються окремо.
+CAL_BET_FROM = "2026-12-09"
 POS_COLS = ["id", "ts", "match_day", "tournament", "qual", "surface", "p1", "p2", "fav", "dog", "kind", "key", "odds", "stake", "tax", "book",
             "status", "verdict", "score", "conf", "share", "model_p", "model_pl", "need_odds", "edge", "close_odds",
             "outcome", "payout", "profit", "total_games", "fav_margin", "set1", "note"]
@@ -114,6 +117,24 @@ def _pos_name(r):
     return _mkt_name(k, r["key"] if k == "S" else float(r["key"]))
 
 
+def _print_model_line(b: dict) -> None:
+    """Рядок «Модель» у pos-add: P поруч з e на тій самій основі. З 09.12.2026 (рішення власника) e й поріг «від» на
+    «менше» .5 з поправкою рахуються за P з поправкою calibration (сира — у дужках); на інших ринках — за сирою P."""
+    gap = f"; мінімально прийнятний кеф {b['need']:.2f}" if b["need"] and b["need"] < 15 else ""
+    if b.get("cal") and b.get("pc") is not None:
+        prob = f"{b['pc']:.0%} з поправкою (песимістично {b['plc']:.0%}; сира модель {b['p']:.0%})"
+    else:
+        prob = f"{b['p']:.0%} (песимістично {b['pl']:.0%})"
+    print(f"   Модель: {prob}, треба {b['be']:.0%} → очікуваний результат {100 * b['e']:+.0f}% на ставку{gap}")
+
+
+def _no_bet_why(b: dict) -> str:
+    """Чому за цим кефом бот не радив би ставку: ринок без поправки calibration (cal_why) або правило не проходить."""
+    if b.get("cal") is False:
+        return f"ставкою бота не стає: {b.get('cal_why') or 'поправки calibration немає'}"
+    return "за цим кефом правило бота НЕ проходить"
+
+
 @journal_locked("POS_FILE")
 def pos_cmd(a):
     """Записати реальну позицію: прогноз моделі фіксується зараз, результат дописується потім."""
@@ -171,10 +192,9 @@ def pos_cmd(a):
     if kind != "U":
         print(f"   {'Фора' if kind == 'H' else 'Рахунок сету'} рахується з боку фаворитки за базою: {ev['fav']}")
     if rated:
-        gap = f"; мінімально прийнятний кеф {b['need']:.2f}" if b["need"] and b["need"] < 15 else ""
-        print(f"   Модель: {b['p']:.0%} (песимістично {b['pl']:.0%}), треба {b['be']:.0%} → очікуваний результат {100 * b['e']:+.0f}% на ставку{gap}")
+        _print_model_line(b)
         print(f"   Вердикт бота для матчу: {ev['verdict']} (оцінка {ev['score']:.0f}/100, {_conf_txt(ev['conf'])})"
-              + ("" if b["ok"] else " | за цим кефом правило бота НЕ проходить"))
+              + ("" if b["ok"] else f" | {_no_bet_why(b)}"))
     else:
         why = "; ".join(_ftxt(fl) for fl in ev["excl"]) or "суперниці немає в базі або фаворитка майже невідома"
         print(f"   MODEL_NOT_RATED: модель цей матч не оцінює ({why}). У показники точності моделі позиція не піде, у гроші піде.")
@@ -267,6 +287,18 @@ def pos_result_cmd(a):
     print(f"Позиція #{a.id}: {r['p1']} — {r['p2']} | {_pos_name(r)} @{float(r['odds']):.2f} → {r['outcome']}, результат {float(r['profit']):+.2f} zł")
 
 
+def _print_mean_edge(rated: list[dict], pf, st) -> None:
+    """Середній очікуваний результат (edge) окремо до і з CAL_BET_FROM (за ts запису): до 09.12.2026 — за сирою P, з
+    09.12.2026 на «менше» .5 з поправкою — за P з поправкою calibration. Різні основи в одне середнє не складаються."""
+    new = lambda r: (r.get("ts") or "")[:10] >= CAL_BET_FROM
+    for label, sub in (("до 09.12.2026, за сирою P", [r for r in rated if not new(r)]),
+                       ("з 09.12.2026, на «менше» .5 — з поправкою", [r for r in rated if new(r)])):
+        if sub:
+            ee = sum(float(r["edge"]) for r in sub) / len(sub)
+            print(f"   очікуваний результат ({label}): {len(sub)} позицій, у середньому {100 * ee:+.0f}% | "
+                  f"фактичний ROI {pf(sub) / st(sub):+.1%}")
+
+
 def pos_review_cmd(a):
     """Підсумок реальних позицій: гроші, точність моделі, ризик. Матчі й позиції рахуються окремо."""
     rows = _read_pos()
@@ -310,9 +342,11 @@ def pos_review_cmd(a):
         ys = [1 if r["outcome"] == "W" else 0 for r in rated]
         brier = sum((p - y) ** 2 for p, y in zip(ps, ys)) / k
         ll = sum(_ll(p, y) for p, y in zip(ps, ys)) / k
-        ee = sum(float(r["edge"]) for r in rated) / k
-        print(f"МОДЕЛЬ (лише оцінені, {k} позицій): чекала {sum(ps):.1f} виграшів, вийшло {sum(ys)} | Brier {brier:.3f} (монетка 0.250) | "
-              f"log loss {ll:.3f} (монетка 0.693) | середній очікуваний результат {100 * ee:+.0f}% | фактичний ROI {pf(rated) / st(rated):+.1%}")
+        print(f"МОДЕЛЬ (лише оцінені, {k} позицій; P — сира, model_p): чекала {sum(ps):.1f} виграшів, "
+              f"вийшло {sum(ys)} | "
+              f"Brier {brier:.3f} (монетка 0.250) | log loss {ll:.3f} (монетка 0.693) | "
+              f"фактичний ROI {pf(rated) / st(rated):+.1%}")
+        _print_mean_edge(rated, pf, st)
         if multi:
             print("   Позиції одного матчу залежні, тому похибка цих показників більша, ніж здається з кількості позицій.")
     if nr:
@@ -327,7 +361,10 @@ def pos_review_cmd(a):
         for nm, sub in parts:
             print(f"   {nm:<28} {len(sub):>3} | виграно {sum(1 for r in sub if r['outcome'] == 'W'):>3} | поставлено {st(sub):>9.0f} | результат {pf(sub):>+10.2f} | ROI {pf(sub) / st(sub):+.1%}")
 
-    grp("За вердиктом бота:", [("бот радив ставку", [r for r in done if r["verdict"] == "СТАВКА"]),
+    new = lambda r: (r.get("ts") or "")[:10] >= CAL_BET_FROM
+    adv = [r for r in done if r["verdict"] == "СТАВКА"]
+    grp("За вердиктом бота:", [("бот радив ставку до 09.12", [r for r in adv if not new(r)]),
+                                ("бот радив ставку з 09.12", [r for r in adv if new(r)]),
                                 ("кандидат без ціни", [r for r in done if r["verdict"].startswith("КАНДИДАТ")]),
                                 ("бот відхилив або виключив", [r for r in done if not _is_sel(r["verdict"])])])
     grp("За ринком:", [("тотал менше", [r for r in done if r["kind"] == "U"]), ("фора", [r for r in done if r["kind"] == "H"]),

@@ -376,6 +376,32 @@ class CoreReview(CoreBase):
         run_cli("core-review")
         self.assertEqual(self.log()[0]["total_games"], "RET")
 
+    def test_bot_bets_split_by_calibration_date(self):
+        """Рішення власника 09.12.2026: з цього дня СТАВКА й edge — за P з поправкою; core-review не складає ROI порад
+        до і після в одне число."""
+        from itfbot.journals.core_log import _print_bot_bets
+        row = lambda ts, total: {"run_ts": ts, "verdict": "СТАВКА", "best_kind": "U", "best_key": "16.5",
+                                 "best_odds": "2.0", "total_games": total}
+        done = [row("2026-12-01 08:00", "20"), row("2026-12-08 08:00", "20"), row("2026-12-09 08:00", "15"),
+                {"run_ts": "2026-12-10 08:00", "verdict": "КАНДИДАТ", "best_odds": "", "total_games": "15"}]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _print_bot_bets(done, 0.12)
+        old, new = [x for x in buf.getvalue().splitlines() if x.startswith("Ставки за порадою бота")]
+        self.assertIn("до 09.12.2026, правило за сирою P): 2 | влучань 0%", old)
+        self.assertIn("з 09.12.2026, правило за P з поправкою): 1 | влучань 100%", new)
+        self.assertIn("-100.0%", old)
+        self.assertIn("+76.0%", new)
+
+    def test_full_short_marks_other_markets_as_display_only(self):
+        """«от» у 2:0 і форі (РАСКЛАД) — довідковий: ці ринки ставкою не стають (09.12.2026); текст — російською."""
+        from itfbot.core.match import core_ctx, core_match
+        from itfbot.integrations import telegram as TG
+        ev = core_match(core_ctx(), FAV_B, FAV_A, "Hard", datetime.date.today().toordinal())
+        txt = "\n".join(TG.full_short(ev, 0.12))
+        self.assertIn("только показ: ставкой не становится", txt)
+        self.assertIsNone(re.search("[іїєІЇЄ]", txt), txt)
+
     def test_links_with_position_journal(self):
         run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")
         run_cli("pos", FAV_A, FAV_B, "--market", "u15.5", "--odds", "2.0", "--stake", "10", "--date", "2026-11-14", "--result", "W")

@@ -4,7 +4,6 @@ import csv, datetime, http.client, json, os, re, sys, urllib.request, urllib.err
 from ..betting import devig, margin
 from .. import matchgate as _gate
 from .. import matchid as _matchid
-from .. import calibration as _cal
 from ..config import CORE_LINES, DECISION_BOOK, DECISION_EXCLUDED_BOOKS, FAIR_PRICE_BOOK, HERE
 from ..core.distributions import _mkt_name
 from ..core.match import _core_index, core_ctx, core_match, item_stage
@@ -797,14 +796,14 @@ def _ru_verdict(v: str) -> str:
     return _VERDICT_RU.get(v, v)
 
 
-def _recheck_bet_text(b: dict, book: str, tax: float, stake: float | None) -> str:
-    """Сообщение Telegram о ставке в recheck (на русском). Процент ожидания — только для линий «меньше» на .5 по P с поправкой
-    calibration (сырая P модели завышает; пороги решения не меняются), для остальных рынков процента нет."""
+def _recheck_bet_text(b: dict, book: str, stake: float | None) -> str:
+    """Сообщение Telegram о ставке в recheck (на русском). Процент ожидания — b["e"]: с 09.12.2026 (решение
+    владельца) core_match считает его и решение о ставке по P с поправкой calibration, а ставкой становится только
+    «меньше» на линии .5 с поправкой (b["cal"]). У других рынков (на случай старых записей) процента нет."""
     name = _mkt_name(b["kind"], b["key"]).replace("менше", "меньше")        # _mkt_name — общий, на украинском
     s = f"✔ СТАВКА: {name} @{b['odds']:.2f} ({book})"
-    if b["kind"] == "U" and not b.get("pp"):
-        e_cal = _cal.under(b["p"]) * b["odds"] * (1.0 - tax) - 1.0
-        s += f", ожидание по откалиброванной вероятности {100 * e_cal:+.0f}%"
+    if b["kind"] == "U" and b.get("cal"):
+        s += f", ожидание по откалиброванной вероятности {100 * b['e']:+.0f}%"
     if stake:
         s += f", ставка {stake:.0f} zł"
     return s + "\nПрибыльность правила не подтверждена."
@@ -881,12 +880,13 @@ def recheck_cmd(a):
             msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{tg_txt}")
         if ev["best"]:
             b = ev["best"]
-            txt = (f"✔ СТАВКА: {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f} ({g['book']}), очікуваний результат {100 * b['e']:+.0f}% "
+            txt = (f"✔ СТАВКА: {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f} ({g['book']}), "
+                   f"очікуваний результат (з поправкою) {100 * b['e']:+.0f}% "
                    f"(песимістично {100 * b['el']:+.0f}%)" + (f", ставка {ev['stake']:.0f} zł" if ev.get("stake") else ""))
             print("      " + txt)
             if chat:
                 msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n"
-                            f"{_recheck_bet_text(b, g['book'], a.tax, ev.get('stake'))}")
+                            f"{_recheck_bet_text(b, g['book'], ev.get('stake'))}")
     _op_watch_save(d=d)
     _op_report(op)
     if msgs and getattr(a, "telegram", False):

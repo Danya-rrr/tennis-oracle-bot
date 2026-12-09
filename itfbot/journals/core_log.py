@@ -8,7 +8,7 @@ from ..core.state import _date_shift, _dord, _me
 from ..data import load_matches, result_index
 from ..model import merged_names
 from . import resmatch as _resmatch
-from .positions import _read_pos, _with_extra_cols
+from .positions import CAL_BET_FROM, _read_pos, _with_extra_cols
 from ..util import atomic_write, journal_locked
 
 
@@ -90,7 +90,7 @@ def core_log(evs):
                 r[f"o{b['key']:g}"] = f"{b['odds']:g}"
         r["quotes"] = " ".join(f"{b['kind']}{b['key']}@{b['odds']:g}" for b in ev["bets"])
         b = ev["best"]
-        if b:
+        if b:                      # edge/edge_lo з 09.12.2026 — з поправкою calibration (рішення власника)
             r.update({"best": _mkt_name(b["kind"], b["key"]), "best_kind": b["kind"], "best_key": str(b["key"]),
                       "best_odds": f"{b['odds']:g}", "edge": f"{b['e']:.3f}",
                       "edge_lo": f"{b['el']:.3f}", "stake": f"{ev['stake']:.0f}" if ev["stake"] is not None else ""})
@@ -111,6 +111,38 @@ def _bet_won(r):
     except (KeyError, TypeError, ValueError):
         pass
     return None
+
+
+def _print_bet_group(rows: list[dict], tax: float, label: str) -> None:
+    """Підсумок порад «СТАВКА» однієї групи: влучання, потрібна частка, ROI після податку tax."""
+    pr, need_p, pr_in, pr_out = [], 0.0, [], []
+    for r in rows:
+        won = _bet_won(r)
+        if won is None:
+            continue
+        o = float(r["best_odds"])
+        pr.append(o * (1.0 - tax) - 1.0 if won else -1.0)
+        (pr_in if ODDS_LO <= o <= ODDS_HI else pr_out).append(pr[-1])
+        need_p += 1.0 / (o * (1.0 - tax))
+    if not pr:
+        return
+    n = len(pr)
+    print(f"Ставки за порадою бота ({label}): {n} | влучань {sum(1 for x in pr if x > 0) / n:.0%} "
+          f"(для нуля треба було {need_p / n:.0%}) | ROI на одиницю ставки після податку {tax:.0%}: {sum(pr) / n:+.1%}")
+    for title, sub in (("з кефом 1.43–2.00", pr_in), ("з іншим кефом", pr_out)):
+        if sub and len(sub) < n:
+            print(f"   {title}: {len(sub)} | влучань {sum(1 for x in sub if x > 0) / len(sub):.0%} | "
+                  f"ROI {sum(sub) / len(sub):+.1%}")
+
+
+def _print_bot_bets(done: list[dict], tax: float) -> None:
+    """Поради «СТАВКА» окремо до і з CAL_BET_FROM (за run_ts): до — правило за сирою P, з 09.12.2026 — за P з поправкою
+    calibration (рішення власника). Різні правила в одному ROI не складаються. Запуски 09.12.2026 до оновлення коду
+    потрапляють у другу групу."""
+    bets = [r for r in done if r["verdict"] == "СТАВКА" and r.get("best_odds")]
+    new = lambda r: (r.get("run_ts") or "")[:10] >= CAL_BET_FROM
+    _print_bet_group([r for r in bets if not new(r)], tax, "до 09.12.2026, правило за сирою P")
+    _print_bet_group([r for r in bets if new(r)], tax, "з 09.12.2026, правило за P з поправкою")
 
 
 def _review_positions(last):
@@ -218,24 +250,7 @@ def core_review_cmd(a):
         uq = lambda r: [float(q.split("@")[1]) for q in (r.get("quotes") or "").split() if q[:1] == "U" and "@" in q]
         grp("є тотал з кефом 1.43–2.00", [r for r in sel if any(ODDS_LO <= o <= ODDS_HI for o in uq(r))])
         grp("кефи на тотали інші", [r for r in sel if uq(r) and not any(ODDS_LO <= o <= ODDS_HI for o in uq(r))])
-    pr, need_p, pr_in, pr_out = [], 0.0, [], []
-    for r in done:
-        if r["verdict"] != "СТАВКА" or not r.get("best_odds"):
-            continue
-        won = _bet_won(r)
-        if won is None:
-            continue
-        o = float(r["best_odds"])
-        pr.append(o * (1.0 - a.tax) - 1.0 if won else -1.0)
-        (pr_in if ODDS_LO <= o <= ODDS_HI else pr_out).append(pr[-1])
-        need_p += 1.0 / (o * (1.0 - a.tax))
-    if pr:
-        n = len(pr)
-        print(f"Ставки за порадою бота: {n} | влучань {sum(1 for x in pr if x > 0) / n:.0%} (для нуля треба було {need_p / n:.0%}) | "
-              f"ROI на одиницю ставки після податку {a.tax:.0%}: {sum(pr) / n:+.1%}")
-        for title, sub in (("з кефом 1.43–2.00", pr_in), ("з іншим кефом", pr_out)):
-            if sub and len(sub) < n:
-                print(f"   {title}: {len(sub)} | влучань {sum(1 for x in sub if x > 0) / len(sub):.0%} | ROI {sum(sub) / len(sub):+.1%}")
+    _print_bot_bets(done, a.tax)
     n = len(done)
     print(f"Висновок: {n} матчів {'ще замало' if n < 200 else 'вже можна оцінювати'} (для висновку потрібно 200–300+). "
           "Якщо «факт» стабільно нижчий за «модель», модель переоцінює і пороги треба піднімати.")

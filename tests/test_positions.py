@@ -156,6 +156,41 @@ class PositionsEndToEnd(ModelCase):
         self.assertEqual(r["outcome"], "")
         self.assertIn("Позиція #1", out)
 
+    def test_model_line_is_calibrated_and_explains_markets_without_calibration(self):
+        """Рішення власника 09.12.2026: у рядку «Модель» P з поправкою поруч з очікуваним результатом (сира — у дужках);
+        ринок без поправки (фора) — причина cal_why замість «правило не проходить». Формат журналу не змінено:
+        model_p сира."""
+        code, out, err = self.pos()
+        self.assertEqual(code, 0, out + err)
+        r, = self.rows()
+        model = next(x for x in out.splitlines() if "Модель:" in x)
+        self.assertIn("з поправкою", model)
+        self.assertIn(f"сира модель {float(r['model_p']):.0%}", model)
+        code, out, err = self.pos(market="h6.5", odds="9.0", stake="10")
+        self.assertEqual(code, 0, out + err)
+        model = next(x for x in out.splitlines() if "Модель:" in x)
+        self.assertNotIn("з поправкою", model)
+        self.assertIn("ставкою бота не стає: фора: поправки calibration немає", out)
+        self.assertNotIn("правило бота НЕ проходить", out)
+
+    def test_pos_review_mean_edge_split_by_calibration_date(self):
+        """edge до 09.12.2026 — за сирою P, з 09.12.2026 — за P з поправкою: середнє рахується окремо
+        (формат CSV той самий)."""
+        import contextlib, io
+        from itfbot.journals.positions import _print_mean_edge
+        rated = [{"ts": "2026-12-08 10:00", "edge": "0.30", "stake": "10", "profit": "-10"},
+                 {"ts": "2026-12-09 10:00", "edge": "0.12", "stake": "10", "profit": "7.6"},
+                 {"ts": "2026-12-10 10:00", "edge": "0.10", "stake": "10", "profit": "-10"}]
+        st = lambda sub: sum(float(r["stake"]) for r in sub)
+        pf = lambda sub: sum(float(r["profit"]) for r in sub)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _print_mean_edge(rated, pf, st)
+        old, new = buf.getvalue().splitlines()
+        self.assertIn("до 09.12.2026, за сирою P): 1 позицій, у середньому +30%", old)
+        self.assertIn("з 09.12.2026, на «менше» .5 — з поправкою): 2 позицій, у середньому +11%", new)
+        self.assertIn("ROI -12.0%", new)
+
     def test_ids_increment_and_same_match_warning(self):
         self.pos()
         code, out, _ = self.pos(market="h8.5", odds="1.9", stake="50", )

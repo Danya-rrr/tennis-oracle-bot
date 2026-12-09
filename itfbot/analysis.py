@@ -3,9 +3,12 @@
 Нічого не ставить і не пише в журнали. «Немає ставки» — повноцінний результат. Правила суворіші за основний відбір:
 ставка допускається, лише якщо виграє і песимістична оцінка, і оцінка з урахуванням похибки вибірки (одностороння межа 95 %
 з поправкою на кількість запропонованих ринків), дані достатні, кефи свіжі, а матч ще не стартував.
+З 09.12.2026 (рішення власника) рішення й межі рахуються за P з поправкою calibration, як СТАВКА в core_match; ринки без
+поправки (фора, рахунок сету, цілі лінії, «менше 18.5») ставкою не стають.
 """
 import datetime, json, math, statistics, sys, time
 
+from . import calibration as _cal
 from .config import CORE_MIN_EDGE, MAX_KELLY_FRACTION, MAX_STAKE_PCT, PUSH_REFUND_FULL, WIN_TAX_FROM
 from .core.distributions import _mkt_name
 from .core.match import _core_ctx_or_exit, _core_index, core_match, core_resolve_any
@@ -110,21 +113,24 @@ def _winner_market(ev):
 
 
 def _market_view(b, over, p, pp, fair=None):
-    """Ринкова ймовірність «менше» без маржі для тієї самої лінії. ДЖЕРЕЛО СПРАВЕДЛИВОЇ ЦІНИ (B1): якщо є дані Pinnacle (fair = {лінія: {p_under_power, ...}}),
+    """Ринкова ймовірність «менше» без маржі для тієї самої лінії; p — сира P моделі після поправок analyze (model_p).
+    ДЖЕРЕЛО СПРАВЕДЛИВОЇ ЦІНИ (B1): якщо є дані Pinnacle (fair = {лінія: {p_under_power, ...}}),
     береться вона; кеф ставки (Superbet) для справедливої ціни не використовується. Лише коли Pinnacle немає, лишається старий шлях: вручну введений
     кеф «більше» (--over) разом із кефом «менше» цієї ж контори (позначається source='quoted_book_manual')."""
     if b["kind"] != "U":
         return None
     f = (fair or {}).get(float(b["key"]))
     if f and not f.get("push_possible") and f.get("p_under_power") is not None:
-        return {"over_odds": f.get("pin_over"), "margin": f.get("margin"), "market_p": f["p_under_power"], "gap_pp": p - f["p_under_power"], "source": "pinnacle"}
+        return {"over_odds": f.get("pin_over"), "margin": f.get("margin"), "market_p": f["p_under_power"],
+                "gap_pp": p - f["p_under_power"], "model_p": p, "source": "pinnacle"}
     if not over:
         return None
     ov = over.get(float(b["key"]))
     if not ov or ov <= 1.0:
         return None
     pu, po, margin = devig(b["odds"], ov, "power")
-    return {"over_odds": ov, "margin": margin, "market_p": pu, "gap_pp": p - pu, "source": "quoted_book_manual"}
+    return {"over_odds": ov, "margin": margin, "market_p": pu, "gap_pp": p - pu, "model_p": p,
+            "source": "quoted_book_manual"}
 
 
 def _best_alt(markets, best):
@@ -135,9 +141,10 @@ def _best_alt(markets, best):
 
 
 def _invalidation(best, markets, start_ts, now, max_age_s, odds_age_s):
-    """Умови, за яких рекомендація перестає бути чинною (числа, а не загальні слова)."""
+    """Умови, за яких рекомендація перестає бути чинною (числа, а не загальні слова). Опорний ринок без ставки — лише з
+    поправкою calibration: поріг ринку без поправки не порада (рішення власника 09.12.2026)."""
     cond = []
-    ref = best or max(markets, key=lambda x: x["ev_lower_bound"], default=None)
+    ref = best or max((x for x in markets if x.get("calibrated")), key=lambda x: x["ev_lower_bound"], default=None)
     if ref and ref["min_odds_to_bet"]:
         cond.append(f"кеф на «{ref['market']}» опустився нижче {ref['min_odds_to_bet']:.2f}")
     if odds_age_s is not None:
@@ -166,12 +173,21 @@ def _worse_reliability(rel: str, why: list, old: dict) -> tuple[str, list]:
     return max(rel, old["level"], key=rank), why
 
 
+def _decision_view(b: dict) -> dict:
+    """Ставка ev["bets"] -> та сама ставка, де p/pl — ймовірності, за якими core_match рахує e, el, need і ok:
+    з поправкою calibration (pc/plc) на «менше» .5 з поправкою, сирі на решті ринків (рішення власника 09.12.2026).
+    Сирі — у p_raw/pl_raw."""
+    cal = bool(b.get("cal")) and b.get("pc") is not None
+    return dict(b, p=b["pc"] if cal else b["p"], pl=b["plc"] if cal else b["pl"], p_raw=b["p"], pl_raw=b["pl"])
+
+
 def _strict_bet(b: dict, o: dict) -> dict:
-    """Ставка ev["bets"] з пріором і ринок висновку без пріора -> суворіше значення кожного поля."""
+    """Ставка _decision_view з пріором і ринок висновку без пріора -> суворіше значення кожного поля (p — на тій самій
+    основі, що й o["p_win"]: обидва висновки рахує analyze_match)."""
     need = None if b["need"] is None or o["min_odds"] is None else max(b["need"], o["min_odds"])
-    return dict(b, p=min(b["p"], o["p_win"]), pp=min(b["pp"], o["p_push"]), e=min(b["e"], o["ev"]),
-                el=min(b["el"], o["ev_pessimistic"]), be=max(b["be"], o["breakeven_win_prob"]), need=need,
-                floor=max(b["need"] or 0.0, o["min_odds"] or 0.0))
+    return dict(b, p=min(b["p"], o["p_win"]), p_raw=min(b["p_raw"], o["p_raw"]), pp=min(b["pp"], o["p_push"]),
+                e=min(b["e"], o["ev"]), el=min(b["el"], o["ev_pessimistic"]), be=max(b["be"], o["breakeven_win_prob"]),
+                need=need, floor=max(b["need"] or 0.0, o["min_odds"] or 0.0))
 
 
 def _gap_reason(mv: dict | None) -> str | None:
@@ -181,14 +197,17 @@ def _gap_reason(mv: dict | None) -> str | None:
 
 
 def _alt_lines(ev: dict, haircut: float, n_eff: float, old: dict | None) -> list[dict]:
-    """Пороги кефа «менше» по всіх лініях. old — висновок без пріора: тоді в кожному полі суворіше з двох значень."""
+    """Пороги кефа «менше» по лініях, що можуть стати ставкою. old — висновок без пріора: тоді в кожному полі суворіше з
+    двох значень. P і поріг «від» — з поправкою calibration, як рішення core_match (рішення власника 09.12.2026): у
+    ev["lines"] p сира, need = calibration.need. Лінії NO_ADVICE_LINES (18.5) ставкою не стають і не пропонуються."""
     z = _z_one_sided(max(len(ev["lines"]), 1))
     before = {x["line"]: x for x in old["alternative_lines"]} if old else {}
     out = []
     for line, p, _pl, need in ev["lines"]:
         o = before.get(line)
-        if not need or (old and not o):
+        if not need or (old and not o) or line in _cal.NO_ADVICE_LINES:
             continue
+        p = _cal.under(p)
         pa = max(p - haircut, 0.0)
         source = None
         if o:
@@ -202,8 +221,14 @@ def _alt_lines(ev: dict, haircut: float, n_eff: float, old: dict | None) -> list
 
 def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_ODDS_AGE_S, prior=None, haircut=None, level=None, over=None, dq=None, dq_strict=False, fair=None):
     """ev — результат core_match (з quoted-кефами). -> словник із висновком по матчу і по кожному запропонованому ринку.
+    Основа ймовірності — та сама, що в рішенні core_match (рішення власника 09.12.2026): на «менше» .5 з поправкою —
+    P з поправкою calibration (bets[i]["pc"]), тож ev, нижня межа й поріг «від» на одній основі. Ринки без поправки
+    (bets[i]["cal"] не True: фора, рахунок сету, цілі лінії, 18.5; запис без поля cal) — завжди NO_BET з причиною
+    cal_why.
     haircut: на скільки зменшити P(виграш) при оцінці нижньої межі; за замовчуванням data_haircut (за кількістю матчів слабшої,
-    без цієї частини, якщо ev["dog_prior"]) + рівень турніру.
+    без цієї частини, якщо ev["dog_prior"]) + рівень турніру. Поправка haircut діє поверх поправки calibration — рішення
+    головного агента 09.12.2026, чекає перевірки: так консервативніше, а validator показав, що для слабкої з < 10 матчів
+    завищення на 4.6–9 п.п. більше за середнє, яке виправляють KNOTS (тобто частково це враховано двічі).
     dq: рішення про допустимість даних (dataquality.decide / Live.decide_match) або None. Статус — окрема сутність: ймовірності й EV не змінюються;
     INSUFFICIENT_DATA забороняє ставку (NO_BET з причинами), CAUTION лише позначається (dq_strict=True теж блокує).
     over: {лінія: кеф на «більше»} для лінійного де-вігу тоталів (лише інформація, на рішення не впливає, крім попередження про розбіжність).
@@ -251,11 +276,13 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
     markets = []
     for i, b in enumerate(ev["bets"]):
         o = old["markets"][i] if old else None
+        b = _decision_view(b)
         with_prior = max(b["p"] - haircut, 0.0)
-        p, source = with_prior, None
+        raw_prior = max(b["p_raw"] - haircut, 0.0)          # сира модель після поправок: лише для порівняння з ринком
+        p, p_raw_adj, source = with_prior, raw_prior, None
         if o:
             source = "no_prior" if o["p_win_adjusted"] < with_prior else "prior"
-            p = min(with_prior, o["p_win_adjusted"])
+            p, p_raw_adj = min(with_prior, o["p_win_adjusted"]), min(raw_prior, o["p_raw_adjusted"])
             b = _strict_bet(b, o)
         eff = b["odds"] * (1.0 - tax)
         pp = b["pp"]
@@ -265,6 +292,8 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
         net = eff - 1.0
         f = min(MAX_KELLY_FRACTION * ev_low / net, MAX_STAKE_PCT) if (ev_low > 0 and net > 0) else 0.0
         reasons = list(gates)
+        if not b.get("cal"):                       # фора, сет, цілі лінії, 18.5 (і запис без поля cal): не ставка
+            reasons.append(b.get("cal_why") or "поправки calibration немає: ринок ставкою не стає")
         if b["e"] < CORE_MIN_EDGE:
             reasons.append(f"очікуваний результат {b['e']:+.1%} нижчий за поріг {CORE_MIN_EDGE:.0%}")
         if b["el"] < 0:
@@ -277,8 +306,10 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
         need_low = (1.0 - pp * r_push) / (p_low * (1.0 - tax)) if p_low > 0 else None
         floor = b.get("floor", b["need"] or 0.0)                              # поріг двигуна (EV і песимістична оцінка)
         min_bet = max(need_edge, need_low, floor) if need_edge and need_low else None
-        mv = _market_view(b, over, p, pp, fair)
-        gap = _gap_reason(_market_view(b, over, with_prior, pp, fair))      # за вищою з двох; без пріора перевірено в old
+        # Розбіжність з ринком — за сирою моделлю, як до 09.12.2026: поправка calibration знижує P, і та сама межа
+        # MARKET_GAP_PP за P з поправкою пропускала б більші розриви (поріг не змінювався рішенням власника).
+        mv = _market_view(b, over, p_raw_adj, pp, fair)
+        gap = _gap_reason(_market_view(b, over, raw_prior, pp, fair))      # за вищою з двох; без пріора — в old
         if gap:
             reasons.append(gap)
         if o and not o["eligible"] and not reasons:
@@ -288,9 +319,13 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
             "p_win": b["p"], "p_push": pp, "p_loss": p_loss, "p_win_lower": p_low,
             "book_implied": 1.0 / b["odds"], "fair_odds": (1.0 - pp) / b["p"] if b["p"] > 0 else None,
             "ev": b["e"], "ev_pessimistic": b["el"], "ev_lower_bound": ev_low,
-            # B-EV (15.11.2026): явні, самоузгоджені поля для журналу. ev == ev_model = EV(p_model) (за ним діє поріг CORE_MIN_EDGE, рішення НЕ змінено);
-            # ev_adjusted = EV(p_win_adjusted) (та сама формула, ймовірність після поправок: з неї складена межа похибки ev_lower_bound).
+            # B-EV (15.11.2026; основа з 09.12.2026): ev == ev_model = EV(p_model), за ним діє поріг CORE_MIN_EDGE.
+            # p_model — ймовірність рішення core_match: з поправкою calibration на «менше» .5 з поправкою, сира на решті
+            # ринків (ті ставкою не стають). p_raw — сира P моделі. ev_adjusted = EV(p_win_adjusted): та сама основа
+            # після поправок analyze (рівень, дані), з неї складена межа похибки ev_lower_bound.
             "p_model": b["p"], "ev_model": b["e"], "ev_adjusted": p * eff + pp * r_push - 1.0,
+            "p_raw": b["p_raw"], "p_raw_adjusted": p_raw_adj, "calibrated": bool(b.get("cal")),
+            "cal_why": b.get("cal_why") or "",
             "profit_if_win_per_unit": net, "breakeven_win_prob": b["be"], "min_odds": b["need"],
             "kelly_fraction": f, "decision": "BET" if not reasons else "NO_BET", "reasons": reasons,
             "min_odds_to_bet": min_bet, "p_win_adjusted": p, "market_view": mv,
@@ -330,6 +365,36 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
     }
 
 
+def _market_lines(x: dict, match_reasons: list) -> list[str]:
+    """Рядки висновку по одному ринку. Ринок без поправки calibration — лише показ (рішення власника 09.12.2026): його
+    поріг довідковий, рядка «ставка прийнятна з кефа» немає."""
+    tag = "✔ СТАВКА" if x["decision"] == "BET" else "✘ без ставки"
+    head = f"{tag}: {x['market']} @{x['odds']:.2f}"
+    cal = bool(x.get("calibrated"))
+    if x["min_odds"]:
+        win = f"{x['p_win']:.1%} з поправкою (модель {x['p_raw']:.1%})" if cal else f"{x['p_win']:.1%}"
+        ref = "" if cal else " (довідково: ставкою не стає)"
+        out = [f"{head} | виграш {win}, повернення {x['p_push']:.1%}, програш {x['p_loss']:.1%} | "
+               f"EV {x['ev']:+.1%} (песим. {x['ev_pessimistic']:+.1%}, "
+               f"з похибкою вибірки {x['ev_lower_bound']:+.1%}) | беззбитковий кеф {x['min_odds']:.2f}{ref}"]
+    else:
+        out = [f"{head} | EV {x['ev']:+.1%}"]
+    out += [f"      · {r}" for r in x["reasons"] if r not in match_reasons]
+    if x.get("p_source"):
+        out.append(f"      · взято оцінку {SOURCE_UA[x['p_source']]}: після поправок з пріором "
+                   f"{x['p_adjusted_with_prior']:.1%}, без пріора {x['p_adjusted_no_prior']:.1%}")
+    mv = x.get("market_view")
+    if mv:
+        pc = f", з поправкою calibration {x['p_win_adjusted']:.1%}" if cal else ""
+        out.append(f"      · ринок без маржі: менше {mv['market_p']:.1%} (маржа {mv['margin']:.1%}); "
+                   f"сира модель після поправок {mv['model_p']:.1%}{pc}")
+    if x.get("min_odds_to_bet") and cal:
+        ok = "кеф вище порога" if x["odds_margin_ok"] else "кеф нижче порога"
+        out.append(f"      · ставка прийнятна з кефа {x['min_odds_to_bet']:.2f} "
+                   f"(беззбитковий {x['min_odds']:.2f}); {ok}")
+    return out
+
+
 def render(a):
     """Короткий текст висновку."""
     out = [f"{a['match']} | {a['day']} | {a['surface'] or 'покриття ?'} | фаворитка: {a['favourite']}"]
@@ -357,23 +422,10 @@ def render(a):
     for g in a["match_level_reasons"]:
         out.append(f"  ✘ {g}")
     for x in a["markets"]:
-        tag = "✔ СТАВКА" if x["decision"] == "BET" else "✘ без ставки"
-        out.append(f"{tag}: {x['market']} @{x['odds']:.2f} | виграш {x['p_win']:.1%}, повернення {x['p_push']:.1%}, програш {x['p_loss']:.1%} | "
-                   f"EV {x['ev']:+.1%} (песим. {x['ev_pessimistic']:+.1%}, з похибкою вибірки {x['ev_lower_bound']:+.1%}) | "
-                   f"беззбитковий кеф {x['min_odds']:.2f}" if x["min_odds"] else f"{tag}: {x['market']} @{x['odds']:.2f} | EV {x['ev']:+.1%}")
-        for r in x["reasons"]:
-            if r not in a["match_level_reasons"]:
-                out.append(f"      · {r}")
-        if x.get("p_source"):
-            out.append(f"      · взято оцінку {SOURCE_UA[x['p_source']]}: після поправок з пріором {x['p_adjusted_with_prior']:.1%}, "
-                       f"без пріора {x['p_adjusted_no_prior']:.1%}")
-        mv = x.get("market_view")
-        if mv:
-            out.append(f"      · ринок без маржі: менше {mv['market_p']:.1%} (маржа {mv['margin']:.1%}); модель після поправок {x['p_win_adjusted']:.1%}")
-        if x.get("min_odds_to_bet"):
-            out.append(f"      · ставка прийнятна з кефа {x['min_odds_to_bet']:.2f} (беззбитковий {x['min_odds']:.2f}); {'кеф вище порога' if x['odds_margin_ok'] else 'кеф нижче порога'}")
+        out += _market_lines(x, a["match_level_reasons"])
     if not a["markets"]:
-        out.append("Кефів не дано: нижче мінімальний кеф «від» по лініях. Ставка неможлива без ціни.")
+        out.append("Кефів не дано: нижче мінімальний кеф «від» по лініях (P з поправкою calibration). "
+                   "Ставка неможлива без ціни.")
         for l in a["alternative_lines"]:
             src = f" (оцінка {SOURCE_UA[l['p_source']]})" if l.get("p_source") else ""
             out.append(f"  менше {l['line']:g}: {l['p_win']:.0%}, брати від {l['min_odds']:.2f}{src}")

@@ -47,6 +47,23 @@ class ParseTests(unittest.TestCase):
         tie = B.compare([(B.parse_quote("betclic 16.5=1.80"), ev(1.80)), (sb, ev(1.80))])
         self.assertEqual(tie["rows"][0]["best"], "superbet.pl")             # рівність -> порядок config.USER_BOOKS
 
+    def test_render_shows_why_market_without_calibration_is_not_a_bet(self):
+        """Рішення власника 09.12.2026: ринок без поправки calibration ставкою не стає — у таблиці поруч із ✘
+        видно чому."""
+        why = "фора: поправки calibration немає"
+        ev = {"bets": [{"kind": "H", "key": 6.5, "odds": 3.0, "e": 0.8, "el": 0.5, "ok": False, "p": 0.7, "cal": False,
+                        "cal_why": why},
+                       {"kind": "U", "key": 16.5, "odds": 1.9, "e": 0.02, "el": -0.05, "ok": False, "p": 0.7,
+                        "pc": 0.61,
+                        "cal": True, "cal_why": ""}], "best": None}
+        cmp = B.compare([(B.parse_quote("superbet 16.5=1.90 h6.5=3.0"), ev)])
+        txt = B.render(cmp)
+        line_h = next(x for x in txt.splitlines() if "фора" in x)
+        line_u = next(x for x in txt.splitlines() if "менше 16.5" in x)
+        self.assertIn(f"ставкою не стає: {why}", line_h)
+        self.assertNotIn("ставкою не стає", line_u)
+        self.assertIn("з поправкою calibration", txt)
+
 
 class QuoteCliTests(ModelCase):
     def test_card_compares_books_with_own_tax(self):
@@ -57,6 +74,17 @@ class QuoteCliTests(ModelCase):
         line = next(l for l in out.splitlines() if "менше 18.5:" in l and "★" in l)
         self.assertLess(line.index("Betclic"), line.index("Superbet"))      # 1.45·0.94 > 1.50·0.88
         self.assertIn("★ Betclic", line)
+
+    def test_card_compare_marks_line_18_5_as_not_a_bet(self):
+        code, out, err = run_cli("card", FAV_B, FAV_A, "--surface", "Hard", "--no-log",
+                                 "--quote", "superbet 18.5=3.00 16.5=3.00", "--quote", "betclic 18.5=3.00 tax=0.06")
+        self.assertEqual(code, 0, err)
+        cmp = out.split("ПОРІВНЯННЯ КОНТОР")[1]
+        line = next(x for x in cmp.splitlines() if "менше 18.5:" in x)
+        self.assertIn("ставкою не стає: лінія 18.5 ненадійна", line)
+        self.assertIn("✘", line)
+        self.assertNotIn("✔", line)
+        self.assertIn("НАЙКРАЩА СТАВКА ЗА ПРАВИЛОМ: менше 16.5", cmp)
 
     def test_card_bad_quote_fails_before_work(self):
         code, out, err = run_cli("card", FAV_B, FAV_A, "--no-log", "--quote", "sts 16.5=1.9")

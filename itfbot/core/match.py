@@ -1,7 +1,7 @@
 """Core Engine: оцінка одного матчу, друк картки, зіставлення імен."""
 import datetime, json, math, re, sys
 
-from .. import model
+from .. import calibration as _cal, model
 from ..config import (
     CAT_NAMES, CAT_W, CF_NAMES, CORE_HCP, CORE_LINES, CORE_MIN_EDGE, CORE_MIN_SCORE, CORE_MIN_SHARE, DAY_UA,
     DEFAULT_TAX, FAV_MIN_N, FULL_SHIFT, MAX_STAKE_PCT, ODDS_HI, ODDS_LO, PRIO_DAYS, PUSH_REFUND_FULL, STALE_DAYS, SURFACES, WIN_TAX_FROM,
@@ -139,6 +139,46 @@ def item_stage(it: dict) -> tuple[bool, bool]:
 NO_PRIOR_KEYS = ("mk", "ml", "share", "share_lo", "score", "verdict", "lines", "bets", "excl", "neg", "data", "conf")
 
 
+def _no_cal(kind: str, key: float | str, pu: dict) -> str:
+    """Чому ринок не стає ставкою ('' — стає, якщо пройде правило). Рішення власника 09.12.2026: ставка лише там, де є
+    поправка calibration, — «менше» на лініях .5 з CORE_LINES (mk["pu"]), крім calibration.NO_ADVICE_LINES."""
+    if kind == "U" and key in pu and key not in _cal.NO_ADVICE_LINES:
+        return ""
+    if kind == "H":
+        return "фора: поправки calibration немає"
+    if kind == "S":
+        return "рахунок 1-го сету: поправки calibration немає"
+    if kind == "U" and key in _cal.NO_ADVICE_LINES:
+        return f"лінія {key:g} ненадійна (рішення власника 26.11.2026)"
+    if kind == "U" and float(key) % 1 == 0:
+        return "ціла лінія з поверненням: поправки calibration немає"
+    return f"поза лініями {CORE_LINES[0]:g}–{CORE_LINES[-1]:g}: поправки calibration немає"
+
+
+def _bet_row(kind: str, key: float | str, o: float, p: float, pl: float, pp: float, ppl: float, tax: float,
+             r_push: float, why: str) -> dict:
+    """Кеф -> запис ev["bets"]. p, pl, pp, ppl — сирі P моделі: виграш і повернення, основна й песимістична (pl ≤ p).
+    Рішення власника 09.12.2026: на ринку з поправкою (why == '') EV, поріг «від», ok і q рахуються за pc = under(p),
+    plc = under(pl), як calibration.need; пороги правила ті самі. Решта ринків — сирі числа лише для показу,
+    ok=False."""
+    eff = o * (1.0 - tax)
+    if why:
+        pc = plc = None
+        wp, wpl = p, pl
+        need = max((1.0 + CORE_MIN_EDGE - pp * r_push) / (p * (1.0 - tax)),
+                   (1.0 - ppl * r_push) / (pl * (1.0 - tax))) if pl > 0.02 else None
+    else:
+        pc, plc = _cal.under(p), _cal.under(pl)
+        wp, wpl = pc, plc
+        need = _cal.need(p, pl, tax)
+    e, el = wp * eff + pp * r_push - 1.0, wpl * eff + ppl * r_push - 1.0      # EV на 1 zł: виграш·eff + повернення − 1
+    el = min(el, e)                                       # песимістичний EV не вищий за основний і на цілій лінії
+    b = eff - 1.0
+    return {"kind": kind, "key": key, "odds": o, "p": p, "pl": pl, "pc": pc, "plc": plc, "pp": pp, "ppl": ppl,
+            "be": (1.0 - pp * r_push) / eff, "e": e, "el": el, "need": need, "cal": not why, "cal_why": why,
+            "ok": not why and e >= CORE_MIN_EDGE and el >= 0.0, "q": (el * abs(el) / b) if b > 0 else -9.0}
+
+
 def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=None, quoted=None, tax=DEFAULT_TAX,
                bankroll=None, min_share=CORE_MIN_SHARE, min_score=CORE_MIN_SCORE, meta=None, manual=False, lvl=None,
                stage_known: bool = True):
@@ -147,7 +187,10 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
     qual: True = кваліфікація, False = основна сітка. stage_known=False (або qual=None) — стадія невідома: пріор
     слабкої бере клітинки «будь-яка стадія», решта (ознаки, ev["qual"]) бачить qual як є.
     Нічого не друкує: повертає словник для показу і журналу. Якщо пріор щось домішав, у ["no_prior"] лежить та сама
-    оцінка без нього (NO_PRIOR_KEYS); решта полів — з пріором."""
+    оцінка без нього (NO_PRIOR_KEYS); решта полів — з пріором.
+    Відбір (оцінка, частка, вердикти до КАНДИДАТ) — за сирою моделлю. Рішення про ставку (СТАВКА, розмір, поріг «від» у
+    lines і bets) — за P з поправкою calibration (рішення власника 09.12.2026); у lines і bets p/pl лишаються сирими,
+    поправлені — bets[i]["pc"/"plc"]. Ринки без поправки (_no_cal) показуються, але ok=False."""
     C, elo = ctx["C"], ctx["elo"]
     # Якщо база свіжа, дні рахуємо до дня матчу. Якщо стара, то перерву й навантаження міряємо до кінця бази:
     # інакше всі гравчині виглядали б так, ніби давно не грають, хоча база просто не знає їхніх свіжих матчів.
@@ -220,12 +263,12 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
         verdict = "СЛАБКИЙ"
     else:
         verdict = "КАНДИДАТ"
+    # lines: (лінія, сира P, сира песимістична, поріг «від» з поправкою calibration — як рішення про ставку, 09.12.2026)
     lines = []
     for L in CORE_LINES:
         p = mk["pu"][L]
         pl = min(ml["pu"][L], p)
-        need = max((1.0 + CORE_MIN_EDGE) / (p * (1.0 - tax)), 1.0 / (pl * (1.0 - tax))) if pl > 0.02 else None
-        lines.append((L, p, pl, need))
+        lines.append((L, p, pl, _cal.need(p, pl, tax)))
     bets, best, stake, cap = [], None, None, None
     r_push = 1.0 if PUSH_REFUND_FULL else 1.0 - tax          # скільки повертається при push (ціла лінія): частка від ставки
     for kind, key, o in (quoted or []):
@@ -237,13 +280,7 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
             pp, ppl = _mkt_push(dm, kind, key), _mkt_push(dl, kind, key)
             if pl >= p:                                       # песимістичний розподіл тут оптимістичніший: беремо основний
                 pl, ppl = p, pp                               # цілком, разом із поверненням (рішення власника 09.12.2026)
-        eff = o * (1.0 - tax)
-        b = eff - 1.0
-        e, el = p * eff + pp * r_push - 1.0, pl * eff + ppl * r_push - 1.0      # EV на 1 zł: виграш·eff + повернення − 1
-        el = min(el, e)                                       # песимістичний EV не вищий за основний і на цілій лінії
-        bets.append({"kind": kind, "key": key, "odds": o, "p": p, "pl": pl, "pp": pp, "ppl": ppl, "be": (1.0 - pp * r_push) / eff, "e": e, "el": el,
-                     "need": max((1.0 + CORE_MIN_EDGE - pp * r_push) / (p * (1.0 - tax)), (1.0 - ppl * r_push) / (pl * (1.0 - tax))) if pl > 0.02 else None,
-                     "ok": e >= CORE_MIN_EDGE and el >= 0.0, "q": (el * abs(el) / b) if b > 0 else -9.0})
+        bets.append(_bet_row(kind, key, o, p, pl, pp, ppl, tax, r_push, _no_cal(kind, key, mk["pu"])))
     if verdict == "КАНДИДАТ" and bets:
         good = [b for b in bets if b["ok"]]
         if good and D["n"] == 0:
@@ -262,7 +299,7 @@ def core_match(ctx, n1, n2, surf, day, qual=False, st1="ok", st2="ok", odds12=No
                 f"база закінчується за {day - ctx['day']} дн. до матчу" if day - ctx["day"] > 45 else \
                 "в однієї з гравчинь давно немає свіжих матчів у базі" if (F["days"] or 0) > 120 or (D["days"] or 0) > STALE_DAYS else ""
             cap_pct = MAX_STAKE_PCT * (0.5 if half else 1.0)
-            f = min(0.25 * best["el"] / (eff - 1.0), cap_pct)
+            f = min(0.25 * best["el"] / (eff - 1.0), cap_pct)    # ¼ Келлі за песимістичним EV з поправкою (plc)
             best["cap_pct"], best["cap_why"] = cap_pct, half
             cap = math.floor(WIN_TAX_FROM / eff)
             best["f"] = f
@@ -392,18 +429,24 @@ def core_print(ev, C, full=True):
         print(f"   пріор малознаної слабкої ({ev['dog_prior']}): домішано матчі {same}")
     else:
         print(f"\nТОТАЛИ: частота в {mk['n']:.0f} схожих матчах {src} з історії. Три кефи на кожну лінію (податок {tax:.0%}):")
-    print("   справедливий = 1 / імовірність; беззбитковий = той самий з податком; «від» = мінімально прийнятний:")
-    print(f"   очікуваний результат від +{CORE_MIN_EDGE:.0%} на ставку і не мінус у песимістичній оцінці.")
+    print("   модель → з поправкою calibration (за нею кефи й рішення про ставку);")
+    print("   справедливий = 1 / імовірність з поправкою; беззбитковий = той самий з податком;")
+    print(f"   «від» = мінімально прийнятний: очікуваний результат від +{CORE_MIN_EDGE:.0%} на ставку")
+    print("   і не мінус у песимістичній оцінці з поправкою.")
     if full:
         print("   (у матчі з двох сетів 6:x слабка бере щонайбільше: " + ", ".join(f"менше {L:g} = {int(L - 12.5)}" for L in CORE_LINES) + " геймів)")
     for L, p, pl, need in ev["lines"]:
+        pc = _cal.under(p)
         tail = f"від {need:.2f}" if need and need < 15 else "не ставити"
-        kf = f"справедливий {1.0 / p:.2f} · беззбитковий {1.0 / (p * (1.0 - tax)):.2f} · " if p > 0.02 and 1.0 / p < 30 else ""
-        print(f"   менше {L:g}: {p:>4.0%} (песимістично {pl:.0%})  →  {kf}{tail}")
+        if L in _cal.NO_ADVICE_LINES:
+            tail += " (лінія ненадійна: ставкою не стає)"
+        kf = (f"справедливий {1.0 / pc:.2f} · беззбитковий {1.0 / (pc * (1.0 - tax)):.2f} · "
+              if pc > 0.02 and 1.0 / pc < 30 else "")
+        print(f"   менше {L:g}: {p:>4.0%} → {pc:>4.0%} (песимістично {_cal.under(pl):.0%})  →  {kf}{tail}")
     if ev["lm_used"]:
         print("   окрема модель лінії (на перевірці точніша за частоту в схожих матчах): " + ", ".join(f"менше {L:g}" for L in ev["lm_used"])
               + ("; решта ліній: частота в схожих матчах" if len(ev["lm_used"]) < len(CORE_LINES) else ""))
-    fit = [(L, need) for L, p, pl, need in ev["lines"] if need and need <= ODDS_HI]
+    fit = [(L, need) for L, p, pl, need in ev["lines"] if need and need <= ODDS_HI and L not in _cal.NO_ADVICE_LINES]
     if fit:
         print(f"   у пріоритетному діапазоні кефів {ODDS_LO:.2f}–{ODDS_HI:.2f} правило можуть пройти ставки на: "
               + ", ".join(f"менше {L:g} (від {max(need, ODDS_LO):.2f})" for L, need in fit))
@@ -419,16 +462,25 @@ def core_print(ev, C, full=True):
     if p60 >= 0.05 and pl60 > 0.01:
         extra.append(f"1-й сет 6:0: {p60:.0%} (від {max((1.0 + CORE_MIN_EDGE) / (p60 * (1.0 - tax)), 1.0 / (pl60 * (1.0 - tax))):.2f})")
     if extra:
-        print("   інші ринки: " + " · ".join(extra))
+        print("   інші ринки (лише показ: поправки calibration немає, ставкою не стають): " + " · ".join(extra))
     for ln in _markets.card_lines(ev):
         print(ln)
     if ev["bets"]:
-        print(f"\nТВОЇ КЕФИ (податок {tax:.0%}; правило: очікуваний результат за моделлю від +{CORE_MIN_EDGE:.0%} на ставку і не мінус у песимістичній оцінці):")
+        print(f"\nТВОЇ КЕФИ (податок {tax:.0%}; правило: очікуваний результат з поправкою calibration "
+              f"від +{CORE_MIN_EDGE:.0%} на ставку і не мінус у песимістичній оцінці; "
+              "ставкою стає лише «менше» на лінії .5 з поправкою):")
         for b in ev["bets"]:
-            mark = "✔ проходить правило" if b["ok"] else "✘ не проходить"
             gap = f" | мінімально прийнятний {b['need']:.2f}, твій кеф {'вищий' if b['odds'] >= b['need'] else 'нижчий'} на {abs(b['odds'] - b['need']):.2f}" if b["need"] and b["need"] < 15 else ""
-            print(f"   {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f}: треба {b['be']:.1%}, модель {b['p']:.0%} (песимістично {b['pl']:.0%}) "
-                  f"→ очікуваний результат за моделлю {100 * b['e']:+.0f}% на ставку (песимістично {100 * b['el']:+.0f}%){gap}  {mark}")
+            if b.get("cal"):
+                mark = "✔ проходить правило" if b["ok"] else "✘ не проходить"
+                prob = f"модель {b['p']:.0%} → з поправкою {b['pc']:.0%} (песимістично {b['plc']:.0%})"
+                res = "очікуваний результат з поправкою"
+            else:
+                mark = f"✘ ставкою не стає: {b.get('cal_why') or 'поправки calibration немає'}"
+                prob = f"модель {b['p']:.0%} (песимістично {b['pl']:.0%})"
+                res = "очікуваний результат за сирою моделлю"
+            print(f"   {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f}: треба {b['be']:.1%}, {prob} "
+                  f"→ {res} {100 * b['e']:+.0f}% на ставку (песимістично {100 * b['el']:+.0f}%){gap}  {mark}")
         b = ev["best"]
         if b:
             txt = f"НАЙКРАЩА ЛІНІЯ: {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f}" + ("" if b["pri"] else " (кеф поза пріоритетним діапазоном)")
@@ -438,10 +490,14 @@ def core_print(ev, C, full=True):
                 txt += f" · ставка {ev['stake']:.0f} zł ({ev['stake'] / ev['bankroll']:.1%} банку)"
             else:
                 txt += f" · ставка {b['f']:.1%} банку"
-            print(txt + f" — це 1/4 Kelly за песимістичною оцінкою, стеля {b['cap_pct']:.0%} банку на матч"
+            print(txt + f" — це 1/4 Kelly за песимістичною оцінкою з поправкою, стеля {b['cap_pct']:.0%} банку на матч"
                   + (f" (удвічі нижча, бо {b['cap_why']})" if b["cap_why"] else ""))
             print("   Усі лінії одного матчу виграють і програють разом: це один ризик, тож ліміт спільний на весь матч.")
             print(f"   Податок 10%: на купоні з цим кефом тримай ставку до {ev['cap']} zł, інакше виплата перейде 2 280 zł.")
+        elif ev["verdict"] == "КАНДИДАТ БЕЗ ЦІНИ" and not any(b.get("cal") for b in ev["bets"]):
+            can = [L for L in CORE_LINES if L not in _cal.NO_ADVICE_LINES]
+            print("   Матч підходить під гіпотезу, але серед кефів немає «менше» на лінії з поправкою calibration "
+                  f"({can[0]:g}–{can[-1]:g}): лише вона може стати ставкою.")
         elif ev["verdict"] == "КАНДИДАТ БЕЗ ЦІНИ":
             print("   Матч підходить під гіпотезу, але за цими кефами правило не проходить: пропустити.")
         elif ev["verdict"] == "КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ":
