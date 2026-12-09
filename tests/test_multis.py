@@ -134,27 +134,33 @@ class Output(CoreBase):
         with mock.patch.object(T, "_db_gaps", lambda ctx: ""):
             return T._tg_messages({"усього": 40}, evs, 0, 0, {"day": DAY}, TAX, DAY)
 
-    def test_telegram_summary_has_doubles_and_message_count_is_unchanged(self):
-        evs = [ev("Anna Strong", "Bea Weak", hhmm="11:30"), ev("Cleo Top", "Dana Low", hhmm="13:00"),
-               ev("Eva Fine", "Fay Few", hhmm="14:00", n_dog=3)]                                  # ⚪: у експрес не йде
+    def test_telegram_summary_has_no_doubles(self):
+        """Рішення власника 08.12.2026: у Telegram немає кефів, тож і експресів; вони лишились у консолі."""
+        evs = [ev("Anna Strong", "Bea Weak", hhmm="11:30"), ev("Cleo Top", "Dana Low", hhmm="13:00")]
+        self.assertEqual(len(M.doubles(evs, TAX)), 1)                                            # експрес є ...
         head, *one = self.tg(evs)
-        self.assertEqual(len(one), 2)                                                            # ⚪ в чат не идёт (30.11.2026)
-        self.assertIn("Экспрессы из 2 матчей", head)
-        lines = [ln for ln in head.splitlines() if ln.startswith("• ")]
-        self.assertEqual(len(lines), 1)
-        self.assertRegex(lines[0], r"^• 11:30 Strong <\d+\.5 от \d\.\d\d \+ 13:00 Top <")
-        self.assertNotIn("Few", lines[0])
-        head, = self.tg([evs[0]])[:1]
-        self.assertNotIn("Экспрессы", head)
+        self.assertEqual(len(one), 2)
+        self.assertNotIn("Экспресс", head)                                                       # ... але не в чаті
+        self.assertFalse([ln for ln in head.splitlines() if ln.startswith("• ")])
 
     def test_core_console_prints_doubles_section(self):
+        def strong(fav, dog, n_dog=20):
+            e = ev(fav, dog, n_dog=n_dog)
+            e.update(F={"n": 40, "age": 3}, mk=dict(e["mk"], n=600, n_eff=600))
+            e["D"]["age"] = 3
+            return e
+
         def fake(evs, tax, ok=None, k=5):
             self.assertTrue(evs)
             from itfbot.core.match import _is_sel
             self.assertTrue(all(_is_sel(x["verdict"]) for x in evs))                             # лише відібрані матчі (top)
-            self.assertIsNotNone(ok)                                                             # консоль фільтрує ⚪ так само, як Telegram
-            self.assertFalse(ok(ev("Eva Fine", "Fay Few", n_dog=3)))
-            self.assertTrue(ok(ev("Anna Strong", "Bea Weak")))
+            self.assertIsNotNone(ok)                                   # ноги лише з рейтингом даних 🟢 або 🟡 (08.12.2026)
+            self.assertFalse(ok(strong("Eva Fine", "Fay Few", n_dog=0)))                          # 🔵: 0 матчів
+            self.assertFalse(ok(strong("Eva Fine", "Fay Few", n_dog=9)))                          # 🔵 навіть з 90+
+            self.assertTrue(ok(strong("Anna Strong", "Bea Weak")))
+            red = strong("Anna Strong", "Bea Weak")
+            red["meta"]["st"] = ("amb", "ok")                                                   # неоднозначне ім'я — 🔴
+            self.assertFalse(ok(red))
             e = evs[0]
             lg = {"e": e, "line": 16.5, "need": 1.70}
             return [{"legs": (lg, lg), "p": 0.5, "need": 2.89, "odds": None, "ev": None, "ok": False}]

@@ -10,10 +10,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # функція -> куди пише
 REVIEWED = {
-    "itfbot/auto.py:_auto_run": "data/fs_raw_*.json — сирий JSON; schedule.json (atomic_write)",
+    "itfbot/auto.py:_fetch_results": "data/fs_raw_*.json — сирий JSON (винесено з _auto_run без змін)",
+    "itfbot/auto.py:_fetch_schedule": "schedule.json (atomic_write; винесено з _auto_run без змін)",
     "itfbot/cli.py:<module>": "os.open(os.devnull) в обробнику BrokenPipe",
     "itfbot/core_cmds.py:_append_run": "core_runs.csv у корені",
     "itfbot/data.py:download": "data/*.csv з архіву Sackmann (atomic_write)",
+    "itfbot/data.py:write_history_csv":
+        "новий data/wta_*.csv (без '_fs_') від tools/import_wta.py — історія WTA у форматі Sackmann "
+        "(atomic_new_csv, без перезапису)",
     "itfbot/integrations/apify.py:_actor_run": "data/.cp_last_run (номер запуску)",
     "itfbot/integrations/apify.py:_sol_save_odds": "odds_history.csv у корені",
     "itfbot/integrations/apify.py:_sol_mark": "data/.sol_players.json — кеш гравчинь (atomic_write)",
@@ -34,6 +38,11 @@ REVIEWED = {
     "itfbot/model.py:build": "model.json / dq.json",
     "itfbot/players.py:append_alias": "aliases.csv",
     "itfbot/research.py:ensure_template": "research_add.csv у корені, лише шапка (atomic_new_csv, наявний не перезаписує)",
+    "itfbot/research.py:ensure_junior_template":
+        "research_add_junior.csv у корені, лише шапка (atomic_new_csv, наявний не перезаписує)",
+    "itfbot/research.py:_write_junior":
+        "новий data/junior/wta_junior_*.csv від research-add --junior (atomic_new_csv, без перезапису); "
+        "підпапка: load_matches і build її не читають",
     "itfbot/research.py:write_sheet": "research.csv у корені, переписується щоразу (atomic_write)",
     "itfbot/util.py:atomic_new_csv": "допоміжна (виклики перевірено вище)",
     "itfbot/util.py:atomic_write": "допоміжна",

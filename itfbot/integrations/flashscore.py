@@ -78,13 +78,21 @@ def _fs_resolve(name, idx):
     return name, False
 
 
-def _fs_level(it):
+FS_HEADER = ["tourney_date", "tourney_name", "tourney_level", "surface", "winner_name", "loser_name", "score", "best_of",
+             "winner_rank", "loser_rank", "round", "match_id"]
+ITF_NAME = re.compile(r"^\s*[WM](\d+)", re.I)        # назва турніру ITF: 'W15 Antalya' -> '15'
+WTA_CODES = ("C", "I", "P", "PM", "G", "D", "F")    # рівні WTA, як у Sackmann: 125, 250, 500, 1000, GS, BJK Cup, Finals
+
+
+def _fs_level(it: dict, wta: bool = False) -> str:
     """Рівень турніру для колонки tourney_level: явний із джерела (Cito: '15', '75', 'C' = WTA 125) або з назви ('W15 Antalya' -> '15');
-    інакше 'S' (невідомо, як і раніше). Потрібен ознаці рівня турніру в моделі (T-026)."""
+    інакше 'S' (невідомо, як і раніше). Потрібен ознаці рівня турніру в моделі (T-026).
+    wta=True (research-add або tools/import_wta.py: рівень уже перевірено) — приймаються й I, P, PM, G. Для Cito та інших джерел — лише цифри
+    і 'C', як раніше: Cito шле й інші літери ('I', 'D', 'F'), значення яких не звірено."""
     lv = str(it.get("level") or "").strip().upper()
-    if lv.isdigit() or lv == "C":
+    if lv.isdigit() or lv == "C" or wta and lv in WTA_CODES:
         return lv
-    m_ = re.match(r"^\s*[WM](\d+)", str(it.get("tournament") or ""), re.I)
+    m_ = ITF_NAME.match(str(it.get("tournament") or ""))
     return m_.group(1) if m_ else "S"
 
 
@@ -112,11 +120,14 @@ def _read_results(path: str) -> list[dict]:
 def import_flashscore_cmd(a):
     """a.file — JSON або CSV зі скрапера. Необов'язкові (research-add): a.items — уже готові матчі замість файлу,
     a.tag — мітка в назві нового CSV ('fs' -> wta_matches_fs_<дата>.csv; має починатись з 'fs': так load_matches знає,
-    що дата точна); a.manual — імена вже строго зіставлені (тут не вгадуються), а раунд береться з roundCode."""
+    що дата точна); a.manual — імена вже строго зіставлені (тут не вгадуються), а раунд береться з roundCode;
+    a.wta_levels — рівні WTA (I, P, PM, G) у полі level уже перевірено (tools/import_wta.py): приймаються, як у manual,
+    а імена зіставляються звичайно. Без нього (Cito, Apify) рівень — як раніше."""
     items = getattr(a, "items", None)
     if items is None:
         items = _read_results(a.file)
     tag, manual = getattr(a, "tag", "fs"), getattr(a, "manual", False)
+    wta_levels = manual or getattr(a, "wta_levels", False)
     os.makedirs(DATA_DIR, exist_ok=True)
     idxs, have_model = {}, os.path.exists(MODEL_FILE)
     if have_model:
@@ -189,12 +200,12 @@ def import_flashscore_cmd(a):
         sf = str(it.get("surface", "")).lower()
         surf = "Clay" if "clay" in sf else "Grass" if "grass" in sf else "Carpet" if "carpet" in sf else "Hard" if "hard" in sf else ""
         rnd = it["roundCode"] if manual else "Q" if _truthy(it.get("isQualification")) else ""
-        out[key].append([d, it.get("tournament", ""), _fs_level(it), surf, wn, ln, score, 3, "", "", rnd, mid])
+        out[key].append([d, it.get("tournament", ""), _fs_level(it, wta_levels), surf, wn, ln, score, 3, "", "", rnd, mid])
         st["додано"] += 1
         if mid:
             seen.add(mid)
     stamp = datetime.date.today().strftime("%Y%m%d")
-    header = ["tourney_date", "tourney_name", "tourney_level", "surface", "winner_name", "loser_name", "score", "best_of", "winner_rank", "loser_rank", "round", "match_id"]
+    header = FS_HEADER
     for key, rows in out.items():
         if not rows:
             continue

@@ -9,7 +9,9 @@ from ..core.distributions import _mkt_name
 from ..core.match import _core_index, core_ctx, core_match, item_stage
 from ..core.state import NoCore, _dstr, _me
 from ..scope import classify_draw
-from .telegram import _mark, tg_send
+from .. import junior as _junior
+from .. import pick as _pick
+from .telegram import tg_send
 from ..util import _surf_norm, atomic_write
 from ..util import decode_secret as _op_decode_key
 
@@ -810,9 +812,11 @@ def recheck_cmd(a):
         w["rechecked"] = stamp
         if g is None:
             continue
-        ev = core_match(ctx, w["n1"], w["n2"], w["surf"], w["day"], w["q"], w["s1"], w["s2"], g["odds12"], g["quoted"],
-                        a.tax, a.bankroll, a.min_share, a.min_score, {"when": w["when"], "t": w["t"], "src": g["book"]},
-                        stage_known=w.get("qk", True))
+        meta = {"when": w["when"], "t": w["t"], "src": g["book"], "st": (w["s1"], w["s2"])}
+        # як ранковий відбір: з юніорськими матчами, захисти за дорослими (junior.evaluate; рішення власника 08.12.2026)
+        ev = _junior.evaluate(ctx, w["n1"], w["n2"], w["day"], lambda c, w=w, g=g, meta=meta: core_match(
+            c, w["n1"], w["n2"], w["surf"], w["day"], w["q"], w["s1"], w["s2"], g["odds12"], g["quoted"],
+            a.tax, a.bankroll, a.min_share, a.min_score, meta, stage_known=w.get("qk", True)))
         was = w.get("lines") or {}
         now_l = {f"{k:g}": v for k, v in (g.get("all") or {}).items()}
         moves = [f"<{L} {was[L]:.2f}→{now_l[L]:.2f}" for L in sorted(now_l, key=float) if L in was and abs(was[L] - now_l[L]) > 0.005]
@@ -822,12 +826,11 @@ def recheck_cmd(a):
         w["lines"], w["book"] = now_l, g["book"]
         was_best = bool(w.get("best"))
         w["best"] = bool(ev["best"])
-        chat = _mark(ev, a.tax) == "🟢"          # в чат только зелёные (решение владельца 30.11.2026); консоль показывает все
+        chat = _pick.reliability(ev)[1] != _pick.RED     # в чат 🟢, 🟡 и 🔵 по надёжности данных (08.12.2026); консоль — все
         if was_best and not ev["best"]:
             txt = f"✘ СИГНАЛ СКАСОВАНО: вранішня ставка більше не проходить перевірку ({ev['verdict']})"
-            print("      " + txt)
-            if chat:
-                msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{txt}")
+            print("      " + txt)                      # скасування — у чат за будь-якого кольору (09.12.2026)
+            msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{txt}")
         if ev["best"]:
             b = ev["best"]
             txt = (f"✔ СТАВКА: {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f} ({g['book']}), очікуваний результат {100 * b['e']:+.0f}% "

@@ -26,11 +26,6 @@ def table(cells):
     return mock.patch.object(ref, "CELLS", cells)
 
 
-def market_filter(on: bool = True):
-    """Фільтр за лініями контор у Telegram (з 08.12.2026 вимкнений за замовчуванням)."""
-    return mock.patch.object(T, "MARKET_FILTER", on)
-
-
 def tight_ev():
     """fake_ev з песимістичною P близько до основної: поріг 16.5 потрапляє в діапазон ★."""
     ev = fake_ev(TODAY, 0.75)
@@ -136,7 +131,6 @@ class Advice(unittest.TestCase):
         self.assertAlmostEqual(cal.real_price(dict(ev, real=[(16.5, free + 0.01, 0.0)]), 16.5, k, TAX), free + 0.01)
         self.assertIsNone(cal.real_price(dict(ev, real=[(15.5, 50.0, 0.0)]), 16.5, k, TAX))
 
-    @market_filter()
     def test_multis_take_no_unreachable_leg(self):
         e = tg_ev("12:00", 0.80)
         with table({}):
@@ -144,59 +138,35 @@ class Advice(unittest.TestCase):
         self.assertIsNotNone(leg)
         with table(flat(1.01, 1.02)):
             self.assertIsNone(M.leg(e, TAX))
-            self.assertEqual(T._mark(e, TAX), "⚪")
             e["bets"] = [{"kind": "U", "key": leg["line"], "odds": leg["need"] + 0.01}]
             self.assertEqual(M.leg(e, TAX)["line"], leg["line"])
-            self.assertEqual(T._mark(e, TAX), "🟢")
 
 
-class TelegramTotals(unittest.TestCase):
-    def totals(self, e):
-        tot = T._match_msg(e, TAX).split("📊 ТОТАЛ ГЕЙМОВ")[1].split("\n\n")[0]
-        self.assertNotIn("%", tot)                                            # T-029: у тоталі без відсотків
-        return tot
+class TelegramWithoutOdds(unittest.TestCase):
+    """З 08.12.2026 (рішення власника) повідомлення матчу без кефів: таблиця ринку на нього не впливає."""
 
-    @market_filter()
-    def test_unreachable_under_is_hidden_over_stays(self):
+    def test_message_has_no_odds_or_market_notes_whatever_the_table(self):
         e = tg_ev("12:00", 0.55)
-        with table({}):
-            free = self.totals(e)
-        with table(flat(1.01, 1.02)):
-            tot = self.totals(e)
-        self.assertIn("меньше → ", free)
-        self.assertNotIn("меньше", tot)
-        over = [s for ln in free.splitlines() for s in ln.split(": ", 1)[-1].split(" | ") if s.startswith("больше")]
-        self.assertEqual(over, [ln.split(": ", 1)[-1] for ln in tot.splitlines() if ln])
+        msgs = []
+        for cells in ({}, flat(1.01, 1.02), flat(2.0, 9.0)):
+            with table(cells):
+                msgs.append(T._match_msg(e))
+        self.assertEqual(len(set(msgs)), 1)                       # таблиця market_ref повідомлення не змінює
+        for s in ("→", "обычно", "нет данных о рынке", "сейчас есть"):
+            self.assertNotIn(s, msgs[0])
+        self.assertLess(len(msgs[0]), 3800)
 
-    def test_filter_off_keeps_unreachable_under_and_green(self):
+    def test_bookmaker_quote_does_not_reach_the_message(self):
         e = tg_ev("12:00", 0.55)
-        with table(flat(1.01, 1.02)), market_filter(False):
-            tot = self.totals(e)
-            self.assertEqual(M.leg(e, TAX), None)                             # експреси від перемикача не залежать
-            self.assertEqual(T._mark(e, TAX), "🟢")
-            self.assertEqual(T._mark(tg_ev("12:00", 0.55, n_dog=T.DOG_MIN_N - 1), TAX), "⚪")
-            self.assertEqual(T._mark(tg_ev("12:00", 0.55, conf="низька"), TAX), "🟡")
-        self.assertRegex(tot, r"15\.5: меньше → \d\.\d\d \(обычно 1\.01, до 1\.02\)")
-
-    def test_market_note_and_no_data(self):
-        e = tg_ev("12:00", 0.55)
-        with table(flat(2.0, 9.0, lines=(16.5,))):
-            tot = self.totals(e)
-        self.assertRegex(tot, r"16\.5: меньше → \d\.\d\d \(обычно 2\.00, до 9\.00\) \| больше → \d\.\d\d(\n|$)")
-        self.assertRegex(tot, r"15\.5: меньше → \d\.\d\d \(нет данных о рынке\) \| ")
-
-    @market_filter()
-    def test_real_odds_keep_the_side(self):
-        e = tg_ev("12:00", 0.55)
+        plain = T._match_msg(e)
+        e["bets"] = [{"kind": "U", "key": 16.5, "odds": 1.60}]
+        self.assertEqual(T._match_msg(e), plain)
         e["bets"] = [{"kind": "U", "key": 16.5, "odds": 4.0}]
-        with table(flat(1.01, 1.02)):
-            tot = self.totals(e)
-        self.assertRegex(tot, r"16\.5: меньше → \d\.\d\d \(обычно 1\.01, до 1\.02; сейчас есть @4\.00\)")
-        self.assertNotRegex(tot, r"15\.5: меньше")
-
-    def test_match_message_fits_one_part(self):
-        with table(flat(2.0, 9.0)):
-            self.assertLess(len(T._match_msg(tg_ev("12:00", 0.55), TAX)), 3800)
+        msg = T._match_msg(e)                                # рішення власника 08.12.2026: лише попередження без чисел кефа
+        warn = "\n⚠ Рынок оценивает «меньше 16.5» намного ниже модели — проверь новости и состав"
+        self.assertIn(warn, msg)
+        self.assertEqual(msg.replace(warn, ""), plain)
+        self.assertNotIn("4.0", msg)
 
 
 class CardQuote(CoreBase):

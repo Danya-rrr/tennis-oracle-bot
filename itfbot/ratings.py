@@ -4,6 +4,8 @@ from collections import defaultdict
 
 from .config import MIN_SURFACE_N, START_ELO, SURFACES, SURF_WEIGHT, TENDENCY_K
 
+GSHARE_SLOPE = 0.55          # запасна лінійна формула частки геймів фаворита від імовірності перемоги (Totals.p_game)
+
 
 # ---------- Elo (хто виграє) ----------
 class Elo:
@@ -124,7 +126,7 @@ class Totals:
         n, sm = self.gshare.get(f"{tour}|{b}", [0, 0.0])
         if n >= 200:
             return sm / n
-        return 0.5 + 0.55 * (p_fav - 0.5)
+        return 0.5 + GSHARE_SLOPE * (p_fav - 0.5)
 
     def p_under_base(self, tour, bo, line):
         return self._pu((tour, bo, "*", -1), line, 0.0)

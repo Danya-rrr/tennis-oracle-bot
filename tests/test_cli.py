@@ -31,7 +31,7 @@ class Dispatcher(unittest.TestCase):
 
     def test_help_for_every_command(self):
         cmds = commands_from_help()
-        self.assertEqual(len(cmds), 28, cmds)
+        self.assertEqual(len(cmds), 29, cmds)                  # + forecast (08.12.2026)
         for c in cmds:
             code, out, err = run_cli(c, "--help")
             self.assertEqual(code, 0, (c, err))

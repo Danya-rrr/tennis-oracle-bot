@@ -1,10 +1,11 @@
 """research / research-add на синтетичній базі: відбір пар, пробіли, бюджет, research.csv, ручне введення матчів.
 Мережа заблокована helpers.Sandbox; FakeNet тут не потрібен: жодна з команд у мережу не ходить."""
-import contextlib, csv, datetime, glob, io, json, os, unittest
+import argparse, contextlib, csv, datetime, glob, io, json, os, unittest
 from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, future_iso, run_cli
-from itfbot import core_cmds, research
+from itfbot import core_cmds, junior, research
+from itfbot.integrations.flashscore import FS_HEADER
 from itfbot import research_names as nm
 from itfbot.core.match import _core_index, core_ctx
 from itfbot.data import load_matches
@@ -27,7 +28,7 @@ def item(home, away, **kw):
 class ResearchBase(ModelCase):
     def setUp(self):
         for pat in (("data", "*_fs_*"), ("data", ".fs_seen"), ("data", ".sol_players.json"), ("research*.csv",),
-                    ("schedule.json",), ("add.csv",)):
+                    ("schedule.json",), ("add.csv",), ("data", "junior", "*.csv")):
             for f in glob.glob(self.path(*pat)):
                 os.remove(f)
 
@@ -51,6 +52,15 @@ class ResearchBase(ModelCase):
             with open(fn, newline="", encoding="utf-8") as f:
                 out += list(csv.DictReader(f))
         return out
+
+    def write_data(self, matches, name="wta_matches_fs_x.csv"):
+        """Свіжий імпорт, про який model.json ще не знає: [(дата, переможниця, суперниця, рахунок)]."""
+        with open(self.path("data", name), "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["tourney_date", "tourney_name", "tourney_level", "surface", "winner_name", "loser_name",
+                        "score"])
+            for d, win, lose, score in matches:
+                w.writerow([d.replace("-", ""), "W15 Old", "15", "Hard", win, lose, score])
 
 
 def side(name, n=30, age=5, day=0):
@@ -119,6 +129,39 @@ class Selection(ResearchBase):
             json.dump({"Best B.": ago(20), "Cand B.": ago(21)}, f)
         self.assertEqual(research.fill_list(res, 100.0)[0], names[1:])     # 20 днів тому: пропустити, 21: уже можна
 
+    def test_fill_list_takes_worse_gap_first_even_if_strong_listed_first(self):
+        """--prepare кладе в пару сильну першою (_prep_pair); бюджет усе одно йде спершу на серйозніший пробіл."""
+        strong = research.Player("S A.", "S A.", False, 5, 1, ("stale",), "давно")
+        weak = research.Player("W B.", "W B.", True, 0, 0, ("none",), "немає в базі")
+        res = research.Research([research.ResearchPair({"score": 70}, research.WHY_SHARE, (strong, weak))], {}, 1, {}, [])
+        self.assertEqual(research.fill_list(res, PRICE)[0], ["W B."])
+
+    def test_gaps_use_adult_matches_when_juniors_applied(self):
+        """Рішення власника 08.12.2026: пробіли, research.csv і fill_list — за дорослим профілем (ev["alt"]). Гравчиня
+        з 8 дорослими матчами (останній 200 дн. тому) і 6 свіжими юніорськими лишається з пробілами few і stale."""
+        d, marker = self.DAY, {"juniors": "так"}
+        fav, adult = side("Jun A.", day=d), side("Jun B.", n=8, age=200, day=d)
+        with_jun = side("Jun B.", n=8 + 2, age=10, day=d)                 # floor(0.4·6) = 2 і свіжий останній матч
+
+        def fake_match(ctx, n1, n2, surf, day, *a, **k):
+            D = with_jun if ctx is marker else adult
+            return {"n1": n1, "n2": n2, "fav": n1, "dog": n2, "F": fav, "D": D, "day": day, "score": 80,
+                    "verdict": "КАНДИДАТ", "meta": k.get("meta") or a[-1], "wd": 0, "excl": [], "conf": "середня",
+                    "best": None}
+        with mock.patch.object(core_cmds, "core_match", fake_match),                 mock.patch.object(core_cmds, "_resolve_sched", lambda nm, ctx: (nm, "ok")),                 mock.patch.object(junior, "apply", lambda ctx, n1, n2, s, day, j: (marker, {"Jun B.": 6})):
+            res = research.assess_schedule([item("Jun A.", "Jun B.")], ctx=core_ctx())
+        rp, = res.pairs
+        self.assertEqual(rp.ev["D"], with_jun)                              # прогноз — з юніорськими
+        weak = next(p for p in rp.players if p.weak)
+        self.assertEqual((weak.name, weak.gaps, weak.n, weak.last), ("Jun B.", ("few", "stale"), 8, d - 200))
+        self.assertEqual(research.fill_list(res, 100.0)[0], ["Jun B."])
+        self.assertEqual(research.write_sheet(res), 1)
+        with open(self.path("research.csv"), newline="", encoding="utf-8-sig") as f:
+            r, = list(csv.DictReader(f))
+        self.assertEqual((r["player"], r["matches_in_db"], r["last_match"]),
+                         ("Jun B.", "8", datetime.date.fromordinal(d - 200).isoformat()))
+        self.assertIn("матчів у базі 8", r["gaps"])
+
     def test_sheet(self):
         res = self.assess()
         self.assertEqual(research.write_sheet(res), 5)
@@ -174,7 +217,7 @@ class ResearchCommand(ResearchBase):
             self.assertFalse(os.path.exists(self.path(f)), f)
         self.assertTrue(os.path.exists(self.path("research.csv")))
         with open(self.path("research_add.csv"), encoding="utf-8") as f:
-            self.assertEqual(f.read().strip(), "date,tournament,surface,winner,loser,score,round,qual,new")
+            self.assertEqual(f.read().strip(), "date,tournament,surface,winner,loser,score,round,qual,new,level")
 
     def test_existing_template_is_kept(self):
         self.schedule([])
@@ -191,8 +234,8 @@ class ResearchCommand(ResearchBase):
 
 
 def row(winner=NEW, loser=FAV_A, score="6-1 6-2", date=None, rnd="R32", qual="", tn="W15 Antalya", surf="clay",
-        new=""):
-    return [date or ago(3), tn, surf, winner, loser, score, rnd, qual, new]
+        new="", level=""):
+    return [date or ago(3), tn, surf, winner, loser, score, rnd, qual, new, level]
 
 
 def known(*names):
@@ -255,15 +298,6 @@ class ResearchAdd(ResearchBase):
         code, _out, err = run_cli("research-add", self.add_file([row()], delimiter=";"))
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.manual_rows()), 1)
-
-    def write_data(self, matches, name="wta_matches_fs_x.csv"):
-        """Свіжий імпорт, про який model.json ще не знає: [(дата, переможниця, суперниця, рахунок)]."""
-        with open(self.path("data", name), "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["tourney_date", "tourney_name", "tourney_level", "surface", "winner_name", "loser_name",
-                        "score"])
-            for d, win, lose, score in matches:
-                w.writerow([d.replace("-", ""), "W15 Old", "15", "Hard", win, lose, score])
 
     def refused(self, rows, *needles):
         before = self.manual_rows()
@@ -391,6 +425,186 @@ class ResearchAdd(ResearchBase):
 
     def test_two_new_marks_with_swapped_words_are_refused(self):
         self.refused([row(winner=NEW, new="winner"), row(winner="Newgirl Zed", new="winner", date=ago(40))], "рядок 3:")
+
+
+class ResearchAddLevel(ResearchBase):
+    """Колонка level: матч WTA має записатися з кодом рівня WTA, а не 'S' (load_matches вважав би 'S' за ITF)."""
+
+    def test_levels_are_mapped_and_wta_is_not_itf(self):
+        cases = [("WTA250", "I"), ("wta 500", "P"), ("WTA 1000", "PM"), ("Grand Slam", "G"), ("gs", "G"),
+                 ("WTA125", "C"), ("pm", "PM"), ("i", "I"), ("W15", "15"), ("15", "15"), ("W100", "100")]
+        rows = [row(winner=FAV_B, loser=FAV_A, tn=f"Open{i}", level=lv, date=ago(3 + 15 * i))
+                for i, (lv, _code) in enumerate(cases)]
+        code, out, err = run_cli("research-add", self.add_file(rows))
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"Додано матчів: {len(cases)}", out)
+        got = {r["tourney_name"]: r["tourney_level"] for r in self.manual_rows()}
+        self.assertEqual(got, {f"Open{i}": code for i, (_lv, code) in enumerate(cases)})
+        by = {m["date"]: m for m in load_matches() if m["fs"] and m["w"] == FAV_B and m["l"] == FAV_A}
+        for i, (lv, want) in enumerate(cases):
+            m = by[int(ago(3 + 15 * i).replace("-", ""))]
+            self.assertEqual((m["lvl"], m["itf"]), (want, want.isdigit()), lv)
+
+    def test_itf_without_level_is_as_before(self):
+        code, _out, err = run_cli("research-add", self.add_file([row(), row(winner=FAV_B, tn="w35 Monastir",
+                                                                            date=ago(30))]))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([r["tourney_level"] for r in self.manual_rows()], ["15", "35"])
+        self.assertTrue(all(m["itf"] for m in load_matches() if m["fs"]))
+
+    def test_bad_or_missing_level_writes_nothing(self):
+        bad = [row(tn="WTA Hua Hin"), row(tn="Hua Hin", level="WTA300"), row(tn="Hua Hin", level="125"),
+               row(tn="W15 Antalya", level="J300")]
+        code, _out, err = run_cli("research-add", self.add_file([row()] + bad))
+        self.assertNotEqual(code, 0)
+        self.assertIn("рядок 3: турнір «WTA Hua Hin» не схожий на ITF (W15 …): вкажи level (WTA250…, GS, BJK, W15)", err)
+        self.assertIn("рядок 4: level «WTA300»", err)
+        self.assertIn("рядок 5: level «125»", err)
+        self.assertIn("рядок 6: level «J300»", err)
+        self.assertNotIn("рядок 2:", err)
+        self.assertEqual(self.manual_files(), [])
+
+    def test_wta_codes_only_for_manual_import(self):
+        from itfbot.integrations.flashscore import _fs_level
+        for lv in ("I", "P", "PM", "G"):                  # Cito та інші джерела: як раніше, за назвою або 'S'
+            self.assertEqual(_fs_level({"level": lv, "tournament": "Hua Hin"}), "S")
+            self.assertEqual(_fs_level({"level": lv, "tournament": "W35 Hua Hin"}), "35")
+            self.assertEqual(_fs_level({"level": lv, "tournament": "Hua Hin"}, True), lv)
+        self.assertEqual(_fs_level({"level": "C", "tournament": "Hua Hin"}), "C")
+        self.assertEqual(_fs_level({"level": "D", "tournament": "Hua Hin"}, True), "D")       # BJK Cup (09.12.2026)
+        self.assertEqual(_fs_level({"level": "D", "tournament": "Hua Hin"}), "S")             # Cito — як раніше
+        self.assertEqual(_fs_level({"level": "X", "tournament": "Hua Hin"}, True), "S")
+
+    def test_bjk_cup_and_finals_levels(self):
+        rows = [row(winner=FAV_B, loser=FAV_A, tn="BJK Cup Group II", level="BJK"),
+                row(winner=FAV_B, loser=FAV_A, tn="WTA Finals", level="finals", date=ago(30))]
+        code, _out, err = run_cli("research-add", self.add_file(rows))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(r["tourney_level"] for r in self.manual_rows()), ["D", "F"])
+        self.assertFalse(any(m["itf"] for m in load_matches() if m["fs"]))
+
+    def test_old_row_without_level_already_in_base_is_skipped(self):
+        """forecast щодня проганяє весь research_add.csv: старий рядок без level (до 08.12.2026), чий матч уже в базі,
+        не повинен блокувати файл; новий такий рядок — як і раніше, помилка."""
+        self.write_data([(ago(5), FAV_B, FAV_A, "6-1 6-2")])
+        old = row(winner=FAV_B, loser=FAV_A, tn="BJK Cup Group II", date=ago(3))
+        code, out, err = run_cli("research-add", self.add_file([old, row(date=ago(40))]))
+        self.assertEqual(code, 0, err)
+        self.assertIn("рядок 2 пропущено: матч уже є в базі (level для нього не потрібен)", out)
+        self.assertEqual([r["tourney_name"] for r in self.manual_rows()], ["W15 Antalya"])
+        far = row(winner=FAV_B, loser=FAV_A, tn="BJK Cup Group II", date=ago(30))      # пари в базі поруч немає
+        code, _out, err = run_cli("research-add", self.add_file([far]))
+        self.assertNotEqual(code, 0)
+        self.assertIn("рядок 2: турнір «BJK Cup Group II» не схожий на ITF", err)
+
+
+KID = "Kid Juniorova"
+
+
+class ResearchAddJunior(ResearchBase):
+    def junior_files(self):
+        return sorted(glob.glob(self.path("data", "junior", "*.csv")))
+
+    def junior_rows(self):
+        out = []
+        for fn in self.junior_files():
+            with open(fn, newline="", encoding="utf-8") as f:
+                out += list(csv.DictReader(f))
+        return out
+
+    def add(self, rows):
+        return run_cli("research-add", self.add_file(rows), "--junior")
+
+    def refused(self, rows, *needles):
+        before = self.junior_rows()
+        code, _out, err = self.add(rows)
+        self.assertNotEqual(code, 0, rows)
+        for needle in needles:
+            self.assertIn(needle, err)
+        self.assertEqual(self.junior_rows(), before)
+
+    def test_written_apart_from_the_base(self):
+        rows = [row(winner=FAV_B, loser=KID, tn="J300 Offenbach", level="j300", score="6-3 4-6 10-7"),
+                row(winner="Blinkova A.", loser="Kid Other", tn="WTA Hua Hin", date=ago(20))]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            added = research.research_add_cmd(argparse.Namespace(file=self.add_file(rows), junior=True))
+        out = out.getvalue()
+        self.assertEqual(added, 2)
+        fn, = self.junior_files()
+        self.assertEqual(os.path.basename(fn), f"wta_junior_{TODAY.strftime('%Y%m%d')}.csv")
+        with open(fn, newline="", encoding="utf-8") as f:
+            self.assertEqual(next(csv.reader(f)), FS_HEADER)
+        got = [(r["winner_name"], r["loser_name"], r["tourney_level"], r["score"], r["round"])
+               for r in self.junior_rows()]
+        self.assertEqual(got, [(FAV_B, KID, "J300", "6-3 4-6 10-7", "R32"), (FAV_A, "Kid Other", "", "6-1 6-2", "R32")])
+        for line in (f"«{FAV_B}» -> {FAV_B} (база)", f"«Blinkova A.» -> {FAV_A} (база)",
+                     f"«{KID}» — немає в базі, юніорська суперниця", "Записано юніорських матчів: 2",
+                     "build для них не потрібен"):
+            self.assertIn(line, out)
+        # у базу нічого: ні data/*.csv, ні .fs_seen, і load_matches юніорок не бачить
+        self.assertEqual(self.manual_files(), [])
+        self.assertEqual(glob.glob(self.path("data", "*junior*")), [self.path("data", "junior")])
+        self.assertFalse(os.path.exists(self.path("data", ".fs_seen")))
+        self.assertFalse({KID, "Kid Other"} & {n for m in load_matches() for n in (m["w"], m["l"])})
+        jun = junior.load()
+        self.assertEqual([(m["w"], m["l"], m["gw"], m["gl"]) for m in jun[KID]], [(FAV_B, KID, 10, 9)])
+        self.assertEqual(len(jun[FAV_A]), 1)
+
+    def test_repeat_is_not_written_and_spelling_is_kept(self):
+        rows = [row(winner=FAV_B, loser=KID)]
+        self.assertEqual(self.add(rows)[0], 0)
+        code, out, err = self.add(rows)
+        self.assertEqual(code, 0, err)
+        self.assertIn("рядок 2 пропущено: та сама пара в межах 10 днів уже є в junior/", out)
+        self.assertIn("Нових юніорських матчів немає", out)
+        code, out, err = self.add([row(winner="KID JUNIOROVA", loser="Heddar H.", date=ago(8)),
+                                   row(winner=FAV_B, loser="kid juniorova", date=ago(60)),
+                                   row(winner=FAV_B, loser=KID, date=ago(62))])
+        self.assertEqual(code, 0, err)
+        self.assertIn("рядок 2 пропущено", out)
+        self.assertIn("рядок 4 пропущено: та сама пара в межах 10 днів, як у рядку 3", out)
+        self.assertIn("«kid juniorova» -> Kid Juniorova — немає в базі", out)
+        self.assertEqual([(r["winner_name"], r["loser_name"]) for r in self.junior_rows()],
+                         [(FAV_B, KID), (FAV_B, KID)])
+        self.assertEqual(len(self.junior_files()), 2)
+
+    def test_similar_record_is_a_junior_opponent_not_an_error(self):
+        self.write_data([(ago(300), "Maria Ivanova", FAV_A, "6-1 6-1")])
+        code, out, err = self.add([row(winner=FAV_B, loser="Ivanova Maria")])
+        self.assertEqual(code, 0, err)
+        self.assertIn("«Ivanova Maria» — немає в базі", out)
+        self.assertEqual(self.junior_rows()[0]["loser_name"], "Ivanova Maria")
+
+    def test_errors(self):
+        self.refused([row(winner="Kid One", loser=KID)], "рядок 2: жодної гравчині з бази: юніорські матчі потрібні "
+                                                         "лише для гравчинь бази")
+        self.refused([row(winner=FAV_B, loser=KID, new="loser")], "рядок 2: new «loser»: у режимі --junior")
+        self.refused([row(winner=FAV_B, loser=KID, date="12.11.2026")], "рядок 2: дата")
+        self.refused([row(winner=FAV_B, loser="Kid")], "рядок 2:", "«Kid»")
+        self.write_data([(ago(200), "Maria Ivanova", FAV_A, "6-1 6-1"), (ago(100), "Marina Ivanova", FAV_A, "6-1 6-1")])
+        self.refused([row(winner="Ivanova M.", loser=KID)], "рядок 2:", "неоднозначно", "Maria Ivanova",
+                     "Marina Ivanova")
+        self.assertEqual(self.junior_files(), [])
+
+    def test_junior_template(self):
+        self.assertTrue(research.ensure_junior_template())
+        with open(self.path("research_add_junior.csv"), encoding="utf-8") as f:
+            head = f.read().strip()
+        self.assertEqual(head, ",".join(research.ADD_COLS + ["qual", "level"]))        # без new: у --junior це помилка
+        self.assertNotIn("new", head.split(","))
+        r = row(winner=FAV_B, loser=KID, tn="J60 Town", level="J60")
+        with open(self.path("research_add_junior.csv"), "a", newline="", encoding="utf-8") as f:   # шаблон, заповнений
+            csv.writer(f).writerow(r[:8] + r[9:])                                                # без колонки new
+        code, out, err = run_cli("research-add", self.path("research_add_junior.csv"), "--junior")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Записано юніорських матчів: 1", out)
+        self.assertEqual([(x["winner_name"], x["loser_name"], x["tourney_level"]) for x in self.junior_rows()],
+                         [(FAV_B, KID, "J60")])
+        with open(self.path("research_add_junior.csv"), "w", encoding="utf-8") as f:
+            f.write("мої дані")
+        self.assertFalse(research.ensure_junior_template())
+        with open(self.path("research_add_junior.csv"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "мої дані")
 
 
 class ImportRound(ResearchBase):

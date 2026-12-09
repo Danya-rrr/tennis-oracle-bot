@@ -1,9 +1,9 @@
 """Telegram: ежедневные прогнозы и сообщения о сбоях (весь текст для чата — на русском, по решению владельца 24.11.2026)."""
 import datetime, json, os, sys, time, urllib.request, urllib.error, urllib.parse
 
-from ..config import HERE, ODDS_HI, ODDS_LO
+from ..config import HERE, JUNIOR_W, PICK_P, REL_BLUE_DOG_N, REL_GREEN, REL_YELLOW
 from .. import calibration as _cal
-from .. import multis as _multis
+from .. import pick as _pick
 from ..core import markets as _mk
 from ..core.match import _db_gaps
 from ..core.state import _dstr, _me
@@ -129,42 +129,15 @@ def _hhmm(e):
     return w[-1] if w and ":" in w[-1] else ""
 
 
-def _short(name):
-    """'Katarina Zavatska' -> 'Zavatska'; 'Kraljevic N. W.' -> 'Kraljevic'."""
-    t = str(name).split()
-    if not t:
-        return str(name)
-    if any(x.endswith(".") for x in t):
-        return t[0]
-    if len(t) > 2 and t[-2].lower() in ("de", "el", "da", "di", "van", "von", "le", "la", "dos", "del", "du"):
-        return " ".join(t[-2:])
-    return t[-1]
-
-
-DOG_MIN_N = 10            # у соперницы меньше матчей в базе -> ⚪ (решение владельца 26.11.2026: на истории 01–11.2026, 81 матч,
-                          # «меньше» заходило на 11.5 п.п. реже прогноза; при 10+ матчах прогноз точный). Отбор и модель не меняются.
-
-
-MARKET_FILTER = False     # фильтр по линиям контор в Telegram (решение владельца 08.12.2026: пока выключен, линии проверяет сам).
-                          # True — 🟢 только при линии с порогом 1.43–2.00, который в конторах бывает, и «меньше» с небывалым
-                          # порогом не пишется. Отбор, оценка, консоль и экспрессы от переключателя не зависят.
-
-
-def _mark(e, tax):
-    """🟢 — данные надёжные; 🟡 — достоверность низкая; ⚪ — у соперницы меньше DOG_MIN_N матчей в базе. С MARKET_FILTER
-    ⚪ ещё и тогда, когда нужен кэф выше 2.00 или такого кэфа в конторах почти не бывает (calibration.entries)."""
-    if e["D"]["n"] < DOG_MIN_N:
-        return "⚪"
-    if MARKET_FILTER and not any(ODDS_LO <= kk <= ODDS_HI for _L, kk in _cal.entries(e, tax)):
-        return "⚪"
-    return "🟡" if e["conf"] in ("низька", "даних недостатньо") else "🟢"
+_short = _pick.short          # 'Katarina Zavatska' -> 'Zavatska' (функция живёт в pick: ей пользуется и главный выбор)
 
 
 SUSPECT_GAP = 0.15        # кэф конторы «подозрительно высокий»: P модели выше вероятности по кэфу (1/кэф) на 15 п.п. и больше
 
 
-def _warns(e, tax):
-    """Предупреждения для сообщения матча (только подача: прогноз и правило не меняются). -> [строка]."""
+def _warns(e: dict) -> list[str]:
+    """Предупреждения для сообщения матча (только подача: прогноз и правило не меняются). -> [строка].
+    Подозрительно высокий кэф на «меньше L» — предупреждение о риске без самих чисел кэфа (в чате кэфов нет)."""
     out, F, D, day = [], e.get("F") or {}, e.get("D") or {}, e.get("day")
     h = F.get("h") or []
     if day is not None:
@@ -179,19 +152,18 @@ def _warns(e, tax):
             out.append("⚠ Соперница недавно снялась по ходу матча — матч может не доиграться (правила возврата у конторы свои)")
     if (F.get("m7") or 0) >= 5:
         out.append(f"⚠ Нагрузка: у фаворитки {F['m7']} матчей за 7 дней")
-    pc_by = {L: _cal.under(p) for L, p, _pl, _n in e["lines"] if p is not None}
-    for b in e.get("bets", []):
+    pc_by = {L: _cal.under(p) for L, p, _pl, _n in e.get("lines") or () if p is not None}
+    for b in e.get("bets") or ():
         if b["kind"] == "U" and b["key"] in pc_by and b["odds"] > 1 and pc_by[b["key"]] - 1.0 / b["odds"] >= SUSPECT_GAP:
-            out.append(f"⚠ Кэф {(e.get('meta') or {}).get('src') or 'конторы'} на «меньше {b['key']:g}» @{b['odds']:.2f} подозрительно высокий: "
-                       f"рынок ≈{1 / b['odds']:.0%}, модель {pc_by[b['key']]:.0%}. Сначала проверь новости и состав")
+            out.append(f"⚠ Рынок оценивает «меньше {b['key']:g}» намного ниже модели — проверь новости и состав")
             break
     return out
 
 
 def full_short(e, tax):
-    """Короткий расклад остальных рынков (T-027, решение владельца 03.12.2026): победа и сеты, фора, счёт 1-го сета.
-    Вероятности с поправкой T-028 (config.FULL_SHIFT). Порог «от» — только у ставок за сильную (2:0, фора сильной): поправка
-    поднимает их пороги, то есть ошибается в осторожную сторону. Модель без сетов -> []."""
+    """Короткий расклад остальных рынков для консоли (T-027, решение владельца 03.12.2026): победа и сеты, фора, счёт
+    1-го сета. Вероятности с поправкой T-028 (config.FULL_SHIFT). Порог «от» — только у ставок за сильную (2:0, фора
+    сильной): поправка поднимает их пороги, то есть ошибается в осторожную сторону. Модель без сетов -> []."""
     if not e.get("full"):
         return []
     fm, fl = e["full"]
@@ -215,151 +187,166 @@ def full_short(e, tax):
     return out
 
 
-LIVE_ROWS = ("1:0", "2:0", "3:0", "2:1", "1:1")    # порядок строк лайва: впереди сильная, затем равный счёт
-
-
 def _names(e):
     """(сильная, слабая) для чтения в моменте: фамилии; если совпали — полные имена."""
     f, d = _short(e["fav"]), _short(e["dog"])
     return (f, d) if f.lower() != d.lower() else (e["fav"], e["dog"])
 
 
-MSG_MAX_ODDS, MSG_MAX_SCORE_ODDS = 5.0, 15.0     # порог выше — исход в сообщении не показываем (такой кэф бывает редко / ставка не имеет смысла)
+# ---------- сообщение матча без кэфов (решение владельца 08.12.2026; itfbot/pick.py) ----------
+def _pct(p: float) -> str:
+    """0.864 -> '86 %'; края не округляются в 0 и 100."""
+    r = round(100 * p)
+    return "<1 %" if r < 1 else ">99 %" if r > 99 else f"{r} %"
 
 
-def _k(p, p_lo, tax, cap=MSG_MAX_ODDS):
-    """Минимальный кэф исхода из расклада (core/markets.need с пессимистичной P) или None, если он выше cap."""
-    k = _mk.need(p, _mk.pess(p, p_lo), tax) if p is not None else None
-    return k if k and k <= cap else None
+def _rng(a: int, b: int) -> str:
+    return f"{a}" if a == b else f"{a}–{b}"
 
 
-def _pair(*sides, head=""):
-    """Стороны рынка [(название, кэф|None[, хвост])] -> '[head: ]A → 1.45 | B → 2.10' только с показуемыми сторонами;
-    хвост дописывается после кэфа; ни одной стороны -> None."""
-    got = [f"{name} → {k:.2f}{''.join(tail)}" for name, k, *tail in sides if k]
-    return ((head + ": ") if head else "") + " | ".join(got) if got else None
+def _games(title: str, h: dict | None) -> list[str]:
+    """'Всего геймов: ≈17 (чаще 15–19)': медиана и самый узкий отрезок с половиной массы. Пустое распределение -> []."""
+    if not h or not any(v > 0 for v in h.values()):
+        return []
+    return [f"{title}: ≈{_pick.median(h)} (чаще {_rng(*_pick.top_range(h))})"]
 
 
-def _section(title, rows):
-    rows = [r for r in rows if r]
-    return ["", title] + rows if rows else []
+def _margin(M: dict | None, fav: str, dog: str) -> list[str]:
+    """Фора по геймам по распределению разницы геймов фаворитки минус слабой: кто выигрывает и на сколько."""
+    if not M or not any(v > 0 for v in M.values()):
+        return []
+    m, (a, b) = _pick.median(M), _pick.top_range(M)
+    if m == 0:
+        return [f"Фора по геймам: ≈ поровну (разница геймов {fav} минус {dog} чаще от {a:+d} до {b:+d})"]
+    who, sg = (fav, 1) if m > 0 else (dog, -1)
+    lo, hi = sorted((sg * a, sg * b))
+    tail = f"чаще {_rng(lo, hi)}" if lo > 0 else f"чаще от {lo:+d} до {hi:+d} в её пользу"
+    return [f"Фора по геймам: {who} выигрывает на ≈{abs(m)} ({tail})"]
 
 
-def _totals_rows(e, tax):
-    """Тотал геймов: обе стороны по линиям CORE_LINES (кроме NO_ADVICE_LINES), вероятности с поправкой calibration.
-    «меньше» показывается с тем, что обычно дают конторы; с MARKET_FILTER порог, которого почти не бывает, не показывается."""
-    out = []
-    for L, p, pl, _n in e["lines"]:
-        if p is None or pl is None or L in _cal.NO_ADVICE_LINES:
-            continue
-        ku, ko = _cal.need(p, pl, tax), _cal.need_over(p, pl, tax)
-        if ku and (ku > MSG_MAX_ODDS or MARKET_FILTER and not _cal.advisable(e, L, p, ku, tax)):
-            ku = None
-        note = f" ({_cal.market_note(e, L, p, ku, tax)})" if ku else ""
-        out.append(_pair(("меньше", ku, note), ("больше", ko if ko and ko <= MSG_MAX_ODDS else None), head=f"{L:g}"))
+def _set_line(title: str, pw: float, scores: list, fav: str, dog: str) -> str:
+    """'1-й сет: Иванова 84 % (чаще 6:2)': более вероятная победительница сета и её самый вероятный счёт
+    (со стороны победительницы)."""
+    mine = pw >= 0.5
+    who, p = (fav, pw) if mine else (dog, 1.0 - pw)
+    sc = next((k for k, _v in scores if _mk._won(k) == mine), None)       # scores — по убыванию вероятности
+    if sc is None:
+        return f"{title}: {who} {_pct(p)}"
+    a, _, b = sc.partition("-")                                          # счёт со стороны фаворитки
+    return f"{title}: {who} {_pct(p)} (чаще {a}:{b})" if mine else f"{title}: {who} {_pct(p)} (чаще {b}:{a})"
+
+
+def _market_lines(fm: dict, fav: str, dog: str) -> list[str]:
+    """Все рынки расклада: по каждому — самый вероятный исход и его P (со стороны фаворитки или слабой)."""
+    pw, st = fm["pw"], fm["sets"]
+    order = sorted(("2-0", "2-1", "1-2", "0-2"), key=lambda k: -st[k])
+    out = [f"Победитель: {fav if pw >= 0.5 else dog} {_pct(max(pw, 1.0 - pw))}",
+           f"Счёт по сетам: {order[0].replace('-', ':')} — {_pct(st[order[0]])} ("
+           + ", ".join(f"{k.replace('-', ':')} — {_pct(st[k])}" for k in order[1:]) + ")",
+           f"Сетов: {'2' if fm['p3'] <= 0.5 else '3'} — {_pct(max(fm['p3'], 1.0 - fm['p3']))}",
+           f"Гандикап по сетам: {fav} −1.5 — {_pct(st['2-0'])}" if st["2-0"] >= 0.5
+           else f"Гандикап по сетам: {dog} +1.5 — {_pct(1.0 - st['2-0'])}",
+           _set_line("1-й сет", fm["set_w"][0], fm["s1"], fav, dog),
+           _set_line("2-й сет", fm["set_w"][1], fm["s2"], fav, dog)]
+    if fm["set_w"][2] is not None:
+        p3 = fm["set_w"][2]
+        out.append(f"3-й сет, если будет: {fav if p3 >= 0.5 else dog} {_pct(max(p3, 1.0 - p3))}")
+    out += _games("Всего геймов", fm.get("T")) + _games(f"Геймы {fav}", fm.get("GF"))
+    out += _games(f"Геймы {dog}", fm.get("GD"))
+    out += _margin(fm.get("M"), fav, dog)
+    out.append(f"Чёт/нечет: {'чёт' if fm['even'] >= 0.5 else 'нечет'} {_pct(max(fm['even'], 1.0 - fm['even']))}")
     return out
 
 
-def _full_rows(e, tax, fav, dog):
-    """Все рынки расклада для сообщения (T-029): [(заголовок, [строки])]. Модель без сетов -> []."""
-    if not e.get("full"):
+def _pick_text(pk) -> str:
+    return f"{pk[1]} — {_pct(pk[2])}" if pk else "нет"
+
+
+def _junior_lines(e: dict) -> list[str]:
+    """Пометка юниорских матчей (ev["junior"]) и тот же прогноз без них (ev["alt"])."""
+    info, alt = e.get("junior"), e.get("alt")
+    if not info:
         return []
-    fm, fl = e["full"]
-    st, sl = fm["sets"], fl["sets"]
-    res = [_pair((fav, _k(fm["pw"], fl["pw"], tax)), (dog, _k(1 - fm["pw"], 1 - fl["pw"], tax)), head="Победа"),
-           _pair(*((k.replace("-", ":"), _k(st[k], sl[k], tax)) for k in ("2-0", "2-1", "1-2", "0-2")), head=f"Счёт по сетам ({fav} первая)"),
-           _pair((f"{fav} −1.5 сета", _k(st["2-0"], sl["2-0"], tax)), (f"{dog} +1.5", _k(1 - st["2-0"], 1 - sl["2-0"], tax))),
-           _pair((f"{fav} +1.5 сета", _k(1 - st["0-2"], 1 - sl["0-2"], tax)), (f"{dog} −1.5", _k(st["0-2"], sl["0-2"], tax))),
-           _pair(("2", _k(1 - fm["p3"], 1 - fl["p3"], tax)), ("3", _k(fm["p3"], fl["p3"], tax)), head="Сетов"),
-           _pair(("да", _k(fm["dog_set"], fl["dog_set"], tax)), ("нет", _k(1 - fm["dog_set"], 1 - fl["dog_set"], tax)), head=f"{dog} возьмёт сет")]
-    for i in (0, 1):
-        pw, pl = fm["set_w"][i], fl["set_w"][i]
-        res.append(_pair((fav, _k(pw, pl, tax)), (dog, _k(1 - pw, 1 - pl, tax)), head=f"{i + 1}-й сет"))
-    if fm["combo"] and fl["combo"]:
-        nm = {"F": fav, "D": dog}
-        res.append(_pair(*((f"{nm[k[0]]}/{nm[k[1]]}", _k(fm["combo"][k], fl["combo"][k], tax)) for k in ("FF", "DF", "FD", "DD")),
-                         head="1-й сет / матч"))
-    lo1 = dict(fl["s1"])
-    score = []
-    for k, p in fm["s1"]:
-        kk = _k(p, lo1.get(k, 0.0), tax, MSG_MAX_SCORE_ODDS)
-        if kk and len(score) < 4:
-            a, _, b = k.partition("-")
-            score.append((f"{a}:{b}" if _mk._won(k) else f"{dog} {b}:{a}", kk))
-    hcp = [_pair((f"{fav} −{h:g}", _k(fm["hcp"][h], fl["hcp"][h], tax)), (f"{dog} +{h:g}", _k(1 - fm["hcp"][h], 1 - fl["hcp"][h], tax)))
-           for h in _mk._pick(_mk.HCP_LINES, lambda h: fm["hcp"][h], 4)]
-    games = []
-    for key, who, k_ in (("gf", fav, 2), ("gd", dog, 3)):
-        for L in _mk._pick(_mk.IND_LINES, lambda L: fm[key][L], k_):
-            games.append(_pair(("меньше", _k(fm[key][L], fl[key][L], tax)), ("больше", _k(1 - fm[key][L], 1 - fl[key][L], tax)),
-                               head=f"{who} {L:g}"))
-    return [("🏆 ПОБЕДА И СЕТЫ", res), ("🎯 СЧЁТ 1-ГО СЕТА", [_pair(*score)] if score else []),
-            ("⚖️ ФОРА ПО ГЕЙМАМ", hcp), ("👤 ГЕЙМЫ ИГРОКОВ", games),
-            ("🔢 ЧЁТ / НЕЧЕТ (тотал геймов)", [_pair(("чёт", _k(fm["even"], fl["even"], tax)), ("нечет", _k(1 - fm["even"], 1 - fl["even"], tax)))])]
+    who = ", ".join(f"{_short(n)} ({k}, вес {JUNIOR_W:g})" for n, k in info.items())
+    txt = f"🎓 с юниорскими матчами {who}."
+    if alt:
+        af, ad = _names(alt)
+        full = alt.get("full")
+        pw = full[0]["pw"] if full else alt["mk"]["pw"]
+        T = full[0].get("T") if full else (alt["mk"].get("d") or {}).get("T")
+        parts = [f"победитель {af if pw >= 0.5 else ad} {_pct(max(pw, 1.0 - pw))}"]
+        if T:
+            parts.append(f"≈{_pick.median(T)} геймов")
+        parts.append(f"выбор «{_pick_text(_pick.main_pick(alt))}»")
+        txt += " Без них: " + ", ".join(parts)
+    return [txt]
 
 
-def _match_msg(e, tax):
-    """Сообщение матча (T-029, решение владельца 03.12.2026): все рынки, как у конторы, — только минимальные кэфы «→», без процентов
-    (проценты — в predictions.csv). Исход показывается, если его порог не выше MSG_MAX_ODDS (точный счёт — MSG_MAX_SCORE_ODDS).
-    Тотал — с поправкой calibration (линия 18.5 не советуется), остальные рынки — расклад с поправкой T-028."""
+def _match_msg(e: dict) -> str:
+    """Сообщение матча (решение владельца 08.12.2026): все рынки, как у конторы, БЕЗ кэфов — что вероятнее всего
+    и с какой вероятностью; рейтинг надёжности данных пары; один главный выбор (pick.main_pick). Строки — из расклада
+    с поправкой T-028 (ev["full"][0]); старая модель без сетов — только тотал и главный выбор."""
     m = e["meta"]
     fav, dog = _names(e)
-    out = [f"{_mark(e, tax)} {_hhmm(e) or _when_ru(m.get('when', ''))} · {str(m.get('t', ''))[:30]}{' · квалификация' if e['qual'] else ''}",
-           f"{fav.upper()} (сильная) — {dog} (слабая)"]
-    out += _warns(e, tax)
-    out += ["Бери, только если кэф конторы НЕ НИЖЕ числа после «→». Нет исхода — не ставить."]
-    tot = _totals_rows(e, tax)
-    out += _section("📊 ТОТАЛ ГЕЙМОВ", tot) or ["", "📊 ТОТАЛ ГЕЙМОВ: нужного кэфа не бывает — не ставить"]
-    full = _full_rows(e, tax, fav, dog)
-    for title, rows in full[:1] + full[2:4] + full[1:2] + full[4:]:      # порядок: исход и сеты, фора, геймы игроков, счёт сета, чёт/нечет
-        out += _section(title, rows)
-    L = _cal.live_line(e, tax)
-    if L is not None and "share" in e:
-        need = dict(_cal.live_needs(e, tax, L))
-        lv = [(s, need[s]) for s in LIVE_ROWS if need.get(s) and need[s] <= 2.5]
-        if lv:
-            out += ["", f"📺 ЛАЙВ: меньше {L:g}, счёт 1-го сета"]
-            out += [f"{fav} {s[0]} : {s[-1]} {dog} → {k:.2f}" for s, k in lv]
-            out.append(f"{dog} впереди, другой счёт или сет окончен → НЕ СТАВИТЬ")
-    limits = {L: _cal.need(p, pl, tax) for L, p, pl, _n in e["lines"] if p is not None and pl is not None and L not in _cal.NO_ADVICE_LINES}
-    qs = [b for b in e.get("bets", []) if b["kind"] == "U" and limits.get(b["key"])]
-    if qs:
-        out += ["", f"💰 Сейчас в {m.get('src') or 'конторе'}:"]
-        out += [f"меньше {b['key']:g} @{b['odds']:.2f} — {'✅ подходит' if b['odds'] >= limits[b['key']] else '✘ ниже порога'}" for b in qs]
+    score, col, why = _pick.reliability(e)
+    jn = e.get("junior") or {}
+    mf, md = (" 🎓" if e["fav"] in jn else ""), (" 🎓" if e["dog"] in jn else "")
+    out = [f"{col} {score}/100 · {_hhmm(e) or _when_ru(m.get('when', ''))} · {str(m.get('t', ''))[:30]}"
+           f"{' · квалификация' if e.get('qual') else ''}",
+           f"{fav.upper()} (сильная){mf} — {dog} (слабая){md}"]
+    if e.get("full"):
+        out += _market_lines(e["full"][0], fav, dog)
+    else:
+        out += _games("Всего геймов", ((e.get("mk") or {}).get("d") or {}).get("T"))
+    pk = _pick.main_pick(e)
+    out += ["", f"➡ ГЛАВНЫЙ ВЫБОР: {_pick_text(pk)}" if pk
+            else f"➡ Главного выбора нет: ни один рынок не набрал {PICK_P:.0%}"]
+    out += _junior_lines(e) + _warns(e)
+    if col != _pick.GREEN and why:
+        out.append("ℹ Рейтинг снижен: " + "; ".join(why))
     return "\n".join(out)
 
 
 TG_MAX_MATCHES = 15
 
 
-def _tg_messages(st, top, n_weak, n_out, ctx, tax, today):
-    """Сводка дня (первое сообщение) + по сообщению на матч в порядке начала. В чат идут ТОЛЬКО 🟢 (решение владельца
-    30.11.2026); остальные кандидаты — в консоли и журнале. -> [текст, ...]."""
+def _start_key(e: dict) -> tuple[float, str]:
+    return (e["meta"].get("ts") or float("inf"), _hhmm(e))
+
+
+def _tg_select(top: list[dict]) -> tuple[list[dict], dict]:
+    """Матчи для чата (решение владельца 08.12.2026, заменяет «только 🟢» от 30.11.2026): все отобранные, включая 🔵
+    и 🔴, но не больше TG_MAX_MATCHES — по группам 🟢, 🟡, 🔵, 🔴, внутри с наибольшим рейтингом, затем раньше по
+    времени; показ — в порядке начала. -> (матчи, id -> pick.reliability)."""
+    rel = {id(e): _pick.reliability(e) for e in top}
+    best = sorted(top, key=lambda e: (_pick.COLORS.index(rel[id(e)][1]), -rel[id(e)][0], _start_key(e)))
+    return sorted(best[:TG_MAX_MATCHES], key=_start_key), rel
+
+
+def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, tax: float, today: int) -> list[str]:
+    """Сводка дня (первое сообщение) + по сообщению на матч в порядке начала. -> [текст, ...].
+    n_weak, n_out, tax остаются в подписи для вызова из core_cmds: в сообщениях без кэфов они не нужны."""
     late = today - ctx["day"]
-    green = [e for e in top if _mark(e, tax) == "🟢"]
-    sel = green[:TG_MAX_MATCHES]
-    sel = sorted(sel, key=lambda e: (e["meta"].get("ts") or float("inf"), _hhmm(e)))
+    sel, rel = _tg_select(top)
     head = [f"🎾 ITF · прогнозы на {DAY_RU[datetime.date.fromordinal(today).weekday()]} {_dstr(today)[:5]}",
-            f"В расписании {st.get('усього', 0)} матчей, зелёных {len(green)}"
-            + (f"; остальные кандидаты ({len(top) - len(green)}) — в консоли и журнале" if len(top) > len(green) else "")]
+            f"В расписании {st.get('усього', 0)} матчей, в прогнозе {len(top)}"]
     if late > 10:
         head.append(f"⚠ База заканчивается {_dstr(ctx['day'])} ({late} дн. назад): свежую форму модель не видит")
     gaps = _db_gaps(ctx)
     if gaps:
         head.append(f"⚠ В базе почти нет матчей за {gaps}")
-    if sel:
-        head.append("")
-        head += [f"🟢 {_hhmm(e) or '—'}  {_short(e['fav'])} — {_short(e['dog'])}" for e in sel]
-        if len(green) > len(sel):
-            head.append(f"… и ещё {len(green) - len(sel)} (в консоли)")
-        ds = _multis.doubles(sel, tax, ok=lambda e: _mark(e, tax) == "🟢")
-        if ds:
-            head += [""] + _multis.text(ds, tax, lambda e: f"{_hhmm(e) or '—'} {_short(e['fav'])}")
-        head += ["",
-                 f"В сообщении матча — минимальный кэф по каждому рынку (налог {tax:.0%} учтён): ставить, только если в конторе не ниже.",
-                 "«обычно X, до Y» у «меньше» — кэфы в конторах: половина и 9 из 10 матчей не выше.",
-                 "Надёжнее всего проверено «меньше»; «больше», лайв и остальные рынки — слабее. ⚠ — проверь перед ставкой.",
-                 "Ставки делаешь только ты."]
-    else:
-        head.append("Зелёных матчей нет — по этому расписанию в чат ничего не советую.")
-    return ["\n".join(head)] + [_match_msg(e, tax) for e in sel]
+    if not sel:
+        head.append("Подходящих пар «сильная против слабой» нет — по этому расписанию прогнозов нет.")
+        return ["\n".join(head)]
+    head.append("")
+    head += [f"{rel[id(e)][1]} {rel[id(e)][0]} {_hhmm(e) or '—'} {_short(e['fav'])} — {_short(e['dog'])}" for e in sel]
+    if len(top) > len(sel):
+        head.append(f"… и ещё {len(top) - len(sel)} ниже по цвету и рейтингу (в консоли и журнале)")
+    head += ["",
+             f"Рейтинг — надёжность данных о паре, а не вероятность: 🟢 от {REL_GREEN}, 🟡 {REL_YELLOW}–{REL_GREEN - 1}, "
+             f"🔴 ниже {REL_YELLOW}.",
+             f"🔵 — у слабой меньше {REL_BLUE_DOG_N} матчей: свой расчёт рейтинга, на истории такие «меньше» заходили "
+             "реже прогноза.",
+             "Строки матча — вероятности отдельных рынков, а не один связный сценарий.",
+             "⚠ — проверь перед ставкой. Ставки делаешь только ты."]
+    return ["\n".join(head)] + [_match_msg(e) for e in sel]

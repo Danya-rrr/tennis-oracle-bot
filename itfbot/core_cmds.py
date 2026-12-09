@@ -14,8 +14,10 @@ from .integrations.oddspapi import (
     _op_report, _op_usage, _op_watch_item, _op_watch_save, oddspapi_prepare, oddspapi_quotes, _start_ts,
 )
 from . import matchgate as _gate
-from .integrations.telegram import _mark, _tg_messages, full_short, tg_send_many
+from .integrations.telegram import _tg_messages, full_short, tg_send_many
+from . import junior as _junior
 from . import multis as _multis
+from . import pick as _pick
 from .journals.core_log import core_log
 from .journals import predictions as _pred
 from . import calibration as _cal
@@ -299,11 +301,24 @@ def _file_prices(p: Pair, odds_rows: list[dict]) -> Prices:
     return Prices((o2, o1) if swap else (o1, o2), quoted)
 
 
+def _juniors(ctx: dict) -> dict:
+    """Юніорські матчі (junior.load) — один раз на контекст, тобто на запуск (junior.cached)."""
+    return _junior.cached(ctx)
+
+
 def _evaluate(ctx: dict, p: Pair, prices: Prices, a: argparse.Namespace, meta: dict | None = None) -> dict:
-    return core_match(ctx, p.n1, p.n2, _surf_norm(p.item.get("surface")), p.day, p.qual, p.s1, p.s2,
-                      prices.odds12, prices.quoted,
-                      a.tax, getattr(a, "bankroll", None), a.min_share, getattr(a, "min_score", CORE_MIN_SCORE), meta,
-                      stage_known=p.stage_known)
+    """Оцінка матчу розкладу. Є юніорські матчі гравчинь пари (рішення власника 08.12.2026) — оцінка з ними (вердикт,
+    журнали, Telegram), ev["junior"] = {ім'я: скільки матчів}, ev["alt"] = та сама оцінка без них; захисти (виключення,
+    «перевір суперницю», половинна стеля, «даних недостатньо») — за дорослими матчами (junior.adult_guards).
+    meta["st"] — статуси зіставлення імен (для рейтингу надійності pick.reliability)."""
+    surf = _surf_norm(p.item.get("surface"))
+    meta = dict(meta or {}, st=(p.s1, p.s2))
+
+    def run(c: dict) -> dict:
+        return core_match(c, p.n1, p.n2, surf, p.day, p.qual, p.s1, p.s2, prices.odds12, prices.quoted,
+                          a.tax, getattr(a, "bankroll", None), a.min_share, getattr(a, "min_score", CORE_MIN_SCORE),
+                          meta, stage_known=p.stage_known)
+    return _junior.evaluate(ctx, p.n1, p.n2, p.day, run)
 
 
 def _api_prices(ctx: dict, p: Pair, prices: Prices, op: dict, a: argparse.Namespace) -> Prices:
@@ -384,11 +399,11 @@ def _print_prediction(i: int, e: dict, tax: float) -> None:
     star = "★" if e["wd"] in PRIO_DAYS else " "
     qual = " [КВАЛ]" if e["qual"] else ""
     print(f"{i:>2}. {star} {e['score']:>3.0f} | {m['when']} | {str(m['t'])[:24]}{qual} | {e['fav']} — {e['dog']}")
-    note = " | ⚠ суперниці немає в базі, перевір її на Flashscore" if e["D"]["n"] == 0 else ""
+    note = " | ⚠ суперниці немає в базі, перевір її на Flashscore" if _junior.adult_dog_n(e) == 0 else ""
     print(f"        ≈{e['share']:.0%} геймів у фаворитки, виграє ≈{min(e['mk']['pw'], 0.99):.0%}, "
           f"у середньому {e['mk']['mean']:.1f} геймів"
           f" | {_conf_txt(e['conf'])}{note}")
-    for ln in _cal.brief(e, tax) + full_short(e, tax):
+    for ln in _cal.brief(e, tax) + full_short(e, tax) + _junior_text(e):
         print("        " + ln)
     if m.get("src") == "?":
         print("        кефи: у вибраних контор на цей матч немає ні тоталів геймів, ні кефа на перемогу")
@@ -396,10 +411,33 @@ def _print_prediction(i: int, e: dict, tax: float) -> None:
         print("        кефи: зараз не запитано (денний бюджет), recheck перевірить ближче до старту")
 
 
+def _junior_text(e: dict) -> list[str]:
+    """Рядок про юніорські матчі: з ними й без них — «менше 16.5» з поправкою (тотал пари) і частка геймів фаворитки.
+    Якщо без юніорських фаворитка інша, це сказано прямо, і частки різних гравчинь не порівнюються."""
+    if not e.get("junior"):
+        return []
+    who = ", ".join(f"{n} ({k})" for n, k in e["junior"].items())
+    alt = e.get("alt") or {}
+
+    def u165(x: dict) -> str:
+        p = next((p for L, p, _pl, _n in x.get("lines") or () if L == 16.5 and p is not None), None)
+        return f"{_cal.under(p):.0%}" if p is not None else "—"
+    if not alt:
+        tail = ""
+    elif alt["fav"] != e["fav"]:
+        tail = (f"; без них фаворитка інша — {alt['fav']} (частка її геймів {alt['share']:.0%}), "
+                f"менше 16.5 — {u165(alt)} (з ними {u165(e)})")
+    else:
+        tail = (f"; без них: менше 16.5 — {u165(alt)} (з ними {u165(e)}), частка геймів фаворитки {alt['share']:.0%} "
+                f"(з ними {e['share']:.0%})")
+    return [f"🎓 з юніорськими матчами: {who}{tail}"]
+
+
 def _print_doubles(top: list[dict], tax: float) -> None:
-    ds = _multis.doubles(top, tax, ok=lambda e: _mark(e, tax) != "⚪")
+    """Експреси лише з ніг 🟢 і 🟡 за надійністю даних (не 🔵 і не 🔴; раніше так само виключалась мітка ⚪)."""
+    ds = _multis.doubles(top, tax, ok=lambda e: _pick.reliability(e)[1] in (_pick.GREEN, _pick.YELLOW))
     if ds:
-        print(f"\n=== ЕКСПРЕСИ: {len(ds)} (2 матчі; ноги лише з порад вище, мітка не ⚪) ===")
+        print(f"\n=== ЕКСПРЕСИ: {len(ds)} (2 матчі; ноги лише з порад вище, рейтинг даних 🟢 або 🟡) ===")
         for ln in _multis.text(ds, tax, lambda e: f"{e['meta']['when']} {e['fav']} — {e['dog']}"):
             print("  " + ln)
 

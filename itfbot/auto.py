@@ -1,9 +1,11 @@
 """Щоденний запуск auto: результати -> огляд учорашніх прогнозів -> розклад (Apify або OddsPapi) -> прогнози.
-З --research прогнози йдуть двома проходами: відбір пар -> добір даних про гравчинь -> звичайна оцінка."""
+З --research прогнози йдуть двома проходами: відбір пар -> добір даних про гравчинь -> звичайна оцінка.
+Ранок у два кроки (рішення власника 08.12.2026): auto --prepare (без прогнозів: список пар для ручного дозаповнення)
+-> власник заповнює research_add*.csv -> forecast (імпорт ручних матчів, build за потреби, прогнози по schedule.json)."""
 import argparse, csv, datetime, glob, json, os, re, unicodedata
 
 from . import research as _research
-from .config import APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, FILL_STALE_DAYS, HERE
+from .config import APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, FILL_STALE_DAYS, HERE, MODEL_FILE
 from .core.state import NoCore, _me
 from .core_cmds import core_scan_cmd
 from .integrations.apify import (
@@ -21,69 +23,127 @@ from .util import atomic_write, journal_lock, redact
 # ---------- автопошук кандидатів у розкладі ----------
 def auto_cmd(a):
     """Щоденний запуск. Якщо він зупинився з помилкою, а Telegram увімкнено, повідомляє туди причину (для роботи за розкладом)."""
+    if getattr(a, "prepare", False) and (getattr(a, "research", False) or getattr(a, "oddspapi", False)):
+        raise SystemExit("auto --prepare несумісний з --research і --oddspapi: --prepare лише готує список пар без "
+                         f"прогнозів і кефів; прогнози з кефами потім дає {_me()} forecast --oddspapi")
+    _guarded(a, _auto_run, "ежедневный запуск")
+
+
+def _guarded(a: argparse.Namespace, run, what: str) -> None:
+    """run(a); якщо зупинився з помилкою, а Telegram увімкнено, повідомляє туди причину (для роботи за розкладом)."""
     try:
-        _auto_run(a)
+        run(a)
     except SystemExit as e:
         if getattr(a, "telegram", False) and e.code not in (0, None):
-            tg_send("ITF bot: ежедневный запуск остановился.\n" + redact(e.code)[:600])     # тексты для чата — на русском (24.11.2026)
-        raise                                                                            # redact до обрезки: обрезанный ключ не узнать
+            tg_send(f"ITF bot: {what} остановился.\n" + redact(e.code)[:600])     # тексты для чата — на русском (24.11.2026)
+        raise                                                                    # redact до обрезки: обрезанный ключ не узнать
     except Exception as e:
         if getattr(a, "telegram", False):
-            tg_send(f"ITF bot: ежедневный запуск упал с ошибкой {type(e).__name__}: {redact(e)[:400]}")
+            tg_send(f"ITF bot: {what} упал с ошибкой {type(e).__name__}: {redact(e)[:400]}")
         raise
 
 
 def _auto_run(a):
     """Одна команда: свіжі результати (щоб база знала нових гравчинь), огляд учорашніх прогнозів, розклад, прогнози.
-    Якщо Apify недоступний (немає коштів, мережа), результати пропускаються з попередженням, а розклад береться з OddsPapi."""
+    Якщо Apify недоступний (немає коштів, мережа), результати пропускаються з попередженням, а розклад береться з OddsPapi.
+    --prepare: ті самі кроки до розкладу, далі (з --fill-usd) платний добір за списком пар і сам список — без прогнозів."""
     src = getattr(a, "schedule_source", "apify")
     token = _apify_token() if src == "apify" or not a.no_results else None
     os.makedirs(DATA_DIR, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
     cost = 0.0
     cap = apify_cap(a.max_results)              # стеля одного запиту результатів/розкладу (T-002)
     pending_build = False
     notes = []
     two_pass = getattr(a, "research", False)      # --research: добір за першим проходом (research.py)
+    prepare = getattr(a, "prepare", False)        # --prepare: лише список пар (ранок, крок 1), без прогнозів
     if not a.no_results:
-        print(f"1/3 Результати ({', '.join(a.results_days)})...")
+        added, cost = _fetch_results(a, token, cap, notes)
+        pending_build = _after_results(a, added, two_pass or prepare, notes)
+        _review_yesterday(a, notes)            # огляд — у запуску з результатами (вранці); вечірній --no-results його не повторює
+    sch, usd = _fetch_schedule(a, src, token, cap, notes)
+    cost += usd
+    a.items = sch
+    token = _fill_token(a, token, notes)
+    if prepare:
+        spent = _prepare_stage(a, sch, token, notes)
+        _prepare_finish(a, sch, notes)
+        _print_cost(a, cost + (spent or 0.0), spent is None, cap)
+        return
+    fill_unknown = False                          # --research: добір упав, і скільки за нього списано, невідомо
+    if two_pass:
+        spent = _research_stage(a, sch, token, notes)
+        fill_unknown = spent is None
+        cost += spent or 0.0
+    elif getattr(a, "fill_usd", 0) and a.fill_usd > 0 and token:
+        usd, pending_build = _old_fill(a, sch, token, notes, pending_build)
+        cost += usd
+    if pending_build:
+        print("   Перебудова моделі (кілька хвилин)...")
+        build_or_skip(a)
+    if notes and getattr(a, "telegram", False):
+        tg_send("ITF bot:\n" + "\n".join(notes))
+    try:
+        core_scan_cmd(a)
+    except NoCore as e:
+        _rebuild_unusable(a, e)
+        core_scan_cmd(a)
+    if two_pass:
+        _remaining_gaps(a, sch)
+    _print_cost(a, cost, fill_unknown, cap)
+
+
+def _fetch_results(a: argparse.Namespace, token: str | None, cap: float, notes: list[str]) -> tuple[int, float]:
+    """Результати (Apify -> data/fs_raw_*.json -> import-flashscore) і Cito. -> (нових матчів у базі, витрачено $)."""
+    print(f"1/3 Результати ({', '.join(a.results_days)})...")
+    cost = 0.0
+    try:
+        res = _apify_run({"dates": a.results_days, "matchStatus": ["finished"], "tournaments": ITF_W, "includeStatistics": False,
+                          "maxResults": a.max_results}, token, cap)
+    except SystemExit as e:
+        res = None
+        notes.append(f"⚠ Результаты не получены ({str(e.code)[:200]}). База и разбор вчерашних прогнозов — без них.")
+        print("   " + notes[-1])
+    added = 0
+    if res is not None:
+        cost += APIFY_START_USD + APIFY_MATCH_USD * len(res)
+        fn = os.path.join(DATA_DIR, f"fs_raw_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.json")
+        with open(fn, "w", encoding="utf-8") as f:
+            json.dump(res, f, ensure_ascii=False)
+        added = import_flashscore_cmd(argparse.Namespace(file=fn)) or 0
+    if not getattr(a, "no_cito", False):     # безкоштовно, з кваліфікацією; без ключа .cito_key нічого не робить (T-026)
         try:
-            res = _apify_run({"dates": a.results_days, "matchStatus": ["finished"], "tournaments": ITF_W, "includeStatistics": False,
-                              "maxResults": a.max_results}, token, cap)
-        except SystemExit as e:
-            res = None
-            notes.append(f"⚠ Результаты не получены ({str(e.code)[:200]}). База и разбор вчерашних прогнозов — без них.")
+            c_added, c_used = cito_daily()
+            added += c_added
+            if c_used:
+                print(f"   Cito: додано {c_added}, кредитів {c_used}")
+        except CitoError as e:
+            notes.append(f"⚠ Результаты Cito не получены ({str(e)[:150]}).")
             print("   " + notes[-1])
-        added = 0
-        if res is not None:
-            cost += APIFY_START_USD + APIFY_MATCH_USD * len(res)
-            fn = os.path.join(DATA_DIR, f"fs_raw_{stamp}.json")
-            with open(fn, "w", encoding="utf-8") as f:
-                json.dump(res, f, ensure_ascii=False)
-            added = import_flashscore_cmd(argparse.Namespace(file=fn)) or 0
-        if not getattr(a, "no_cito", False):     # безкоштовно, з кваліфікацією; без ключа .cito_key нічого не робить (T-026)
-            try:
-                c_added, c_used = cito_daily()
-                added += c_added
-                if c_used:
-                    print(f"   Cito: додано {c_added}, кредитів {c_used}")
-            except CitoError as e:
-                notes.append(f"⚠ Результаты Cito не получены ({str(e)[:150]}).")
-                print("   " + notes[-1])
-        if added and getattr(a, "fill_usd", 0) > 0 and not two_pass:
-            pending_build = True
-            print("2/3 Нові матчі є; модель перебудую один раз, після підтягування гравчинь.")
-        elif added:
-            print("2/3 Перебудова моделі (кілька хвилин)...")
-            if two_pass:                       # до першого проходу: відбір пар має йти по свіжій базі
-                _build_or_note(a, notes)
-            else:
-                build_or_skip(a)
+    return added, cost
+
+
+def _after_results(a: argparse.Namespace, added: int, staged: bool, notes: list[str]) -> bool:
+    """Перебудова після результатів. staged (--research, --prepare): одразу і без зупинки запуску — відбір пар має йти
+    по свіжій базі. -> True, якщо перебудову відкладено до кінця добору (звичайний auto з --fill-usd)."""
+    if added and getattr(a, "fill_usd", 0) > 0 and not staged:
+        print("2/3 Нові матчі є; модель перебудую один раз, після підтягування гравчинь.")
+        return True
+    if added:
+        print("2/3 Перебудова моделі (кілька хвилин)...")
+        if staged:
+            _build_or_note(a, notes)
         else:
-            print("2/3 Нових матчів немає, модель не чіпаю.")
-    if not a.no_results:                       # огляд — у запуску з результатами (вранці); вечірній --no-results його не повторює
-        _review_yesterday(a, notes)
+            build_or_skip(a)
+    else:
+        print("2/3 Нових матчів немає, модель не чіпаю.")
+    return False
+
+
+def _fetch_schedule(a: argparse.Namespace, src: str, token: str | None, cap: float,
+                    notes: list[str]) -> tuple[list[dict], float]:
+    """Розклад (Apify; якщо недоступний — OddsPapi) -> schedule.json. -> (матчі, витрачено $)."""
     print(f"3/3 Розклад ({', '.join(a.days)})...")
+    cost = 0.0
     if src == "apify":
         try:
             sch = _apify_run({"dates": a.days, "matchStatus": ["scheduled"], "tournaments": ITF_W, "includeStatistics": False,
@@ -100,50 +160,45 @@ def _auto_run(a):
         sch = oddspapi_schedule(a.days)
     with atomic_write(os.path.join(HERE, "schedule.json"), "w", encoding="utf-8") as f:     # обірваний запис не лишає битого розкладу
         json.dump(sch, f, ensure_ascii=False)
-    a.items = sch
-    if getattr(a, "fill_usd", 0) and a.fill_usd > 0 and not token:      # вечір: розклад з OddsPapi, а Apify потрібен лише для fill
+    return sch, cost
+
+
+def _fill_token(a: argparse.Namespace, token: str | None, notes: list[str]) -> str | None:
+    """Ключ Apify для платного добору, якщо його ще не брали (вечір: розклад з OddsPapi, а Apify потрібен лише для fill)."""
+    if getattr(a, "fill_usd", 0) and a.fill_usd > 0 and not token:
         try:
-            token = _apify_token()
+            return _apify_token()
         except SystemExit:
             notes.append("⚠ Подтягивание игроков пропущено: нет ключа Apify (.apify_token).")
             print("   " + notes[-1])
-    fill_unknown = False                          # --research: добір упав, і скільки за нього списано, невідомо
-    if two_pass:
-        spent = _research_stage(a, sch, token, notes)
-        fill_unknown = spent is None
-        cost += spent or 0.0
-    elif getattr(a, "fill_usd", 0) and a.fill_usd > 0 and token:
-        try:
-            names, est = _pick_for_fill(a, sch)
-        except NoCore as e:                          # без моделі нікого не відібрати: перебудова зараз, а не після добору
-            _rebuild_unusable(a, e)
-            pending_build = False
-            names, est = _pick_for_fill(a, sch)
-        if names:
-            print(f"+  Свіжі матчі гравчинь (пари з розривом, потім застарілі дані): {len(names)}, кошторис ≈ ${est:.2f}, "
-                  f"стеля ${a.fill_usd:.2f}...")
-            try:
-                added, usd = sol_fill(names, token, a.fill_usd, quiet=True)
-                cost += usd
-                pending_build = pending_build or bool(added)
-            except SystemExit as e:
-                print(f"   пропущено: {str(e.code)[:200]}")
-                notes.append(f"⚠ Подтягивание игроков не удалось ({str(e.code)[:150]}). Прогнозы — по базе без него.")
-        else:
-            print("+  Підтягувати матчі гравчинь не треба (усіх уже оновлено або немає пар із розривом чи застарілими даними).")
-    if pending_build:
-        print("   Перебудова моделі (кілька хвилин)...")
-        build_or_skip(a)
-    if notes and getattr(a, "telegram", False):
-        tg_send("ITF bot:\n" + "\n".join(notes))
+    return token
+
+
+def _old_fill(a: argparse.Namespace, sch: list[dict], token: str, notes: list[str],
+              pending_build: bool) -> tuple[float, bool]:
+    """Добір без --research і --prepare (apify._fill_pick). -> (витрачено $, чи потрібна перебудова)."""
     try:
-        core_scan_cmd(a)
-    except NoCore as e:
+        names, est = _pick_for_fill(a, sch)
+    except NoCore as e:                          # без моделі нікого не відібрати: перебудова зараз, а не після добору
         _rebuild_unusable(a, e)
-        core_scan_cmd(a)
-    if two_pass:
-        _remaining_gaps(a, sch)
-    if fill_unknown:
+        pending_build = False
+        names, est = _pick_for_fill(a, sch)
+    if not names:
+        print("+  Підтягувати матчі гравчинь не треба (усіх уже оновлено або немає пар із розривом чи застарілими даними).")
+        return 0.0, pending_build
+    print(f"+  Свіжі матчі гравчинь (пари з розривом, потім застарілі дані): {len(names)}, кошторис ≈ ${est:.2f}, "
+          f"стеля ${a.fill_usd:.2f}...")
+    try:
+        added, usd = sol_fill(names, token, a.fill_usd, quiet=True)
+    except SystemExit as e:
+        print(f"   пропущено: {str(e.code)[:200]}")
+        notes.append(f"⚠ Подтягивание игроков не удалось ({str(e.code)[:150]}). Прогнозы — по базе без него.")
+        return 0.0, pending_build
+    return usd, pending_build or bool(added)
+
+
+def _print_cost(a: argparse.Namespace, cost: float, unknown: bool, cap: float) -> None:
+    if unknown:
         print(f"\nВитрати на Apify цього разу НЕВІДОМІ: ≈ ${cost:.2f} за результати й розклад плюс добір гравчинь, який міг "
               f"списати до ${a.fill_usd:.2f}: перевір console.apify.com -> Runs (стеля запиту результатів/розкладу ${cap:.2f})")
     else:
@@ -205,9 +260,7 @@ def _first_pass(a: argparse.Namespace, sch: list[dict], notes: list[str]) -> "_r
 def _research_stage(a: argparse.Namespace, sch: list[dict], token: str | None, notes: list[str]) -> float | None:
     """Прохід 1 і платний добір за ним (замість _fill_pick); з новими матчами — build.
     -> витрачено на Apify, $; None — добір упав і витрати невідомі."""
-    if getattr(a, "fill_min_share", None) is not None or getattr(a, "fill_stale_days", None) is not None:
-        print("⚠ З --research параметри --fill-min-share і --fill-stale-days не діють: "
-              "кого добирати, вирішує прохід 1.")
+    _warn_fill_options(a, "--research", "прохід 1")
     res = _first_pass(a, sch, notes)
     budget = getattr(a, "fill_usd", 0) or 0
     if budget <= 0:
@@ -215,6 +268,17 @@ def _research_stage(a: argparse.Namespace, sch: list[dict], token: str | None, n
         return 0.0
     if res is None or not token:                  # причину вже записано в notes
         return 0.0
+    return _paid_fill(a, res, budget, token, notes, "Добір за проходом 1")
+
+
+def _warn_fill_options(a: argparse.Namespace, flag: str, who: str) -> None:
+    if getattr(a, "fill_min_share", None) is not None or getattr(a, "fill_stale_days", None) is not None:
+        print(f"⚠ З {flag} параметри --fill-min-share і --fill-stale-days не діють: кого добирати, вирішує {who}.")
+
+
+def _paid_fill(a: argparse.Namespace, res: "_research.Research", budget: float, token: str, notes: list[str],
+               label: str) -> float | None:
+    """research.fill_list за списком res і платний добір. -> витрачено, $; None — добір упав і витрати невідомі."""
     try:
         names, est = _research.fill_list(res, budget)
     except (Exception, SystemExit) as e:
@@ -223,13 +287,14 @@ def _research_stage(a: argparse.Namespace, sch: list[dict], token: str | None, n
     if not names:
         print("+  Платно добирати нікого (немає пробілів, замалий бюджет або вже підтягнуто).")
         return 0.0
-    return _research_fill(a, names, est, token, notes)
+    return _research_fill(a, names, est, token, notes, label)
 
 
-def _research_fill(a: argparse.Namespace, names: list[str], est: float, token: str, notes: list[str]) -> float | None:
+def _research_fill(a: argparse.Namespace, names: list[str], est: float, token: str, notes: list[str],
+                   label: str = "Добір за проходом 1") -> float | None:
     """Платний добір цих гравчинь і build, якщо з'явились матчі. -> витрачено, $; None — невідомо."""
     shown = ", ".join(names[:12]) + (" …" if len(names) > 12 else "")
-    print(f"+  Добір за проходом 1: гравчинь {len(names)} ({shown}), кошторис ≈ ${est:.2f}, стеля ${a.fill_usd:.2f}...")
+    print(f"+  {label}: гравчинь {len(names)} ({shown}), кошторис ≈ ${est:.2f}, стеля ${a.fill_usd:.2f}...")
     try:
         added, usd = sol_fill(names, token, a.fill_usd, quiet=True)
     except (Exception, SystemExit) as e:
@@ -271,6 +336,122 @@ def _remaining_gaps(a: argparse.Namespace, sch: list[dict]) -> None:
     if left and getattr(a, "telegram", False):
         tail = f"Список — в {sheet}." if written else f"{sheet} не обновлён (открыт в Excel?)."
         tg_send(f"ITF bot: пробелы в данных остались у игроков: {left}. {tail}")
+
+
+# ---------- ранок, крок 1 (--prepare): список пар для ручного дозаповнення ----------
+def _prep_list(a: argparse.Namespace, sch: list[dict], notes: list[str]) -> "_research.Research | None":
+    """research.prepare_list; модель непридатна — перебудова і ще раз. None = не вдалося (причина в notes)."""
+    try:
+        try:
+            return _research.prepare_list(sch, min_share=a.min_share, min_score=a.min_score)
+        except NoCore as e:
+            _rebuild_unusable(a, e)
+            return _research.prepare_list(sch, min_share=a.min_share, min_score=a.min_score)
+    except (Exception, SystemExit) as e:
+        _note(notes, f"⚠ Список пар не составлен ({_why(e)}).")
+        return None
+
+
+def _prepare_stage(a: argparse.Namespace, sch: list[dict], token: str | None, notes: list[str]) -> float | None:
+    """З --fill-usd: платний добір гравчинь із пробілами за списком пар (як у --research, але список — prepare_list,
+    у порядку найкращих пар), build, якщо добір дав матчі. -> витрачено, $; None — добір упав і витрати невідомі."""
+    budget = getattr(a, "fill_usd", 0) or 0
+    if budget <= 0:
+        print("+  Без --fill-usd платного добору немає: лише список пар.")
+        return 0.0
+    if not token:                                 # причину вже записано в notes
+        return 0.0
+    _warn_fill_options(a, "--prepare", "список пар")
+    print("Список пар для платного добору (без журналів, Telegram і OddsPapi)...")
+    res = _prep_list(a, sch, notes)
+    if res is None:
+        return 0.0
+    return _paid_fill(a, _research.by_priority(res), budget, token, notes, "Добір за списком пар")
+
+
+def _prepare_finish(a: argparse.Namespace, sch: list[dict], notes: list[str]) -> None:
+    """Список пар по базі після добору: консоль, research.csv, шаблони research_add*.csv, одне повідомлення в Telegram.
+    Відмови тут запуск не зупиняють."""
+    res = _prep_list(a, sch, notes)
+    sheet = os.path.basename(_research.RESEARCH_FILE)
+    if res is not None:
+        print("\n" + "\n".join(_research.prepare_report(res, a.min_share)))
+        try:
+            n = _research.write_sheet(res, _research.prepare_rows(res))
+            print(f"\nРучний лист: {_research.RESEARCH_FILE} (гравчинь: {n})")
+        except Exception as e:                    # найчастіше OSError: файл відкритий в Excel
+            _note(notes, f"⚠ {sheet} не записан (открыт в Excel?): {_why(e)}. После закрытия: {_me()} research")
+    for make, path in ((_research.ensure_template, _research.ADD_TEMPLATE),
+                       (_research.ensure_junior_template, _research.ADD_JUNIOR_TEMPLATE)):
+        try:
+            if make():
+                print(f"Створено шаблон {path}")
+        except Exception as e:
+            print(f"⚠ Шаблон {os.path.basename(path)} не создан: {_why(e)}")
+    print(f"Далі: впиши матчі в {os.path.basename(_research.ADD_TEMPLATE)} (WTA — з колонкою level), юніорські — в "
+          f"{os.path.basename(_research.ADD_JUNIOR_TEMPLATE)}; потім {_me()} forecast --oddspapi --telegram")
+    if getattr(a, "telegram", False):
+        today = datetime.date.today().toordinal()
+        parts = [_research.prepare_text(res, today)] if res is not None else ["ITF bot: список пар не составлен."]
+        ok, msg = tg_send("\n\n".join(parts + (["\n".join(notes)] if notes else [])))
+        print(("✔ " if ok else "✘ ") + msg)
+
+
+# ---------- ранок, крок 2: forecast ----------
+def forecast_cmd(a: argparse.Namespace) -> None:
+    """Ручні матчі (research_add.csv, research_add_junior.csv) -> build, якщо база новіша за модель -> прогнози
+    по schedule.json від auto --prepare (core_scan_cmd). Зупинка з помилкою (зокрема помилка в ручному файлі) з
+    --telegram іде в чат, як у auto."""
+    _guarded(a, _forecast_run, "запуск forecast")
+
+
+def _forecast_run(a: argparse.Namespace) -> None:
+    sched = os.path.join(HERE, "schedule.json")
+    if not os.path.exists(sched):
+        raise SystemExit(f"Нет расписания {os.path.basename(sched)}: сначала {_me()} auto --prepare")
+    added = _forecast_import(a)
+    notes: list[str] = []
+    if added or _data_newer_than_model():
+        print("Перебудова моделі (кілька хвилин)...")
+        _build_or_note(a, notes)
+    else:
+        print("Нових матчів у базі немає, model.json актуальний: не перебудовую.")
+    if notes and getattr(a, "telegram", False):
+        tg_send("ITF bot:\n" + "\n".join(notes))
+    try:
+        core_scan_cmd(a)
+    except NoCore as e:
+        _rebuild_unusable(a, e)
+        core_scan_cmd(a)
+
+
+def _forecast_import(a: argparse.Namespace) -> int:
+    """research-add обох ручних файлів (порожній чи лише шапка — нічого). Повтор того самого файлу нічого не дублює.
+    Помилка у файлі — SystemExit від research_add_cmd: нічого з цього файлу не записано, запуск зупиняється.
+    -> скільки матчів додано в базу (юніорські не рахуються: build їм не потрібен)."""
+    added = 0
+    for given, default, junior in ((getattr(a, "add", None), _research.ADD_TEMPLATE, False),
+                                   (getattr(a, "junior_add", None), _research.ADD_JUNIOR_TEMPLATE, True)):
+        path = given or default
+        if not os.path.exists(path):
+            if given:
+                raise SystemExit(f"Нет файла {path}")
+            print(f"{os.path.basename(path)}: немає, пропускаю.")
+            continue
+        print(f"Ручні матчі{' (юніорські)' if junior else ''}: {os.path.basename(path)}...")
+        n = _research.research_add_cmd(argparse.Namespace(file=path, junior=junior, auto_build=True)) or 0
+        if not junior:
+            added += n
+    return added
+
+
+def _data_newer_than_model() -> bool:
+    """Чи є data/*.csv, змінений пізніше за model.json (напр. імпорт без build). data/junior/ не враховується."""
+    try:
+        built = os.path.getmtime(MODEL_FILE)
+    except OSError:
+        return True
+    return any(os.path.getmtime(fn) > built for fn in glob.glob(os.path.join(DATA_DIR, "*.csv")))
 
 
 def _review_yesterday(a, notes):

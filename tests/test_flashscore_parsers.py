@@ -1,5 +1,5 @@
 """integrations/flashscore.py (імена, імпорт результатів) і парсери введення команд (core_cmds)."""
-import csv, glob, json, os, unittest
+import argparse, contextlib, csv, glob, io, json, os, unittest
 
 from helpers import FAV_B, ModelCase, TmpCase, run_cli
 from itfbot.core_cmds import _odds_for, _parse_kv, _quoted
@@ -165,6 +165,17 @@ class ImportFlashscore(ModelCase):
             self.assertEqual(self.fs_rows(), [])
         finally:
             os.remove(extra)
+
+    def test_wta_levels_only_when_asked(self):
+        # I/P/PM/G з поля level — лише з a.wta_levels (tools/import_wta.py); Cito й Apify, як і раніше, дають 'S'
+        wta = item(level="P", tournament="Foo WTA", matchId="wta1", tour="WTA", tournamentCategory="WTA Women - Singles")
+        with contextlib.redirect_stdout(io.StringIO()):
+            flashscore.import_flashscore_cmd(argparse.Namespace(file=None, items=[wta]))
+            flashscore.import_flashscore_cmd(argparse.Namespace(file=None, items=[dict(wta, matchId="wta2", date="2026-11-30")],
+                                                                wta_levels=True))
+        self.assertEqual(sorted((r["match_id"], r["tourney_level"]) for r in self.fs_rows()), [("wta1", "S"), ("wta2", "P")])
+        lv = {m["date"]: (m["itf"], m["lvl"]) for m in load_matches() if m["fs"]}
+        self.assertEqual(lv, {20261112: (True, "S"), 20261130: (False, "P")})
 
     def test_match_tiebreak_in_fs_rows_is_one_game(self):
         self.run_import([item(score="6-4 3-6 10-7")])

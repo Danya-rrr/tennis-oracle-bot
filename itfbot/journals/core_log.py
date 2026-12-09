@@ -18,7 +18,8 @@ CORE_COLS = (["run_ts", "match_day", "start", "wd", "prio", "tournament", "qual"
                 "p_book", "p_diff", "odds_fav_open", "odds_move"]
              + [f"p{L:g}" for L in CORE_LINES] + [f"o{L:g}" for L in CORE_LINES]
              + ["quotes", "best", "best_kind", "best_key", "best_odds", "edge", "edge_lo", "stake", "pos", "neg", "data", "excl",
-                "total_games", "fav_margin", "set1", "result"])
+                "total_games", "fav_margin", "set1", "result"]
+             + ["junior_n"])                 # сума юніорських матчів пари в оцінці (рішення власника 08.12.2026); порожньо — немає
 
 
 def _read_core_log():
@@ -69,7 +70,8 @@ def core_log(evs):
              "psr_fav": f"{ev['psr_f']:.0f}", "psr_dog": f"{ev['psr_d']:.0f}", "n_fav": ev["F"]["n"], "n_dog": ev["D"]["n"],
              "p_win": f"{mk['pw']:.3f}",
              "pos": " ".join(c for c, _ in ev["pos"]), "neg": " ".join(c for c, _ in ev["neg"]),
-             "data": " ".join(c for c, _ in ev["data"]), "excl": " ".join(c for c, _ in ev["excl"]), "total_games": "", "result": ""}
+             "data": " ".join(c for c, _ in ev["data"]), "excl": " ".join(c for c, _ in ev["excl"]), "total_games": "", "result": "",
+             "junior_n": str(sum(ev["junior"].values())) if ev.get("junior") else ""}
         for i, s in enumerate(ev["subs"], 1):
             r[f"c{i}"] = "" if s is None else f"{s:.2f}"
         if ev["of"]:

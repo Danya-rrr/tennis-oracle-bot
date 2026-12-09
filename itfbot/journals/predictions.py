@@ -15,6 +15,7 @@ import csv, datetime, math, os, re
 from collections import defaultdict
 
 from .. import calibration as cal
+from .. import pick as _pick
 from ..config import CORE_LINES, FULL_SHIFT_ID, HERE, MODEL_FILE
 from ..core.match import _is_sel
 from ..core.state import _date_shift, _dord
@@ -31,11 +32,18 @@ FM_COMBO = ("FF", "DF", "FD", "DD")                           # 1-й сет / м
 FM_COLS = (["p20", "p21", "p12", "p02", "ps1", "ps2"] + [f"h{h:g}" for h in FM_HCP] + [f"s1u{L:g}" for L in FM_S1U]
            + [f"gdu{L:g}" for L in FM_GDU] + ["s1top", "s2top", "fm_cal"]
            + [f"gfu{L:g}" for L in FM_GFU] + ["pev"] + [f"c{k.lower()}" for k in FM_COMBO])
+# Прогноз без кэфов (решение владельца 08.12.2026, itfbot/pick.py): rel — рейтинг надёжности данных 0–100;
+# pick/pick_p — главный выбор (U<L>, H<h>, W) и его P; junior_n — сколько юниорских матчей пары учтено (пусто — ни одного);
+# alt_pick/alt_pick_p — главный выбор без юниорских (пусто, если их нет); alt_fav — фаворитка расчёта без юниорских
+# (коды H*/W в alt_pick — о ней; пусто, если юниорских нет); rel_color — цвет рейтинга G/Y/B/R (🔵 по числу rel не
+# восстановить; у старых строк пусто — цвет берётся из rel по порогам).
+PICK_COLS = ["rel", "pick", "pick_p", "junior_n", "alt_pick", "alt_pick_p", "alt_fav", "rel_color"]
+REL_CODES = {_pick.GREEN: "G", _pick.YELLOW: "Y", _pick.BLUE: "B", _pick.RED: "R"}
 COLS = (["match_day", "start", "tournament", "surface", "qual", "p1", "p2", "fav", "dog", "verdict", "score", "conf", "share",
          "p_win", "mean_games"]
         + [f"u{L:g}" for L in CORE_LINES] + [f"m{L:g}" for L in CORE_LINES] + [f"k{L:g}" for L in CORE_LINES]
         + ["quotes", "cal", "model", "late", "first_ts", "last_ts", "total_games", "fav_won", "result", "close", "checked_ts"]
-        + FM_COLS)
+        + FM_COLS + PICK_COLS)
 
 
 def read():
@@ -145,6 +153,18 @@ def _fm_cells(full):
     return out
 
 
+def _pick_cells(ev: dict) -> dict[str, str]:
+    """Колонки PICK_COLS: рейтинг и его цвет, главный выбор с юниорскими (если есть) и без них, фаворитка без них."""
+    pk, alt = _pick.main_pick(ev), ev.get("alt") if ev.get("junior") else None
+    apk = _pick.main_pick(alt) if alt else None
+    score, col, _why = _pick.reliability(ev)
+    return {"rel": str(score), "rel_color": REL_CODES[col], "pick": pk[0] if pk else "",
+            "pick_p": f"{pk[2]:.3f}" if pk else "",
+            "junior_n": str(sum(ev["junior"].values())) if ev.get("junior") else "",
+            "alt_pick": apk[0] if apk else "", "alt_pick_p": f"{apk[2]:.3f}" if apk else "",
+            "alt_fav": alt["fav"] if alt else ""}
+
+
 @journal_locked("PRED_LOG")
 def record(evs, now=None):
     """Дописывает или обновляет прогнозы. Прогноз фиксируется до старта: начавшийся матч (по времени расписания) не записывается
@@ -169,6 +189,7 @@ def record(evs, now=None):
              "quotes": " ".join(f"{b['kind']}{b['key']}@{b['odds']:g}" for b in ev.get("bets", [])), "cal": cal.CAL_ID,
              "model": mid, "late": "1" if late else "", "last_ts": ts}
         r.update(_fm_cells(ev.get("full")))
+        r.update(_pick_cells(ev))
         for L, p, pl, _need in ev["lines"]:
             if p is not None and L in CORE_LINES:
                 r[f"m{L:g}"], r[f"u{L:g}"] = f"{p:.3f}", f"{cal.under(p):.3f}"
@@ -419,6 +440,74 @@ def fm_table(done):
     return out
 
 
+def pick_hit(r: dict) -> bool | None:
+    """Зашёл ли главный выбор строки r: True / False, None — не считается (нет выбора, нет результата, RET).
+    U<L>: total_games < L. H<h>: разница геймов фаворитки > h — из result (счёт со стороны фаворитки, матч-тайбрейк
+    в геймы не входит, как в fm_outcomes); нужен известный fav_won, иначе направление счёта неясно и выбор не считается.
+    W: fav_won."""
+    code = (r.get("pick") or "").strip()
+    if not code or not _done(r):
+        return None
+    try:
+        if code.startswith("U"):
+            return int(r["total_games"]) < float(code[1:])
+        if code.startswith("H"):
+            f = _fm_fact(r)
+            return None if f is None else f["mar"] > float(code[1:])
+    except ValueError:
+        return None
+    if code == "W":
+        return {"1": True, "0": False}.get(r.get("fav_won"))
+    return None
+
+
+def _rel_color(r: dict) -> str | None:
+    """Цвет рейтинга строки: из rel_color (G/Y/B/R), у старых строк — из rel по порогам (🔵 тогда не было)."""
+    code = (r.get("rel_color") or "").strip().upper()
+    for col, c in REL_CODES.items():
+        if code == c:
+            return col
+    try:
+        return _pick.color(float(r.get("rel") or ""))
+    except ValueError:
+        return None
+
+
+def pick_lines(rows: list[dict], title: str = "Главный выбор") -> list[str]:
+    """«Главный выбор: зашло X из Y (Z %)» и то же по цветам рейтинга (🟢, 🟡, 🔵, 🔴) и для пар с юниорскими матчами.
+    Нет ни одного посчитанного выбора — []."""
+    got = [(r, y) for r in rows for y in (pick_hit(r),) if y is not None]
+    if not got:
+        return []
+
+    def part(items: list) -> str:
+        n = len(items)
+        k = sum(y for _r, y in items)
+        return f"{k} из {n} ({k / n:.0%})"
+    out = [f"  {title}: зашло {part(got)}"]
+    by = []
+    for c in _pick.COLORS:
+        g = [x for x in got if _rel_color(x[0]) == c]
+        if g:
+            by.append(f"{c} {part(g)}")
+    jun = [x for x in got if (x[0].get("junior_n") or "").strip()]
+    if by:
+        out.append("    по рейтингу: " + " · ".join(by))
+    if jun:
+        out.append(f"    с юниорскими матчами: {part(jun)}")
+    return out
+
+
+def _pick_note(r: dict) -> str:
+    """' · выбор меньше 19.5 72% ✔' для строки разбора; нет выбора — ''."""
+    code, y = (r.get("pick") or "").strip(), pick_hit(r)
+    if not code:
+        return ""
+    p = _fnum_or_none(r.get("pick_p"))
+    mark = "" if y is None else " ✔" if y else " ✘"
+    return f" · выбор {_pick.code_text(code)}" + (f" {p:.0%}" if p is not None else "") + mark
+
+
 def review_text(rows, day=None, sel_only=True):
     """Разбор: прогнозы за день (по умолчанию вчера) против факта + накопленная калибровка. -> текст."""
     day = day or (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
@@ -436,7 +525,7 @@ def review_text(rows, day=None, sel_only=True):
             continue
         tg = int(r["total_games"])
         if L is None:
-            out.append(f"  · {r['fav']} — {r['dog']}: {tg} геймов ({r['result']})")
+            out.append(f"  · {r['fav']} — {r['dog']}: {tg} геймов ({r['result']})" + _pick_note(r))
             continue
         ok = tg < L
         n += 1
@@ -454,10 +543,11 @@ def review_text(rows, day=None, sel_only=True):
         out.append(f"  {'✔' if ok else '✘'} {r['fav']} — {r['dog']}: {tg} геймов ({r['result']}) · прогноз <{L:g} {pc[L]:.0%}"
                    + (f" · 2:0 {f2[0]:.0%} {'✔' if f2[1] else '✘'}" if f2 else "")
                    + {"1": "", "0": " · фаворитка проиграла"}.get(r.get("fav_won"), " · кто выиграл, не ясно (однофамилицы)") + mkt
-                   + (" · прогноз записан после времени по расписанию" if r.get("late") == "1" else ""))
+                   + _pick_note(r) + (" · прогноз записан после времени по расписанию" if r.get("late") == "1" else ""))
     if n:
         exp = sum(_probs(r)[cal.main_line(_probs(r))] for r in pick if _done(r) and _probs(r))
         out.append(f"  Итого: зашло {hits} из {n}; по прогнозу ожидалось ≈{exp:.1f}")
+    out += pick_lines(pick, "Главный выбор за день")
     if clvs:
         out.append(f"  CLV (Superbet: кэф утром против кэфа к старту): в среднем {sum(clvs) / len(clvs):+.1%} по {len(clvs)} матчам"
                    " — плюс значит, что бот брал цену лучше рынка")
@@ -488,6 +578,7 @@ def calib_table(rows, sel_only=True, edges=(0.0, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01))
         n, s, sr, y, _br = B[b]
         out.append(f"  прогноз {edges[b]:.0%}–{min(edges[b + 1], 1):.0%}: в среднем {s / n:.0%} → сбылось {y / n:.0%} · {n}")
     out += metrics(done)
+    out += pick_lines(done, "Главный выбор (накоплено)")
     out += fm_table(done)
     if len(done) < 100:
         out.append("  Пока мало для вывода (нужно 100–200+ матчей).")

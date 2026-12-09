@@ -6,6 +6,9 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
                   імовірність «менше» 13.5–18.5 з поправкою (itfbot/calibration.py) і чесний кеф; --telegram надсилає все в чат.
                   Без коштів на Apify результати пропускаються, а розклад береться з OddsPapi (--schedule-source oddspapi — одразу)
                   --research: два проходи з добором даних про гравчинь пар вище середнього (research.csv)
+                  --prepare: ранок, крок 1 — без прогнозів: пари «сильна — слабка» й обидві гравчині -> research.csv
+                  і Telegram, щоб дозаповнити матчі вручну (research_add.csv, research_add_junior.csv)
+  forecast      - ранок, крок 2: ручні матчі з research_add*.csv -> build за потреби -> прогнози по schedule.json
   pred-review   - огляд прогнозів (predictions.csv) проти факту: за день (учора) і накопичена калібровка
   core          - те саме по вже збереженому розкладу (schedule.json), без Apify; --odds файл.csv для кефів пачкою
   card          - картка одного матчу: профілі, PSR, оцінка по 10 категоріях, прогноз з поправкою; --quote — кефи кількох контор
@@ -46,7 +49,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
 import argparse, os, sys
 
 from .analysis import analyze_cmd
-from .auto import auto_cmd
+from .auto import auto_cmd, forecast_cmd
 from .backtest_core import backtest_core_cmd
 from .backtests import backtest, backtest_totals, simulate_cmd, tune_cmd
 from .basic_cmds import find
@@ -126,6 +129,10 @@ def _add_auto(sub):
                    help="два проходи: відбір пар вище середнього -> добір даних про їхніх гравчинь "
                         "(платно лише з --fill-usd) -> переоцінка; у журнали й Telegram іде тільки другий прохід, "
                         "незакриті пробіли -> research.csv")
+    p.add_argument("--prepare", action="store_true",
+                   help="ранок, крок 1: результати, огляд учорашнього, розклад, (з --fill-usd) добір — і список пар "
+                        "«сильна — слабка» з обома гравчинями (research.csv, Telegram) БЕЗ прогнозів і журналів; "
+                        "далі ручні матчі в research_add*.csv і команда forecast. Несумісний з --research і --oddspapi")
     _build_args(p)
     p.add_argument("--min-share", type=float, default=0.64, dest="min_share")
     p.add_argument("--min-score", type=float, default=CORE_MIN_SCORE, dest="min_score")
@@ -148,6 +155,22 @@ def _add_core(sub):
     p.add_argument("--no-log", action="store_true", dest="no_log")
     _oddspapi_args(p)
     p.add_argument("--telegram", action="store_true", help="надіслати відбір у Telegram")
+
+
+def _add_forecast(sub):
+    p = _command(sub, "forecast", forecast_cmd,
+                 help="ранок, крок 2: ручні матчі (research_add*.csv) -> build за потреби -> прогнози по schedule.json")
+    p.add_argument("--add", help="CSV ручних матчів для research-add (за замовч. research_add.csv у корені)")
+    p.add_argument("--junior-add", dest="junior_add",
+                   help="CSV юніорських матчів для research-add --junior (за замовч. research_add_junior.csv у корені)")
+    _money_args(p)
+    _threshold_args(p)
+    p.add_argument("--cards", type=int, default=3)
+    p.add_argument("--show-unknown", type=int, default=10, dest="show_unknown")
+    p.add_argument("--no-log", action="store_true", dest="no_log")
+    _build_args(p)
+    _oddspapi_args(p)
+    p.add_argument("--telegram", action="store_true", help="надіслати прогнози (або причину зупинки) в Telegram")
 
 
 def _add_card(sub):
@@ -204,7 +227,10 @@ def _add_research(sub):
     p.add_argument("--fresh-days", type=int, default=FRESH_DAYS, dest="fresh_days",
                    help="не пропонувати гравчинь, яких підтягували за стільки днів")
     p = _command(sub, "research-add", research_add_cmd, help="додати в базу матчі з ручного CSV")
-    p.add_argument("file", help="CSV: date,tournament,surface,winner,loser,score,round[,qual,new] (шаблон research_add.csv)")
+    p.add_argument("file", help="CSV: date,tournament,surface,winner,loser,score,round[,qual,new,level] "
+                                "(шаблон research_add.csv)")
+    p.add_argument("--junior", action="store_true",
+                   help="юніорські матчі гравчинь бази: у data/junior/, не в базу (build не потрібен)")
 
 
 # ---------- журнали ----------
@@ -299,7 +325,7 @@ def _add_checks(sub):
 def build_parser():
     ap = argparse.ArgumentParser(description="ITF value bot (Core Engine)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for add in (_add_auto, _add_core, _add_card, _add_analyze, _add_recheck, _add_research, _add_journals, _add_data,
+    for add in (_add_auto, _add_forecast, _add_core, _add_card, _add_analyze, _add_recheck, _add_research, _add_journals, _add_data,
                 _add_checks):
         add(sub)
     return ap

@@ -1,4 +1,5 @@
-"""Повний розклад ринків (T-027): гістограми сетів у бінах, core/markets.py, картка, короткий блок Telegram, журнал і перевірка факту."""
+"""Повний розклад ринків (T-027): гістограми сетів у бінах, core/markets.py, картка, короткий блок консолі, повідомлення
+Telegram, журнал і перевірка факту."""
 import datetime, unittest
 
 from helpers import FAV_A, FAV_B, ModelCase, run_cli
@@ -45,6 +46,22 @@ class ComputeTests(unittest.TestCase):
         d = dist()
         del d["SQ"]
         self.assertIsNone(MK.compute(d)["combo"])                    # модель T-027: решта розкладу є, «1-й сет / матч» немає
+
+    def test_compute_returns_distribution_copies(self):
+        d = dist()
+        fm = MK.compute(d)
+        self.assertEqual(fm["T"], {17: 0.5, 20: 0.25, 26: 0.25})     # тотал геймів матчу
+        self.assertEqual(fm["M"], {7: 0.5, 4: 0.25, 6: 0.25})        # різниця геймів фаворитка − слабша
+        self.assertEqual(fm["GF"], {12: 0.75, 15: 0.25})
+        self.assertEqual(fm["GD"], {5: 0.5, 8: 0.25, 11: 0.25})
+        for k in ("T", "M", "GF", "GD"):
+            self.assertIsNot(fm[k], d[k])                            # копії, а не посилання на розподіл core_dist
+            self.assertTrue(all(isinstance(x, int) for x in fm[k]))
+        fm["T"][17] = 0.0
+        fm["M"].clear()
+        self.assertEqual(d["T"][17], 0.5)                            # зміна копії не зачіпає розподіл
+        self.assertEqual(d["M"], {7: 0.5, 4: 0.25, 6: 0.25})
+        self.assertEqual(MK.compute(d)["T"][17], 0.5)
 
     def test_no_set_histograms_means_no_breakdown(self):
         d = dist()
@@ -135,29 +152,28 @@ class BinsTests(ModelCase):
         self.assertIn("ТОТАЛИ", out)                                 # старі розділи лишились
         self.assertIn("ПРОГНОЗ З ПОПРАВКОЮ", out)
 
-    def test_telegram_match_message_all_markets_without_percent(self):
+    def test_telegram_match_message_all_markets_without_odds(self):
+        """Рішення власника 08.12.2026: усі ринки як у конторі, без кефів — найімовірніший результат і його P."""
+        import re
         ev = core_match(core_ctx(), FAV_B, FAV_A, "Hard", TODAY.toordinal())
         ev["meta"], ev["wd"] = {"when": "", "t": "W15"}, 2
-        msg = TG._match_msg(ev, 0.12)
-        for s in ("📊 ТОТАЛ ГЕЙМОВ", "🏆 ПОБЕДА И СЕТЫ", "⚖️ ФОРА ПО ГЕЙМАМ", "🎯 СЧЁТ 1-ГО СЕТА", "🔢 ЧЁТ / НЕЧЕТ"):
+        msg = TG._match_msg(ev)
+        for s in ("Победитель:", "Счёт по сетам: ", "Сетов: ", "Гандикап по сетам: ", "1-й сет: ", "2-й сет: ",
+                  "Всего геймов: ≈", "Геймы ", "Фора по геймам: ", "Чёт/нечет: "):
             self.assertIn(s, msg)
-        self.assertNotIn("%", msg)                                   # відсотки лише в журналі (рішення власника 03.12.2026)
-        self.assertNotIn("👉", msg)
+        self.assertRegex(msg, r"\n➡ (ГЛАВНЫЙ ВЫБОР: .+ — (\d+|<1|>99) %|Главного выбора нет)")
+        self.assertNotIn("→", msg)                                    # мінімальних кефів немає
+        self.assertNotRegex(msg, r"\d\.\d\d")                         # і жодного кефа взагалі
         self.assertNotIn("18.5", msg)                                # лінію 18.5 не радимо (рішення 26.11.2026)
-        import re
-        for k in re.findall(r"→ (\d+\.\d\d)", msg):
-            self.assertLessEqual(float(k), TG.MSG_MAX_SCORE_ODDS)
-        for ln in msg.split("🎯")[0].splitlines():                   # поза точним рахунком поріг не вищий за MSG_MAX_ODDS
-            for k in re.findall(r"→ (\d+\.\d\d)", ln):
-                self.assertLessEqual(float(k), TG.MSG_MAX_ODDS)
-        ev["full"] = None                                            # стара модель: лише тотал і лайв
-        msg0 = TG._match_msg(ev, 0.12)
-        self.assertIn("📊 ТОТАЛ ГЕЙМОВ", msg0)
-        self.assertNotIn("🏆", msg0)
-
-    def test_pair_keeps_row_label_when_first_side_hidden(self):
-        self.assertEqual(TG._pair(("меньше", None), ("больше", 1.69), head="13.5"), "13.5: больше → 1.69")
-        self.assertIsNone(TG._pair(("a", None), ("b", None), head="x"))
+        self.assertLessEqual(len(msg), 3800)
+        fm = ev["full"][0]
+        sets = re.search(r"Счёт по сетам: (\d:\d) — ", msg)[1]
+        self.assertEqual(sets.replace(":", "-"), max(fm["sets"], key=fm["sets"].get))    # найімовірніший рахунок першим
+        ev["full"] = None                                            # стара модель: лише тотал і головний вибір
+        msg0 = TG._match_msg(ev)
+        self.assertIn("Всего геймов: ≈", msg0)
+        self.assertNotIn("Победитель", msg0)
+        self.assertIn("➡ ", msg0)
 
     def test_telegram_short_block(self):
         ev = core_match(core_ctx(), FAV_B, FAV_A, "Hard", TODAY.toordinal())

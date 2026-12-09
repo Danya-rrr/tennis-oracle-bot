@@ -2,7 +2,19 @@
 import csv, glob, os, re, urllib.request, urllib.error, urllib.parse
 
 from .config import DATA_DIR, ROUND_ORDER, SOURCES, SURFACES
-from .util import atomic_write
+from .util import atomic_new_csv, atomic_write
+
+
+def write_history_csv(name: str, header: list[str], rows: list[list]) -> str:
+    """Новий жіночий CSV історії у форматі Sackmann (tools/import_wta.py): data/<name>, атомарно і без перезапису
+    (наявний файл -> FileExistsError). Назва — 'wta_….csv' без '_fs_': дата рядка — тиждень турніру, а не день матчу."""
+    if os.path.basename(name) != name or not re.match(r"^wta_[\w-]+\.csv$", name) or "_fs_" in name:
+        raise ValueError(f"недопустима назва файлу історії: {name!r}")
+    path = os.path.join(DATA_DIR, name)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with atomic_new_csv(path, header, len(rows)) as w:
+        w.writerows(rows)
+    return path
 
 
 # ---------- дані ----------

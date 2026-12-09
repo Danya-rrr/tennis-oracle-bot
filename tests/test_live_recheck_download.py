@@ -88,20 +88,66 @@ class Recheck(ModelCase):
             code, out2, _ = run_cli("recheck")
         self.assertIn("Немає кандидатів", out2)
 
-    def test_recheck_does_not_send_matches_that_are_not_green(self):
+    def test_recheck_sends_green_yellow_and_blue_but_not_red(self):
+        """Рішення власника 08.12.2026: у чат — 🟢, 🟡 і 🔵 за надійністю даних (pick.reliability); консоль — все."""
         from unittest import mock
-        self.watch()
         open(self.path(".telegram_token"), "w").write("1:T")
         open(self.path(".telegram_chat"), "w").write("5")
+        for col, sent in (("🔴", 0), ("🟡", 1), ("🔵", 1), ("🟢", 1)):
+            self.watch()
+            calls = []
+
+            def h(url, *a):
+                if "telegram" in url:
+                    calls.append(url)
+                    return {"ok": True}
+                return self.handler(under=3.2)(url)
+            with mock.patch("itfbot.pick.reliability", return_value=(50, col, [])), FakeNet(h):
+                code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
+            self.assertEqual(code, 0, err)
+            self.assertIn("✔ СТАВКА", out)                                  # консоль показує все
+            self.assertEqual(len(calls), sent, col)
+
+    def test_red_cancellation_still_goes_to_chat(self):
+        """Скасування ранкового сигналу — у чат за будь-якого кольору (09.12.2026): колір міг змінитися через свіжі кефи."""
+        from unittest import mock
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        self.watch(best=True)
+        sent = []
 
         def h(url, *a):
             if "telegram" in url:
-                self.fail("у чат ідуть лише зелені")
-            return self.handler(under=3.2)(url)
-        with mock.patch("itfbot.integrations.oddspapi._mark", return_value="⚪"), FakeNet(h):
+                sent.append(a)
+                return {"ok": True}
+            return self.handler(under=1.2)(url)                            # кеф упав: ставка більше не проходить
+        with mock.patch("itfbot.pick.reliability", return_value=(20, "🔴", [])), FakeNet(h):
             code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
         self.assertEqual(code, 0, err)
-        self.assertIn("✔ СТАВКА", out)                                      # консоль показує все
+        self.assertIn("СИГНАЛ СКАСОВАНО", out)
+        self.assertEqual(len(sent), 1)
+
+    def test_recheck_uses_junior_matches_and_adult_guards(self):
+        """Рішення власника 08.12.2026: recheck рахує так само, як ранковий відбір — з юніорськими матчами (junior.load
+        один раз), захисти за дорослими: у слабкої 0 дорослих матчів — СТАВКА стає «перевір суперницю»."""
+        from unittest import mock
+        from itfbot import junior
+        w = self.watch()
+        oddspapi._op_watch_save([dict(w, fid="F2")])                       # два матчі: юніорські читаються раз
+        info = {"n": 0}
+
+        def fake_apply(ctx, n1, n2, surf, day, juniors):
+            info["n"] += 1
+            return ctx, {n2: 4}
+        with mock.patch.object(junior, "load", return_value={}) as load,                 mock.patch.object(junior, "apply", fake_apply),                 mock.patch.object(junior, "adult_dog_n", return_value=0), FakeNet(self.handler(under=3.2)):
+            code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual(info["n"], 2)
+        self.assertNotIn("✔ СТАВКА", out)
+        self.assertIn("КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ", out)
+        self.assertFalse(_op_watch_load()["F1"]["best"])
+        self.assertFalse(_op_watch_load()["F2"]["best"])
 
     def test_recheck_without_bet_reports_line_movement(self):
         self.watch(lines={"18.5": 1.9})

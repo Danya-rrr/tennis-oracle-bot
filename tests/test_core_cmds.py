@@ -169,10 +169,12 @@ class CoreScanTests(CoreBase):
         head, one = msgs
         self.assertIn("ITF · прогнозы", head)                              # текст для чату — російською (рішення власника 24.11.2026)
         self.assertIn("Ставки делаешь только ты", head)
-        self.assertIn(": меньше → ", one)                           # пороги «менше» з поправкою
+        self.assertNotIn("→", one)                                         # без мінімальних кефів (08.12.2026)
         self.assertNotIn("без поправки", one + head)                       # сиру «менше» у чат не надсилаємо
-        self.assertIn("🏆 ПОБЕДА И СЕТЫ", one)                             # усі ринки в повідомленні матчу (T-029)
-        self.assertNotIn("%", one)                                         # відсотки лише в журналі
+        for s in ("Победитель:", "Счёт по сетам:", "Всего геймов: ≈"):      # усі ринки як у конторі
+            self.assertIn(s, one)
+        self.assertRegex(one, r"\n➡ (ГЛАВНЫЙ ВЫБОР: .+ — \d+ %|Главного выбора нет)")
+        self.assertRegex(one.splitlines()[0], r"^(🟢|🟡|🔵|🔴) \d+/100 · ")   # рейтинг надійності даних з кольором
         code, out, _ = run_cli("core", p, "--no-log", "--telegram")           # без мережі
         self.assertEqual(code, 0)
         self.assertIn("✘", out)

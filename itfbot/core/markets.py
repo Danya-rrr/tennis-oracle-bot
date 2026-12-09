@@ -24,8 +24,15 @@ def _under(h, L):
     return sum(v for k, v in h.items() if k < L)
 
 
+def _pmf(h: dict) -> dict[int, float]:
+    """Копія гістограми розподілу: ціле число геймів -> імовірність (не посилання на словник core_dist)."""
+    return {int(k): float(v) for k, v in h.items()}
+
+
 def compute(d):
-    """Розподіл core_dist -> числа всіх ринків з боку фаворитки, або None (модель без гістограм сетів: зібрана до T-027)."""
+    """Розподіл core_dist -> числа всіх ринків з боку фаворитки, або None (модель без гістограм сетів: зібрана до T-027).
+    Крім ринків, повертає самі розподіли (копії, ключі — цілі числа геймів): "T" — тотал геймів матчу, "M" — різниця
+    геймів фаворитки мінус слабшої, "GF" і "GD" — гейми фаворитки і слабшої (медіана й найвужчий проміжок для показу)."""
     if not d or "P" not in d:
         return None
     P, S1, S2, M = d["P"], d["S"], d["S2"], d["M"]
@@ -48,6 +55,7 @@ def compute(d):
         "hcp": {h: sum(v for m_, v in M.items() if m_ > h) for h in HCP_LINES},
         "s1tot": s1tot,
         "gf": {L: _under(d["GF"], L) for L in IND_LINES}, "gd": {L: _under(d["GD"], L) for L in IND_LINES},
+        "T": _pmf(d["T"]), "M": _pmf(M), "GF": _pmf(d["GF"]), "GD": _pmf(d["GD"]),
     }
 
 
