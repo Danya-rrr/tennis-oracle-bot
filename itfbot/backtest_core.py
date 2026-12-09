@@ -11,7 +11,7 @@ from .core.distributions import (
 )
 from .core.scoring import core_total
 from .core.state import _date_shift, _lin, _me
-from .data import load_matches
+from .data import load_training
 from .ratings import walk
 from .util import _ll
 
@@ -90,7 +90,7 @@ def backtest_core_cmd(a: argparse.Namespace) -> None:
 def _prepare(a: argparse.Namespace) -> Setup:
     """База -> ознаки з навчальної частини (до d1) -> ваги всіх варіантів."""
     wo = []
-    matches = load_matches(wo_out=wo)
+    matches = load_training(wo_out=wo)
     nw = sum(1 for m in matches if m["tour"] == "W")
     if nw < 5000:
         sys.exit(f"Замало жіночих матчів у data/ ({nw}; потрібно від 5 000). Спершу: {_me()} download")

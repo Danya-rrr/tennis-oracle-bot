@@ -16,7 +16,7 @@ sys.path.insert(0, ROOT)
 from itfbot.config import CORE_HCP, CORE_LINES, NO         # noqa: E402
 from itfbot.core.distributions import CoreCollector, _cls, _core_fit, _mkt_p, _mkt_push, core_bins_build, core_dist   # noqa: E402
 from itfbot.core import markets as _markets                 # noqa: E402
-from itfbot.data import load_matches                       # noqa: E402
+from itfbot.data import load_training                      # noqa: E402
 from itfbot.ratings import walk                            # noqa: E402
 
 
@@ -66,7 +66,7 @@ def main():
         import itfbot.data as data_mod
         data_mod.DATA_DIR = a.data_dir
     wo = []
-    matches = load_matches(wo_out=wo)
+    matches = load_training(wo_out=wo)
     itf_only = sum(1 for m in matches if m["tour"] == "W" and m["itf"]) >= 50000
     col = MetaCollector(fit_before=a.test_from, with_scores=False, wo=wo, itf_only=itf_only)
     walk(matches, col.hook)

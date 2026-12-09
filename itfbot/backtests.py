@@ -3,13 +3,13 @@ import math, sys, zlib
 from collections import defaultdict
 
 from .config import DEFAULT_TAX, TENDENCY_K
-from .data import load_matches
+from .data import load_training
 from .ratings import Totals, walk
 from .util import _ll
 
 
 def backtest(test_fraction):
-    matches = load_matches()
+    matches = load_training()
     if len(matches) < 200:
         sys.exit("Замало матчів для бектесту")
     split = int(len(matches) * (1 - test_fraction))
@@ -47,7 +47,7 @@ def backtest(test_fraction):
 
 
 def backtest_totals(test_fraction):
-    matches = load_matches()
+    matches = load_training()
     if sum(1 for m in matches if m["total"] is not None) < 300:
         sys.exit("Замало матчів із повним рахунком для бектесту тоталів")
     split = int(len(matches) * (1 - test_fraction))
@@ -165,7 +165,7 @@ def _offsets(a):
 
 
 def simulate_cmd(a):
-    matches = load_matches()
+    matches = load_training()
     if sum(1 for m in matches if m["total"] is not None) < 1000:
         sys.exit("Замало матчів. Спершу: download/копіювання даних && build")
     start = _start_index(matches, a.eval_from, a.test_fraction)
@@ -201,7 +201,7 @@ def simulate_cmd(a):
 
 
 def tune_cmd(a):
-    matches = load_matches()
+    matches = load_training()
     start = _start_index(matches, a.eval_from, a.test_fraction)
     ks = [float(x) for x in a.ks.split(",")]
     scales = [float(x) for x in a.scales.split(",")]

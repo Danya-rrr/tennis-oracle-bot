@@ -1,8 +1,9 @@
 """База Sackmann: завантаження, розбір рахунку, читання матчів."""
 import csv, glob, os, re, urllib.request, urllib.error, urllib.parse
+from collections import Counter, defaultdict
 
 from .config import DATA_DIR, ROUND_ORDER, SOURCES, SURFACES
-from .util import atomic_new_csv, atomic_write
+from .util import _days, atomic_new_csv, atomic_write, name_rotations, same_player
 
 
 def write_history_csv(name: str, header: list[str], rows: list[list]) -> str:
@@ -212,6 +213,98 @@ def load_matches(wo_out: list | None = None, report: dict | None = None) -> list
     # інакше пізніші раунди могли б потрапити в рейтинг раніше за перші (підглядання в майбутнє).
     rows.sort(key=lambda x: (x["date"], ROUND_ORDER.get(x["rd"], 9)))
     return rows
+
+
+FS_COPY_DAYS = (3, 9)       # день матчу з імпорту відносно дати турніру Sackmann (понеділок тижня): від −3 (квал.) до +9
+
+
+def _day(d: int) -> int | None:
+    try:
+        return _days(d)
+    except ValueError:                    # 20240231 чи 7 цифр: load_matches такі дати пропускає, ядро їх терпить
+        return None
+
+
+def _rename_rotations(matches: list[dict]) -> dict:
+    """Ім'я з іншим порядком слів -> варіант з більшою кількістю жіночих матчів, якщо ознак двох різних людей немає:
+    вони не грали одна з одною і не мають матчів в один день. Лише записи з матчем за останні 5 років бази: старі розколи
+    прогнозам не шкодять, а впевненості менше ('Li Na', 1 матч 2016, — не чемпіонка 'Na Li'; повернення після перерви,
+    як у Soboleva 2024 -> 2026, датами від цього не відрізнити). Нічия за кількістю — не чіпаємо."""
+    n, met, days = Counter(), set(), defaultdict(set)
+    for m in matches:
+        if m["tour"] == "W":
+            n[m["w"]] += 1; n[m["l"]] += 1
+            met.add(frozenset((m["w"], m["l"])))
+            days[m["w"]].add(m["date"]); days[m["l"]].add(m["date"])
+    low = {}
+    for k in sorted(n):
+        low.setdefault(k.lower(), k)
+    recent = max((d for v in days.values() for d in v), default=0) - 50000       # РРРРММДД: 5 років до кінця бази
+    ren = {}
+    for x in n:
+        alts = {low.get(r.lower()) for r in name_rotations(x)} - {None, x}
+        best = max(alts, key=lambda a: (n[a], a), default=None)        # (кількість, ім'я): однаково при кожному запуску
+        if best is not None and n[best] > n[x] and frozenset((x, best)) not in met and not days[x] & days[best] \
+                and max(days[x]) >= recent:
+            ren[x] = best
+    return ren
+
+
+def _drop_fs_copies(matches: list[dict]) -> list[dict]:
+    """Рядки імпорту, що повторюють матч бази Sackmann: той самий тур і рахунок по сетах, день у вікні FS_COPY_DAYS,
+    обидві сторони — те саме ім'я або same_player. Кожен рядок Sackmann забирає не більше одного рядка імпорту
+    (найближчого за днем): пара могла зіграти з тим самим рахунком і наступного тижня."""
+    lo, hi = FS_COPY_DAYS
+    fs = [(i, d) for i, m in enumerate(matches) if m["fs"] and m["sets"] for d in [_day(m["date"])] if d is not None]
+    if not fs:
+        return matches
+    start = min(d for _, d in fs) - hi
+    idx = defaultdict(list)
+    for j, m in enumerate(matches):
+        if not m["fs"] and m["sets"]:
+            d = _day(m["date"])
+            if d is not None and d >= start:
+                idx[(m["tour"], tuple(m["sets"]))].append((d, j))
+    same = lambda a, b: a == b or same_player(a, b)
+    pairs = []
+    for i, d in fs:
+        m = matches[i]
+        for d2, j in idx.get((m["tour"], tuple(m["sets"])), ()):
+            if -lo <= d - d2 <= hi and same(m["w"], matches[j]["w"]) and same(m["l"], matches[j]["l"]):
+                pairs.append((abs(d - d2), i, j))
+    drop, used = set(), set()
+    for _, i, j in sorted(pairs):
+        if i not in drop and j not in used:
+            drop.add(i); used.add(j)
+    return [m for i, m in enumerate(matches) if i not in drop]
+
+
+def merge_copies(matches: list[dict], wo: list | None = None) -> dict:
+    """Рішення власника 09.12.2026, для build (після відсічки until, тож рахунки й пари — лише з того, що лишилось).
+    1) _rename_rotations: 'Mushika Mio' 4 -> 'Mio Mushika' 214 (11 пар на базі 09.12.2026), і в W/O.
+    2) _drop_fs_copies: рядок імпорту (_fs_), що повторює матч бази Sackmann, відкидається (≈ 74: сезонний файл з'явився
+    після імпорту тих самих матчів). RET (parse_sets -> None) і W/O копії не відсіюються.
+    Змінює matches і wo на місці. -> {"renamed": [(старе, нове)], "fs_copies": відкинуто рядків}."""
+    ren = _rename_rotations(matches)
+    for m in matches:
+        if m["tour"] == "W" and (m["w"] in ren or m["l"] in ren):
+            m["w"], m["l"] = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
+    if wo is not None and ren:
+        wo[:] = [(d, ren.get(w, w), ren.get(l_, l_), t) if t == "W" else (d, w, l_, t) for d, w, l_, t in wo]
+    keep = _drop_fs_copies(matches)
+    st = {"renamed": sorted(ren.items()), "fs_copies": len(matches) - len(keep)}
+    matches[:] = keep
+    return st
+
+
+def load_training(wo_out: list | None = None) -> list[dict]:
+    """База для бектестів і калібрувань: load_matches + merge_copies (без них копія Sackmann, датована понеділком, оновлює
+    рейтинги раніше, ніж прогнозується та сама гра з імпорту). Імена зливаються за кількостями всієї бази — це
+    тотожність гравчині, не результат. model.build робить те саме, але після відсічки until."""
+    wo = [] if wo_out is None else wo_out
+    ms = load_matches(wo_out=wo)
+    merge_copies(ms, wo)
+    return ms
 
 
 def base_problems(report: dict, data_dir: str | None = None) -> tuple[list[str], list[str]]:

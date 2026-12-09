@@ -6,7 +6,8 @@ from .. import model
 from ..config import DATA_DIR, MODEL_FILE
 from ..data import load_matches
 from ..model import load_model
-from ..util import _LATIN, _ascii, _days, _truthy, _words_pair_up, atomic_new_csv, atomic_write, load_items, same_player
+from ..util import (_LATIN, _ascii, _days, _truthy, _words_pair_up, atomic_new_csv, atomic_write, load_items, name_rotations,
+                    same_player)
 
 
 def _fs_parse_name(name):
@@ -81,12 +82,11 @@ def swap_order(name: str, low: dict, n: dict) -> str | None:
     """Те саме повне ім'я з іншим порядком слів, під яким у базі більше матчів: 'Mushika Mio' (Apify, 4) -> 'Mio Mushika'
     (214). Лише 2–3 слова без ініціалів; рівна кількість матчів — не поворот. 09.12.2026 у базі 12 таких пар, жодна не грала
     одна з одною й не мала матчів в один день (ознак двох людей немає). None — такого немає."""
-    w = name.split()
-    if not 2 <= len(w) <= 3 or _fs_parse_name(name)[1]:
+    if _fs_parse_name(name)[1]:
         return None
     own = n.get(low.get(name.lower()), 0)
-    alts = {low.get(" ".join(w[1:] + w[:1]).lower()), low.get(" ".join(w[-1:] + w[:-1]).lower())} - {None, name}
-    best = max(alts, key=lambda x: n.get(x, 0), default=None)
+    alts = {low.get(r.lower()) for r in name_rotations(name)} - {None, name}
+    best = max(alts, key=lambda x: (n.get(x, 0), x), default=None)       # нічия — однаково при кожному запуску
     return best if best is not None and n.get(best, 0) > own else None
 
 

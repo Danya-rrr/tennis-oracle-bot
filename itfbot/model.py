@@ -6,7 +6,7 @@ from .config import DQ_FILE, MODEL_FILE, TENDENCY_K
 from .core.distributions import CoreCollector, core_finish
 from .core.state import _dstr
 from .cutoff import until_filter
-from .data import base_problems, load_matches
+from .data import base_problems, load_matches, merge_copies
 from .dataquality import build_block as build_dq_block
 from .dominance import DOM_NAMES, DomCollector, _state_label
 from .ratings import Elo, Totals, walk
@@ -37,6 +37,10 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
         cut = until_filter(until)
         matches = [m for m in matches if cut["keep"](m)]
         wo[:] = [x for x in wo if cut["keep_wo"](x)]
+    cp = merge_copies(matches, wo)              # після відсічки: копія з імпорту не губиться разом з відрізаним рядком Sackmann
+    if cp["renamed"] or cp["fs_copies"]:
+        print(f"База: копій матчів з імпорту відкинуто {cp['fs_copies']}; імена з іншим порядком слів об'єднано "
+              f"{len(cp['renamed'])}" + (": " + ", ".join(f"{a_} -> {b_}" for a_, b_ in cp["renamed"][:12]) if cp["renamed"] else ""))
     if not matches:
         sys.exit("Немає даних. Спочатку: python3 itf_bot.py download")
     gs = defaultdict(lambda: [0, 0.0])

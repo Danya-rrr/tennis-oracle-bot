@@ -2,7 +2,7 @@
 import csv, os, unittest
 
 from helpers import TmpCase, run_cli
-from itfbot.data import _is_mtb, _num, base_problems, load_matches, parse_games, parse_score, parse_sets
+from itfbot.data import _is_mtb, _num, base_problems, load_matches, merge_copies, parse_games, parse_score, parse_sets
 
 
 class ParseScore(unittest.TestCase):
@@ -160,6 +160,65 @@ class LoadMatches(TmpCase):
         self.assertEqual(got, {"W0 W": (True, "15"), "W1 W": (False, "WTA"), "W2 W": (False, "WTA"), "W3 W": (False, "D"),
                                "W4 W": (False, "D"), "W5 W": (False, "F"), "W6 W": (False, "G"), "W8 W": (True, "15"),
                                "Q Q": (True, "S")})
+
+    def test_merge_copies_drops_import_copy_of_sackmann_match(self):
+        """Рішення власника 09.12.2026: рядок імпорту з тим самим матчем, що в базі Sackmann (рахунок, вікно −3…+9 днів,
+        імена — same_player), відкидається; інший рахунок, інша суперниця чи день поза вікном — ні."""
+        self.write("wta_matches_qual_itf_2026.csv", [
+            _row(tourney_date="20260112", winner_name="Mio Mushika", loser_name="Astrid Cirotte", score="6-1 6-4"),
+            _row(tourney_date="20260302", winner_name="Gina Feistel", loser_name="Warona Mdlulwa", score="6-3 6-3")])
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date="20260115", winner_name="Mushika Mio", loser_name="Astrid Cirotte", score="6-1 6-4"),  # копія
+            _row(tourney_date="20260305", winner_name="Gina Feistel", loser_name="Mdlulwa W.", score="6-3 6-3"),     # копія
+            _row(tourney_date="20260305", winner_name="Gina Feistel", loser_name="Mdlulwa W.", score="6-3 6-4"),     # інший рахунок
+            _row(tourney_date="20260305", winner_name="Gina Feistel", loser_name="Zed Other", score="6-3 6-3"),      # інша суперниця
+            _row(tourney_date="20260320", winner_name="Gina Feistel", loser_name="Mdlulwa W.", score="6-3 6-3")])    # поза вікном
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["fs_copies"], 2)
+        self.assertEqual(sorted((m["date"], m["l"], m["fs"]) for m in ms if m["fs"]),
+                         [(20260305, "Mdlulwa W.", True), (20260305, "Zed Other", True), (20260320, "Mdlulwa W.", True)])
+
+    def test_merge_copies_joins_reversed_names_to_bigger_history(self):
+        self.write("wta_x.csv", [_row(tourney_date=f"2025{m:02d}01", winner_name="Mio Mushika", loser_name=f"Q{m} Q")
+                                 for m in range(1, 4)] + [_row(winner_name="Hu Yahui"), _row(winner_name="Yahui Hu")])
+        self.write("wta_matches_fs_1.csv", [_row(tourney_date="20261201", winner_name="Mushika Mio", loser_name="Z Z")])
+        ms, wo = load_matches(), [(20261202, "Mushika Mio", "Y Y", "W"), (20261202, "Mushika Mio", "Y Y", "M")]
+        st = merge_copies(ms, wo)
+        self.assertEqual(st["renamed"], [("Mushika Mio", "Mio Mushika")])            # 'Hu Yahui'/'Yahui Hu' порівну — ні
+        self.assertNotIn("Mushika Mio", {m["w"] for m in ms})
+        self.assertLessEqual({"Hu Yahui", "Yahui Hu"}, {m["w"] for m in ms})
+        self.assertEqual(wo, [(20261202, "Mio Mushika", "Y Y", "W"), (20261202, "Mushika Mio", "Y Y", "M")])
+
+    def test_merge_copies_window_one_to_one_and_safety(self):
+        """Вікно −3…+9 включно; рядок Sackmann забирає лише найближчу копію; рядки Sackmann не відкидаються ніколи;
+        неіснуюча дата не валить build; ті, що грали одна з одною, не зливаються."""
+        self.write("wta_s.csv", [_row(tourney_date="20260302", winner_name="A A", loser_name="B B", score="6-0 6-1"),
+                                 _row(tourney_date="20260302", winner_name="A A", loser_name="B B", score="6-0 6-1", round="F"),
+                                 _row(tourney_date="20260231", winner_name="C C", loser_name="D D", score="6-2 6-2"),
+                                 _row(tourney_date="20250101", winner_name="Li Yu", loser_name="Yu Li"),
+                                 _row(tourney_date="20250102", winner_name="Li Yu", loser_name="Q Q"),
+                                 _row(tourney_date="20140601", winner_name="Na Li", loser_name="R R"),
+                                 _row(tourney_date="20140602", winner_name="Na Li", loser_name="S S"),
+                                 _row(tourney_date="20160808", winner_name="Li Na", loser_name="T T")])     # старше 5 років
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date=d, winner_name="A A", loser_name="B B", score="6-0 6-1")
+            for d in ("20260226", "20260227", "20260311", "20260312")] + [
+            _row(tourney_date="20260303", winner_name="C C", loser_name="D D", score="6-2 6-2")])
+        ms = load_matches()
+        st = merge_copies(ms)
+        fs_left = sorted(m["date"] for m in ms if m["fs"])
+        # 26.02 (−4) і 12.03 (+10) поза вікном; 27.02 (−3) і 11.03 (+9) — копії двох рядків Sackmann
+        self.assertEqual(fs_left, [20260226, 20260303, 20260312])
+        self.assertEqual(st["fs_copies"], 2)
+        self.assertEqual(len([m for m in ms if not m["fs"]]), 8)
+        self.assertEqual(st["renamed"], [])            # 'Li Yu'/'Yu Li' грали одна з одною; 'Li Na' — понад 5 років тому
+
+    def test_merge_copies_without_import_rows(self):
+        self.write("wta_s.csv", [_row(), _row(winner_name="C C")])
+        ms = load_matches()
+        self.assertEqual(merge_copies(ms), {"renamed": [], "fs_copies": 0})
+        self.assertEqual(len(ms), 2)
 
     def test_report_and_base_problems(self):
         """Цілісність бази перед build: файл без потрібних колонок — помилка; порожній файл, багато битих рядків і

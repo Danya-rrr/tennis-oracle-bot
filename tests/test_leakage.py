@@ -274,6 +274,21 @@ class BuildUntilNoLeak(TmpCase):
         early[2024].append(_row(20240603, "Hind Heddar", "Anna Blinkova", "W/O"))        # 03.06 + 27 < відсічки: входить
         self.assertNotEqual(self.parts(self.built(base, UNTIL))["state"], self.parts(self.built(early, UNTIL))["state"])
 
+    def test_merge_copies_sees_only_rows_kept_by_cutoff(self):
+        """merge_copies (злиття імен, відсів копій імпорту) — після відсічки: рахує й порівнює лише те, що лишилось."""
+        from unittest import mock
+        from itfbot import model
+        seen = []
+        real = model.merge_copies
+
+        def spy(ms, wo=None):
+            seen.append(max(m["date"] for m in ms))
+            return real(ms, wo)
+        with mock.patch.object(model, "merge_copies", spy):
+            self.built(weekly_rows(), UNTIL)
+        self.assertEqual(len(seen), 1)
+        self.assertLess(seen[0], int(UNTIL.replace("-", "")))
+
     def test_last_week_before_cutoff_is_used(self):
         base = weekly_rows()
         a, b = self.parts(self.built(base, UNTIL)), self.parts(self.built(spoil_from(base, LAST_IN), UNTIL))

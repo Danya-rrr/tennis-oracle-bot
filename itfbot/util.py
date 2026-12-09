@@ -257,6 +257,14 @@ def _ascii(s):
     return "".join(c for c in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(c)).replace("ł", "l").replace("Ł", "L")
 
 
+def name_rotations(name: str) -> list[str]:
+    """Повне ім'я з 2–3 слів без ініціалів -> те саме з іншим порядком слів ('Mushika Mio' -> 'Mio Mushika'); інакше []."""
+    w = name.split()
+    if not 2 <= len(w) <= 3 or any(len(t) == 1 or "." in t for t in w):
+        return []
+    return [x for x in dict.fromkeys((" ".join(w[1:] + w[:1]), " ".join(w[-1:] + w[:-1]))) if x != name]
+
+
 def _days(d):
     y, m, dd = d // 10000, (d // 100) % 100, d % 100
     return datetime.date(y, m, dd).toordinal()
