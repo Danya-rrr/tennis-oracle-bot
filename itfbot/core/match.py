@@ -13,7 +13,7 @@ from .distributions import (
 from . import markets as _markets
 from .scoring import _ftxt, core_score, core_total
 from .state import Core, NoCore, NoPrior, P_LAST, P_N, _dstr, _me, _side_full, core_x
-from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, slug_pick
+from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, slug_pick, swap_order
 from ..model import load_model
 from ..players import load_aliases
 from ..util import _truthy, level_group
@@ -469,6 +469,9 @@ def core_resolve_fs(name: str, ctx: dict, slug: str | None = None) -> tuple[str,
     зі скороченим записом: slug, що впевнено їй підходить, дає ok, інакше — звичайний вибір; одну тезку slug не відкидає."""
     idx, low, prof = ctx["idx"], ctx["low"], ctx["C"].prof
     nm = name.strip()
+    alt = swap_order(nm, low, ctx["elo"].n)          # 'Mushika Mio' -> 'Mio Mushika': інший порядок слів, основна історія
+    if alt:
+        return alt, "ok"
     exact = low.get(nm.lower())
     sur, ini = _fs_parse_name(nm)
     uniq = {}
@@ -517,6 +520,9 @@ def core_resolve_any(q, ctx):
     """Ім'я, введене руками ('Blinkova', 'Anna Blinkova', 'Blinkova A.') -> (ім'я, статус, кандидати)."""
     low = ctx["low"]
     q = q.strip()
+    alt = swap_order(q, low, ctx["elo"].n)           # як у розкладі: 'Mushika Mio' -> 'Mio Mushika', а не 4 матчі
+    if alt:
+        return alt, "ok", []
     if q.lower() in low:
         return low[q.lower()], "ok", []
     al = load_aliases()

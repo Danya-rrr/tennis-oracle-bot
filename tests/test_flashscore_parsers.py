@@ -139,6 +139,17 @@ class ImportFlashscore(ModelCase):
                          (FAV_B, "Zed Zorro", "6-1 6-2", "20261112", "Clay", "15"))     # T-026: рівень із назви «W15 …», а не «S»
         self.assertIn("додано 1", out)
 
+    def test_reversed_full_name_goes_to_main_identity(self):
+        """Apify 'Heddar Hind' (порядок слів навпаки) пишеться на ім'я з історією в базі, а не новою гравчинею."""
+        self.run_import([item(homePlayer="Heddar Hind")])
+        r, = self.fs_rows()
+        self.assertEqual(r["winner_name"], FAV_B)
+
+    def test_reversed_name_never_makes_opponents_one_player(self):
+        self.run_import([item(homePlayer="Heddar Hind", awayPlayer=FAV_B)])
+        r, = self.fs_rows()
+        self.assertEqual((r["winner_name"], r["loser_name"]), ("Heddar Hind", FAV_B))
+
     def test_away_winner_flips_score(self):
         self.run_import([item(winner="away", score="1-6 2-6")])
         r, = self.fs_rows()

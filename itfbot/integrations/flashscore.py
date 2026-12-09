@@ -77,6 +77,19 @@ def _slug_fit(full: str, slug_words: list[str]) -> int:
     return 1 if not rc or not rs else 0
 
 
+def swap_order(name: str, low: dict, n: dict) -> str | None:
+    """Те саме повне ім'я з іншим порядком слів, під яким у базі більше матчів: 'Mushika Mio' (Apify, 4) -> 'Mio Mushika'
+    (214). Лише 2–3 слова без ініціалів; рівна кількість матчів — не поворот. 09.12.2026 у базі 12 таких пар, жодна не грала
+    одна з одною й не мала матчів в один день (ознак двох людей немає). None — такого немає."""
+    w = name.split()
+    if not 2 <= len(w) <= 3 or _fs_parse_name(name)[1]:
+        return None
+    own = n.get(low.get(name.lower()), 0)
+    alts = {low.get(" ".join(w[1:] + w[:1]).lower()), low.get(" ".join(w[-1:] + w[:-1]).lower())} - {None, name}
+    best = max(alts, key=lambda x: n.get(x, 0), default=None)
+    return best if best is not None and n.get(best, 0) > own else None
+
+
 def slug_pick(names, slug: str | None) -> tuple[list[str], bool] | None:
     """Тезки, яких підтверджує slug гравчині Flashscore ('sharma-anandita'; T-023) -> (імена, впевнено). None — slug немає;
     ([], …) — slug не підходить жодній: це інша гравчиня, якої серед тезок немає. Є сильні збіги (_slug_fit = 2) — лише вони
@@ -181,12 +194,14 @@ def import_flashscore_cmd(a):
     tag, manual = getattr(a, "tag", "fs"), getattr(a, "manual", False)
     wta_levels = manual or getattr(a, "wta_levels", False)
     os.makedirs(DATA_DIR, exist_ok=True)
-    idxs, have_model = {}, os.path.exists(MODEL_FILE)
+    idxs, lows, counts, have_model = {}, {}, {}, os.path.exists(MODEL_FILE)
     if have_model:
         elo, _, pt_ = load_model()
         if model._CORE_RAW:
             _FS_LAST.update({"day": model._CORE_RAW["state"]["day"], "last": {p_: pr_[2] for p_, pr_ in model._CORE_RAW["state"]["prof"].items()}})
         idxs = {"W": _fs_index(elo, pt_, "W"), "M": _fs_index(elo, pt_, "M")}  # окремо жінки/чоловіки, щоб не склеїти Estevez J. з Juan Estevez
+        lows = {t: {k.lower(): k for k in elo.n if pt_.get(k) in (None, t)} for t in ("W", "M")}      # для swap_order
+        counts = elo.n
     else:
         print("⚠ model.json нема: імена не зіставляються з базою (спочатку build). Скорочені імена створять окремих гравців.")
     seen_path = os.path.join(DATA_DIR, ".fs_seen")
@@ -241,6 +256,10 @@ def import_flashscore_cmd(a):
         abbr = 0 if manual else sum(1 for x in (wn, ln) if _fs_parse_name(x)[1])   # повні імена зіставляти не треба
         wn, r1 = _fs_resolve(wn, idx, ws) if idx else (wn, False)
         ln, r2 = _fs_resolve(ln, idx, ls) if idx else (ln, False)
+        if idx:                                       # 'Mushika Mio' -> 'Mio Mushika': не множити розкол імені в базі
+            sw, sl = swap_order(wn, lows[key], counts) or wn, swap_order(ln, lows[key], counts) or ln
+            if sw != sl:                              # поворот зробив би суперниць однією людиною: це дві різні
+                wn, ln = sw, sl
         resolved += r1 + r2; total_names += abbr
         date_s = str(it.get("date", "")).replace("-", "")
         if not date_s.isdigit():

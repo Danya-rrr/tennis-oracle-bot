@@ -3,7 +3,8 @@ import re, unittest
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, run_cli
 from netfake import FakeNet
-from itfbot.core.match import _core_index, core_ctx, core_match, core_print, core_resolve_fs
+from itfbot.core.match import _core_index, core_ctx, core_match, core_print, core_resolve_any, core_resolve_fs
+from itfbot.integrations.flashscore import swap_order
 from itfbot.core.state import Core, P_LAST, P_N, _new_prof
 from itfbot.integrations import apify
 from itfbot.ratings import Elo
@@ -74,6 +75,22 @@ class ResolveNamesakes(unittest.TestCase):
         self.assertEqual(core_resolve_fs("Lee J.", ctx, "lee-j"), core_resolve_fs("Lee J.", ctx))
         ctx = fake_ctx({"Jin A Lee": (20, 9990), "Joy Lee": (20, 9990)})
         self.assertEqual(core_resolve_fs("Lee J.", ctx, "lee-jin"), ("Jin A Lee", "heur"))
+
+    def test_reversed_full_name_takes_main_identity(self):
+        """'Mushika Mio' (4 матчі) і 'Mio Mushika' (214) — одна гравчиня: береться та, під якою більше історії."""
+        ctx = fake_ctx({"Mio Mushika": (214, 9990), "Mushika Mio": (4, 9990), "Yui Ohwaki": (53, 9990)})
+        self.assertEqual(core_resolve_fs("Mushika Mio", ctx), ("Mio Mushika", "ok"))
+        self.assertEqual(core_resolve_fs("Mio Mushika", ctx), ("Mio Mushika", "ok"))
+        self.assertEqual(core_resolve_fs("Ohwaki Yui", ctx), ("Yui Ohwaki", "ok"))          # у базі лише інший порядок
+        self.assertEqual(core_resolve_any("Mushika Mio", ctx)[:2], ("Mio Mushika", "ok"))     # card, analyze, pos
+
+    def test_reversed_name_edge_cases(self):
+        ctx = fake_ctx({"Hu Yahui": (4, 9990), "Yahui Hu": (4, 9990), "Anastasiya Konstantinovna Soboleva": (35, 9990),
+                        "Konstantinovna Soboleva Anastasiya": (3, 9990), "Mio Mushika": (214, 9990)})
+        self.assertEqual(core_resolve_fs("Hu Yahui", ctx), ("Hu Yahui", "ok"))                # порівну — не чіпаємо
+        self.assertEqual(core_resolve_fs("Konstantinovna Soboleva Anastasiya", ctx)[0], "Anastasiya Konstantinovna Soboleva")
+        self.assertEqual(core_resolve_fs("Soboleva Anastasiya Konstantinovna", ctx)[0], "Anastasiya Konstantinovna Soboleva")
+        self.assertEqual(swap_order("Mushika M.", ctx["low"], ctx["elo"].n), None)             # скорочене — не поворот
 
     def test_slug_ignores_shortened_record(self):
         """Скорочений запис бази ('Bednarz Z.' з імпорту) не робить тезку другою, і slug ним не перевіряється."""
