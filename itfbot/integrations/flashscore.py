@@ -6,7 +6,7 @@ from .. import model
 from ..config import DATA_DIR, MODEL_FILE
 from ..data import load_matches
 from ..model import load_model
-from ..util import _LATIN, _ascii, _days, _truthy, _words_pair_up, atomic_new_csv, load_items, same_player
+from ..util import _LATIN, _ascii, _days, _truthy, _words_pair_up, atomic_new_csv, atomic_write, load_items, same_player
 
 
 def _fs_parse_name(name):
@@ -275,10 +275,11 @@ def import_flashscore_cmd(a):
                     pass
             n += 1
         print("Записано:", fn, f"({len(rows)} матчів)")
-    with open(seen_path, "w") as f:
+    with atomic_write(seen_path) as f:      # обрізаний список id — повторний імпорт тих самих матчів
         f.write("\n".join(sorted(seen)))
     print("Підсумок:", ", ".join(f"{k} {v}" for k, v in st.items()))
     if total_names:
         print(f"Скорочені імена зіставлено з базою однозначно: {resolved}/{total_names} ({resolved / total_names:.0%}). Решта лишилась у скороченому вигляді ('Daems J.').")
-    print("Далі: python3 itf_bot.py build ... (щоб нові матчі потрапили в модель).")
+    if st["додано"]:
+        print("Далі: python3 itf_bot.py build ... (щоб нові матчі потрапили в модель).")
     return st["додано"]

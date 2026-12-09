@@ -104,6 +104,37 @@ class Pull(ModelCase):
         self.assertEqual((used, full, len(net.calls)), (1, False, 1))
         self.assertFalse(os.path.exists(self.path("data", ".cito_state.json")))              # день не позначено завантаженим
 
+    def test_crash_before_raw_saved_keeps_days_unmarked(self):
+        """Обрив між завантаженням і записом сирих даних чи під час імпорту: дні не позначено, наступний запуск
+        завантажить їх знову (дублі відсіче .fs_seen)."""
+        for target, raw_left in (("_to_fs", False), ("import_flashscore_cmd", True)):
+            with self.subTest(target), FakeNet(lambda u, d, h: page([row(FAV_B, FAV_A, "z")])), \
+                    mock.patch.object(cito, target, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                cito_pull(YDAY, YDAY, max_credits=5, quiet=True)
+            self.assertFalse(os.path.exists(self.path("data", ".cito_state.json")))
+            self.assertEqual(bool(glob.glob(self.path("data", "cito_raw_*"))), raw_left)
+
+    def test_error_in_second_week_marks_first_week(self):
+        """Діапазон довший за тиждень: збій у другому шматку — позначено кінець першого, як і раніше."""
+        d1 = YDAY - datetime.timedelta(days=10)
+        n = []
+
+        def h(url, data, headers):
+            n.append(url)
+            if len(n) == 1:
+                return page([row(FAV_B, FAV_A, "w1")])
+            raise urllib.error.HTTPError(url, 500, "down", {}, io.BytesIO(b"x"))
+        with FakeNet(h), self.assertRaises(CitoError):
+            cito_pull(d1, YDAY, max_credits=9, quiet=True)
+        with open(self.path("data", ".cito_state.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["done"], (d1 + datetime.timedelta(days=6)).isoformat())
+
+    def test_empty_answer_still_marks_day(self):
+        with FakeNet(lambda u, d, h: page([])):
+            self.assertEqual(cito_pull(YDAY, YDAY, max_credits=5, quiet=True)[0], 0)
+        with open(self.path("data", ".cito_state.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["done"], YDAY.isoformat())
+
     def test_monthly_reserve_stops(self):
         class Resp(io.BytesIO):
             headers = {"X-Cito-Credits-Remaining": "50"}

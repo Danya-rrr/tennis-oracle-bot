@@ -8,7 +8,7 @@
 import argparse, datetime, json, os, sys, urllib.error, urllib.parse, urllib.request
 
 from ..config import CITO_CREDIT_RESERVE, CITO_MAX_DAYS_BACK, CITO_RUN_CREDITS, DATA_DIR, HERE
-from ..util import format_warning, redact
+from ..util import atomic_write, format_warning, redact
 from .flashscore import import_flashscore_cmd
 
 CITO_BASE = os.environ.get("CITO_BASE", "https://api.citoapi.com").rstrip("/")
@@ -82,6 +82,15 @@ def _to_fs(it):
             "surface": str(it.get("surface") or ""), "level": str(it.get("level") or ""), "isQualification": rd.startswith("Q") or bool(it.get("qualifying_round"))}
 
 
+def _mark_done(day: str) -> None:
+    """Останній повністю завантажений і імпортований день; атомарно: обрізаний JSON _state() прочитав би як {}."""
+    st = _state()
+    st["done"] = max(st.get("done", ""), day)
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with atomic_write(CITO_STATE, encoding="utf-8") as f:
+        json.dump(st, f)
+
+
 def _state():
     try:
         with open(CITO_STATE, encoding="utf-8") as f:
@@ -122,7 +131,7 @@ def cito_pull(d1, d2, max_credits=CITO_RUN_CREDITS, key=None, quiet=False):
     d2 = min(d2, today - datetime.timedelta(days=1))
     if d1 > d2:
         return 0, 0, True
-    items, used, left, full, err = [], 0, None, True, None
+    items, used, left, full, err, done = [], 0, None, True, None, None
     a = d1
     try:
         while a <= d2:                               # шматки по 7 днів: тиждень ITF ≈ 600–900 матчів, менше порожніх хвостів
@@ -132,11 +141,7 @@ def cito_pull(d1, d2, max_credits=CITO_RUN_CREDITS, key=None, quiet=False):
             if not ok:
                 full = False
                 break
-            st = _state()
-            st["done"] = max(st.get("done", ""), b.isoformat())
-            os.makedirs(DATA_DIR, exist_ok=True)
-            with open(CITO_STATE, "w", encoding="utf-8") as f:
-                json.dump(st, f)
+            done = b.isoformat()             # позначка — лише після імпорту нижче: обрив тут не губить днів
             a = b + datetime.timedelta(days=1)
     except CitoError as e:                           # уже отримане не губимо: імпортуємо, потім повідомляємо про помилку
         err, full = e, False
@@ -148,9 +153,12 @@ def cito_pull(d1, d2, max_credits=CITO_RUN_CREDITS, key=None, quiet=False):
     if conv:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         fn = os.path.join(DATA_DIR, f"cito_raw_{stamp}.json")
-        with open(fn, "w", encoding="utf-8") as f:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with atomic_write(fn, encoding="utf-8") as f:
             json.dump(conv, f, ensure_ascii=False)
         added = import_flashscore_cmd(argparse.Namespace(file=fn)) or 0
+    if done:                      # після імпорту: обрив раніше — дні завантажаться знову, дублі відсіче .fs_seen
+        _mark_done(done)
     if not quiet:
         print(f"   Cito: отримано {len(items)}, до імпорту {len(conv)}, додано {added}; кредитів {used}"
               + (f", лишилось {left}" if left is not None else "") + ("" if full else " — не все"))

@@ -110,7 +110,7 @@ def _fetch_results(a: argparse.Namespace, token: str | None, cap: float, notes: 
         if warn:
             _note(notes, warn)
         fn = os.path.join(DATA_DIR, f"fs_raw_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.json")
-        with open(fn, "w", encoding="utf-8") as f:
+        with atomic_write(fn, encoding="utf-8") as f:            # оплачена відповідь: не лишати обрізаний JSON
             json.dump(res, f, ensure_ascii=False)
         added = import_flashscore_cmd(argparse.Namespace(file=fn)) or 0
     if not getattr(a, "no_cito", False):     # безкоштовно, з кваліфікацією; без ключа .cito_key нічого не робить (T-026)

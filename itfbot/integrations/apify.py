@@ -71,7 +71,7 @@ def _actor_run(actor, inp, token, max_usd, wait_min=240, quiet=False):
     if not rid:
         sys.exit(redact(f"Apify не повернув номер запуску: {r}", token)[:240])
     try:
-        with open(LAST_RUN, "w") as f:
+        with atomic_write(LAST_RUN) as f:
             f.write(rid)
     except OSError:
         pass
@@ -198,11 +198,11 @@ def sol_fill(names, token, max_usd, years=None, quiet=False):
         print("   " + warn, file=sys.stderr)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     os.makedirs(DATA_DIR, exist_ok=True)
-    with open(os.path.join(DATA_DIR, f"sol_raw_{stamp}.json"), "w", encoding="utf-8") as f:
+    with atomic_write(os.path.join(DATA_DIR, f"sol_raw_{stamp}.json"), encoding="utf-8") as f:
         json.dump(items, f, ensure_ascii=False)
     conv = [x for x in (_sol_to_fs(it) for it in items) if x]
     fn = os.path.join(DATA_DIR, f"sol_fs_{stamp}.json")
-    with open(fn, "w", encoding="utf-8") as f:
+    with atomic_write(fn, encoding="utf-8") as f:
         json.dump(conv, f, ensure_ascii=False)
     # Оплачені відповіді вже на диску: кеш пишеться тут, щоб збій далі не змусив платити за тих самих гравчинь удруге.
     # Збій чи обрив запуску: гравчині не «свіжі», інакше _fill_pick пропустить їх на 21 день.

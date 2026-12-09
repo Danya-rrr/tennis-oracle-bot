@@ -22,7 +22,8 @@ REVIEWED = {
     "itfbot/integrations/apify.py:_sol_save_odds": "odds_history.csv у корені",
     "itfbot/integrations/apify.py:_sol_mark": "data/.sol_players.json — кеш гравчинь (atomic_write)",
     "itfbot/integrations/apify.py:sol_fill": "data/sol_raw_*.json, data/sol_fs_*.json — не *.csv",
-    "itfbot/integrations/cito.py:cito_pull": "data/.cito_state.json і data/cito_raw_*.json; CSV пише import_flashscore_cmd",
+    "itfbot/integrations/cito.py:cito_pull": "data/cito_raw_*.json (atomic_write); CSV пише import_flashscore_cmd",
+    "itfbot/integrations/cito.py:_mark_done": "data/.cito_state.json (atomic_write) — після імпорту",
     "itfbot/integrations/flashscore.py:import_flashscore_cmd":
         "новий data/*_fs_*.csv, зокрема *_fs_manual_* від research-add (atomic_new_csv, без перезапису); data/.fs_seen",
     "itfbot/integrations/oddspapi.py:_op_log": "odds_oddspapi.csv у корені",
