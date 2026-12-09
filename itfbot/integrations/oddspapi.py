@@ -625,11 +625,10 @@ def _op_board(op, f, swap):
         op["err"] = str(e)
         return None
     books = odds.get("bookmakerOdds") if isinstance(odds, dict) else None
+    known = isinstance(odds, dict) and ("bookmakers" in odds or "bookmakerOdds" in odds)
+    op["fmt_ok" if known else "fmt_bad"] = op.get("fmt_ok" if known else "fmt_bad", 0) + 1   # формат: _op_fmt_note
     if not isinstance(books, dict):
         books = odds.get("bookmakers") if isinstance(odds, dict) and isinstance(odds.get("bookmakers"), dict) else {}
-        if not (isinstance(odds, dict) and ("bookmakers" in odds or "bookmakerOdds" in odds)) and not op.get("fmt"):  # раз за запуск
-            op["fmt"] = "⚠ OddsPapi: в ответе на кэфы нет bookmakerOdds/bookmakers. Формат ответа, видимо, изменился: кэфов не будет."
-            print(op["fmt"])
     full = {slug: r for slug in op["books"] for r in [_op_book_full(op["mk"], books, slug)] if r}
     refs = {slug: r for slug in OP_REF_BOOKS if slug not in full for r in [_op_book_full(op["mk"], books, slug)] if r}     # справедлива ціна; кефів ставки з неї немає
     fair = _op_fair(refs[FAIR_PRICE_BOOK][0], refs[FAIR_PRICE_BOOK][2]) if FAIR_PRICE_BOOK in refs else {}
@@ -699,9 +698,20 @@ def _op_log(g):
             w.writerow([now_utc, f_["id"], day, f_["p1"], f_["p2"], book, ml[0] if ml else "", ml[1] if ml else "", fmt(under), fmt(over), start_utc, draw])
 
 
+def _op_fmt_note(op: dict) -> str | None:
+    """Формат відповіді на кефи змінився, лише якщо bookmakerOdds/bookmakers немає в ЖОДНІЙ відповіді запуску: матч без кефів
+    OddsPapi віддає без цих полів (09.12.2026: попередження при 3 кандидатах з кефами). Менше 3 відповідей (recheck, card)
+    не відрізнити від матчів, з яких контора зняла кефи, — мовчимо."""
+    if op.get("fmt_bad", 0) >= 3 and not op.get("fmt_ok"):
+        return (f"⚠ OddsPapi: у жодній з {op['fmt_bad']} відповідей на кефи немає bookmakerOdds/bookmakers. "
+                "Формат відповіді, мабуть, змінився: кефів не буде.")
+    return None
+
+
 def _op_report(op):
     if not op:
         return
+    note = _op_fmt_note(op)
     q = quota_status(sync=False)
     print(f"OddsPapi ({', '.join(op['books'])}): запитів на кефи {op['asked']}, сьогодні {_op_usage(day=True)}, за місяць ефективно {q['effective_used']} "
           f"(реально за /v4/account {q['api_used']}, локально {q['local_used']}), безпечна межа {q['safe_cap']} | "
@@ -709,7 +719,7 @@ def _op_report(op):
           + (f" | не знайдено в OddsPapi: {op['nofix']}" if op["nofix"] else "")
           + (f" | ІДЕНТИЧНІСТЬ: потребує ручної перевірки {op['amb']} (кефи не взято; `tools/xref_tool.py report`), відхилено {op['rej']}" if op.get("amb") or op.get("rej") else "")
           + (f" | без кефів через денний бюджет: {op['skipped']} (їх перевірить recheck ближче до старту)" if op["skipped"] else "")
-          + (f" | помилка: {op['err']}" if op["err"] else "") + (f" | {op['fmt']}" if op.get("fmt") else ""))
+          + (f" | помилка: {op['err']}" if op["err"] else "") + (f" | {note}" if note else ""))
 
 
 def odds_test_cmd(a):

@@ -39,7 +39,8 @@
 Формат живых ответов (09.12.2026): `util.format_warning` проверяет, на месте ли поля, без которых разбор теряет записи
 (`apify.APIFY_RESULT_FIELDS`, `APIFY_SCHEDULE_FIELDS`, `SOL_FIELDS`, `cito.CITO_FIELDS`, `oddspapi.OP_FIX_FIELDS`), — нет ли поля
 хотя бы в половине записей. Предупреждение по результатам и расписанию Apify идёт в `notes` (и в Telegram), по sports-odds-lab,
-Cito и списку матчей OddsPapi — в консоль; ответ на кэфы без `bookmakerOdds`/`bookmakers` — строка в отчёте OddsPapi. Запуск не
+Cito и списку матчей OddsPapi — в консоль; нет `bookmakerOdds`/`bookmakers` ни в одном из ≥ 3 ответов на кэфы за запуск — строка в отчёте OddsPapi (матч без кэфов
+отвечает без них: 09.12.2026 это дало ложное предупреждение). Запуск не
 останавливается.
 
 ## 3. Архитектура

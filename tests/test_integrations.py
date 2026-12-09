@@ -441,6 +441,14 @@ def _op_book(mk, books, slug):
 
 
 class OddsPapiParsing(unittest.TestCase):
+    def test_format_note_only_when_no_answer_has_books(self):
+        """Матч без кефів OddsPapi віддає без bookmakerOdds (запуск 09.12.2026): це не зміна формату, поки інші відповіді з ним."""
+        note = oddspapi._op_fmt_note
+        self.assertIsNone(note({}))
+        self.assertIsNone(note({"fmt_ok": 3, "fmt_bad": 1}))
+        self.assertIsNone(note({"fmt_bad": 2}))                         # recheck з 1–2 матчами без кефів — не формат
+        self.assertIn("у жодній з 3 відповідей", note({"fmt_bad": 3}))
+
     def test_list_and_fx_and_norm(self):
         self.assertEqual(_op_list([{"a": 1}, 5, {"b": 2}]), [{"a": 1}, {"b": 2}])
         self.assertEqual(_op_list({"markets": [{"x": 1}]}, "markets"), [{"x": 1}])
