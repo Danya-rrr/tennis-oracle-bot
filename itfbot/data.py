@@ -133,16 +133,19 @@ def parse_sets(score, mtb=False):
     return out or None
 
 
-def _set_valid(a: int, b: int) -> bool:
-    """Завершений сет: 6-0…6-4, 7-5, 7-6 (в т.ч. довші старі сети 9-7), супертайбрейк 10-8 та запис '1-0'."""
+def _set_valid(a: int, b: int, decider: bool) -> bool:
+    """Завершений сет: 6-0…6-4, 7-5, 7-6 (в т.ч. довші старі сети 9-7), супертайбрейк 10-8; запис матч-тайбрейка
+    '1-0' (з боку переможниці) — лише в решальному сеті (decider): '6-2 1-0' у Sackmann — недограний другий сет
+    (головний агент 09.12.2026, на підтвердження власника)."""
     hi, lo = max(a, b), min(a, b)
-    return (hi >= 6 and hi - lo >= 2) or (hi == 7 and lo == 6) or (a, b) == (1, 0)
+    return (hi >= 6 and hi - lo >= 2) or (hi == 7 and lo == 6) or (decider and (a, b) == (1, 0))
 
 
 def unfinished(sets: list | None, bo: int = 3) -> bool:
-    """Рахунок без позначки RET, але матч за правилами не дограно ('6-2 0-0', '6-3 2-0', '6-2 4-4'): переможниця виграла
-    менше сетів, ніж потрібно, або якийсь сет не завершений. Надлишок сетів ('7-6 6-1 6-3') — це помилка запису,
-    а не недограний матч: не чіпається. Рахунок — з боку переможниці."""
+    """Рахунок без позначки RET, але матч за правилами не дограно ('6-2 0-0', '6-3 2-0', '6-2 4-4', '6-2 1-0'):
+    переможниця виграла менше сетів, ніж потрібно, або якийсь сет не завершений ('1-0' завершений лише останнім
+    можливим сетом: 3-м у best-of-3, 5-м у best-of-5). Надлишок сетів ('7-6 6-1 6-3') — це помилка запису, а не
+    недограний матч: не чіпається. Рахунок — з боку переможниці."""
     if not sets:
         return False
     need = bo // 2 + 1
@@ -150,7 +153,7 @@ def unfinished(sets: list | None, bo: int = 3) -> bool:
     ls = sum(1 for a, b in sets if b > a)
     if ws > need or ls >= need:
         return False
-    return ws < need or not all(_set_valid(a, b) for a, b in sets)
+    return ws < need or not all(_set_valid(a, b, k == bo - 1) for k, (a, b) in enumerate(sets))
 
 
 def _lvl_of(lv, tn):
@@ -350,14 +353,18 @@ def _apply_renames(matches: list[dict], wo: list | None, ren: dict) -> None:
         wo[:] = [(d, ren.get(w, w), ren.get(l_, l_), t) if t == "W" else (d, w, l_, t) for d, w, l_, t in wo]
 
 
-def _drop_fs_copies(matches: list[dict]) -> list[dict]:
-    """Рядки імпорту, що повторюють матч бази Sackmann: той самий тур і рахунок по сетах, день у вікні FS_COPY_DAYS,
-    обидві сторони — те саме ім'я або same_player. Кожен рядок Sackmann забирає не більше одного рядка імпорту
-    (найближчого за днем): пара могла зіграти з тим самим рахунком і наступного тижня."""
+def _same_name(a: str, b: str) -> bool:
+    return a == b or same_player(a, b)
+
+
+def _set_copies(matches: list[dict]) -> set[int]:
+    """Завершені матчі: рядки імпорту, що повторюють матч бази Sackmann — той самий тур і рахунок по сетах, день у
+    вікні FS_COPY_DAYS, обидві сторони — те саме ім'я або same_player. Кожен рядок Sackmann забирає не більше одного
+    рядка імпорту (найближчого за днем): пара могла зіграти з тим самим рахунком і наступного тижня."""
     lo, hi = FS_COPY_DAYS
     fs = [(i, d) for i, m in enumerate(matches) if m["fs"] and m["sets"] for d in [_day(m["date"])] if d is not None]
     if not fs:
-        return matches
+        return set()
     start = min(d for _, d in fs) - hi
     idx = defaultdict(list)
     for j, m in enumerate(matches):
@@ -365,17 +372,69 @@ def _drop_fs_copies(matches: list[dict]) -> list[dict]:
             d = _day(m["date"])
             if d is not None and d >= start:
                 idx[(m["tour"], tuple(m["sets"]))].append((d, j))
-    same = lambda a, b: a == b or same_player(a, b)
     pairs = []
     for i, d in fs:
         m = matches[i]
         for d2, j in idx.get((m["tour"], tuple(m["sets"])), ()):
-            if -lo <= d - d2 <= hi and same(m["w"], matches[j]["w"]) and same(m["l"], matches[j]["l"]):
+            if -lo <= d - d2 <= hi and _same_name(m["w"], matches[j]["w"]) and _same_name(m["l"], matches[j]["l"]):
                 pairs.append((abs(d - d2), i, j))
     drop, used = set(), set()
     for _, i, j in sorted(pairs):
         if i not in drop and j not in used:
             drop.add(i); used.add(j)
+    return drop
+
+
+def _same_side(a: dict, b: dict) -> bool:
+    return _same_name(a["w"], b["w"]) and _same_name(a["l"], b["l"])
+
+
+def _same_pair(a: dict, b: dict) -> bool:
+    """Та сама пара в будь-якому порядку: для перевірки однозначності."""
+    return _same_side(a, b) or (_same_name(a["w"], b["l"]) and _same_name(a["l"], b["w"]))
+
+
+def _ret_copies(matches: list[dict]) -> set[int]:
+    """RET (і недограні, data.unfinished): рахунок у рядку обнулено, тож ключ без рахунку — тур, день у вікні
+    FS_COPY_DAYS, обидві сторони — те саме ім'я або same_player, обидва рядки RET. Лише однозначні: у рядка імпорту
+    у вікні рівно один рядок Sackmann цієї пари (будь-який рахунок і порядок імен), а в того у вікні — рівно один
+    рядок імпорту цієї пари (теж будь-який). Пара буває двічі з RET за 12 днів (46 на 12 726 RET Sackmann, турніри
+    сусідніх тижнів): двозначне не чіпається. Головний агент 09.12.2026, на підтвердження власника."""
+    lo, hi = FS_COPY_DAYS
+    first = min((m["date"] for m in matches if m["fs"] and m["ret"]), default=None)
+    if first is None:
+        return set()
+    days = {i: d for i, m in enumerate(matches) if m["date"] >= first - 10000          # рік запасу: межа місяця
+            for d in [_day(m["date"])] if d is not None}
+    rets = [i for i, m in enumerate(matches) if m["fs"] and m["ret"] and i in days]
+    if not rets:
+        return set()
+    start = min(days[i] for i in rets) - hi
+    s_day, f_day = defaultdict(list), defaultdict(list)
+    for i, d in days.items():
+        if d >= start - hi:
+            m = matches[i]
+            (f_day if m["fs"] else s_day)[(m["tour"], d)].append(i)
+    drop = set()
+    for i in rets:
+        m, d = matches[i], days[i]
+        js = [j for d2 in range(d - hi, d + lo + 1) for j in s_day.get((m["tour"], d2), ())
+              if _same_pair(m, matches[j])]
+        if len(js) != 1 or not matches[js[0]]["ret"] or not _same_side(m, matches[js[0]]):
+            continue
+        s, d2 = matches[js[0]], days[js[0]]
+        ks = [k for d3 in range(d2 - lo, d2 + hi + 1) for k in f_day.get((m["tour"], d3), ())
+              if _same_pair(s, matches[k])]
+        if ks == [i]:
+            drop.add(i)
+    return drop
+
+
+def _drop_fs_copies(matches: list[dict]) -> list[dict]:
+    """Рядки імпорту (_fs_), що повторюють матч бази Sackmann: завершені — _set_copies, RET — _ret_copies."""
+    drop = _set_copies(matches) | _ret_copies(matches)
+    if not drop:
+        return matches
     return [m for i, m in enumerate(matches) if i not in drop]
 
 
@@ -383,7 +442,9 @@ def merge_copies(matches: list[dict], wo: list | None = None) -> dict:
     """Рішення власника 09.12.2026, для build (після відсічки until, тож рахунки й пари — лише з того, що лишилось).
     1) _rename_rotations: 'Mushika Mio' 4 -> 'Mio Mushika' 214 (10 пар на базі 09.12.2026), і в W/O.
     2) _drop_fs_copies: рядок імпорту (_fs_), що повторює матч бази Sackmann, відкидається (≈ 74: сезонний файл з'явився
-    після імпорту тих самих матчів). RET (parse_sets -> None) і W/O копії не відсіюються.
+    після імпорту тих самих матчів). RET і недограні (sets обнулено) — лише однозначні, без рахунку (_ret_copies; 3 на
+    базі 09.12.2026; не рішення власника, а головний агент 09.12.2026, на підтвердження власника). W/O копії не
+    відсіюються (на базі 09.12.2026 їх 0; список wo — без позначки _fs_).
     3) _rename_abbrev (після 1 і 2, на вже злитих іменах без копій): 'Mediorreal A. V.' 4 -> 'Valentina Mediorreal
     Arias' 55, і в W/O.
     Змінює matches і wo на місці. -> {"renamed": [(старе, нове)], "abbrev": [(старе, нове)], "fs_copies": відкинуто}."""

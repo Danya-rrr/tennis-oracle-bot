@@ -1,5 +1,5 @@
 """data.py: розбір рахунку (сума геймів, тайбрейки, матч-тайбрейк) і читання бази Sackmann."""
-import csv, os, unittest
+import csv, os, random, unittest
 
 from helpers import TmpCase, run_cli
 from itfbot.data import (_is_mtb, _num, base_problems, load_matches, load_training, merge_copies, parse_games,
@@ -164,6 +164,42 @@ class LoadMatches(TmpCase):
             self.assertFalse(m["ret"], m)
             self.assertIsNotNone(m["total"], m)
 
+    def test_unfinished_false_for_finished_scores(self):
+        """Закріплено до правила «1-0 лише в решальному сеті»: завершені рахунки best-of-3 (у т.ч. матч-тайбрейк
+        «1-0» третім сетом), best-of-5 і лишній сет лишаються завершеними."""
+        win = [(6, 0), (6, 1), (6, 2), (6, 3), (6, 4), (7, 5), (7, 6), (8, 6), (9, 7)]
+        rnd = random.Random(11)
+        for _ in range(1000):
+            a, b, c = rnd.choice(win), rnd.choice(win), rnd.choice(win + [(1, 0)])
+            for sets in ([a, b], [a, b[::-1], c], [b[::-1], a, c], [a, b, c]):
+                self.assertFalse(unfinished(sets), sets)
+        self.assertFalse(unfinished([(6, 4), (4, 6), (6, 4), (4, 6), (6, 4)], 5))
+        self.assertFalse(unfinished([(6, 4), (6, 3), (6, 2)], 5))
+
+    def test_one_zero_outside_deciding_set_is_unfinished(self):
+        """«1-0» (з боку переможниці) — запис матч-тайбрейка лише останнім можливим сетом (3-м у best-of-3, 5-м у
+        best-of-5); раніше це недограний сет (58 рядків Sackmann 2021–2026, '6-2 1-0'): RET без рахунку. «0-1» —
+        не тайбрейк ніде. З позначкою RET — RET; лишній сет — як раніше."""
+        self.assertTrue(unfinished([(6, 2), (1, 0)]))
+        self.assertTrue(unfinished([(1, 0), (6, 2)]))
+        self.assertFalse(unfinished([(6, 4), (4, 6), (1, 0)]))
+        self.assertTrue(unfinished([(6, 4), (6, 3), (0, 1)]))
+        self.assertFalse(unfinished([(6, 4), (4, 6), (6, 4), (4, 6), (1, 0)], 5))    # bo5 з 1-0 у базі 0
+        self.assertTrue(unfinished([(6, 4), (4, 6), (1, 0), (6, 4)], 5))
+        cases = {"6-2 1-0": True, "6-1 1-0 RET": True, "6-4 4-6 1-0": False, "7-6 6-1 6-3": False}
+        self.write("wta_x.csv", [_row(score=sc, winner_name=f"A{i} A", loser_name=f"B{i} B")
+                                 for i, sc in enumerate(cases)])
+        self.write("wta_old.csv", [_row(score="6-4 4-6 1-0", tourney_date="20150105", winner_name="C C")])   # без mtb
+        got = {m["w"]: m for m in load_matches()}
+        for i, (sc, ret) in enumerate(cases.items()):
+            m = got[f"A{i} A"]
+            self.assertEqual(m["ret"], ret, sc)
+            self.assertEqual(m["total"] is None, ret, sc)
+            self.assertEqual(m["sets"] is None, ret, sc)
+        self.assertEqual((got["A2 A"]["total"], got["A2 A"]["sets"]), (21, [(6, 4), (4, 6), (1, 0)]))
+        self.assertEqual((got["A3 A"]["total"], len(got["A3 A"]["sets"])), (13 + 7 + 9, 3))
+        self.assertFalse(got["C C"]["ret"])
+
     def test_unfinished_helper(self):
         self.assertTrue(unfinished([(6, 2), (0, 0)]))
         self.assertFalse(unfinished([(6, 2), (6, 4)]))
@@ -250,6 +286,69 @@ class LoadMatches(TmpCase):
         self.assertEqual(st["fs_copies"], 2)
         self.assertEqual(len([m for m in ms if not m["fs"]]), 8)
         self.assertEqual(st["renamed"], [])            # 'Li Yu'/'Yu Li' грали одна з одною; 'Li Na' — понад 5 років тому
+
+    def test_merge_copies_drops_ret_copy_of_sackmann_match(self):
+        """RET-копія (рахунок обнулено, і недограний без «RET» теж) відкидається без рахунку: та сама пара
+        (same_player), вікно −3…+9, обидва рядки RET. RET імпорту проти завершеного Sackmann — ні; завершена копія —
+        як раніше."""
+        self.write("wta_matches_qual_itf_2026.csv", [
+            _row(tourney_date="20260209", winner_name="Maria Garcia Cid", loser_name="Karla Popovic", score="6-2 3-0"),
+            _row(tourney_date="20260518", winner_name="Gio Jang", loser_name="Anchisa Chanta", score="6-3 2-1 RET"),
+            _row(tourney_date="20260309", winner_name="Sarah Nita", loser_name="Elena Cabezas", score="6-2 6-1"),
+            _row(tourney_date="20260406", winner_name="Gina Feistel", loser_name="Warona Mdlulwa", score="6-3 6-3")])
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date="20260212", winner_name="Garcia Cid M.", loser_name="Karla Popovic",
+                 score="6-2 3-0 RET"),                                                          # копія недограного
+            _row(tourney_date="20260522", winner_name="Jang G.", loser_name="Anchisa Chanta", score="6-3 2-1"),  # копія
+            _row(tourney_date="20260310", winner_name="Nita S.", loser_name="Elena Cabezas", score="6-2 1-1 RET"),
+            _row(tourney_date="20260522", winner_name="Jang G.", loser_name="Zed Other", score="4-1 RET"),
+            _row(tourney_date="20260408", winner_name="Gina Feistel", loser_name="Mdlulwa W.", score="6-3 6-3")])
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["fs_copies"], 3)
+        self.assertEqual(sorted((m["date"], m["l"]) for m in ms if m["fs"]),
+                         [(20260310, "Elena Cabezas"), (20260522, "Zed Other")])
+        self.assertEqual(len([m for m in ms if not m["fs"]]), 4)
+
+    def test_merge_copies_keeps_ambiguous_ret_rows(self):
+        """Одна пара з RET у різні тижні: імпорт поза вікном — окремий матч; рядок імпорту у вікні двох рядків Sackmann
+        і рядок Sackmann з двома RET-рядками імпорту у вікні — двозначно, нічого не відкидається."""
+        self.write("wta_s.csv", [
+            _row(tourney_date="20260302", winner_name="A A", loser_name="B B", score="6-1 2-0 RET"),
+            _row(tourney_date="20260601", winner_name="C C", loser_name="D D", score="3-1 RET"),
+            _row(tourney_date="20260608", winner_name="C C", loser_name="D D", score="6-4 1-0 RET"),
+            _row(tourney_date="20260907", winner_name="E E", loser_name="F F", score="5-2 RET")])
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date="20260313", winner_name="A A", loser_name="B B", score="6-1 2-0 RET"),     # +11
+            _row(tourney_date="20260609", winner_name="C C", loser_name="D D", score="6-4 1-0 RET"),     # +8 і +1
+            _row(tourney_date="20260908", winner_name="E E", loser_name="F F", score="5-2 RET"),
+            _row(tourney_date="20260915", winner_name="E E", loser_name="F F", score="2-0 RET")])         # +1 і +8
+        ms = load_matches()
+        self.assertEqual(merge_copies(ms)["fs_copies"], 0)
+        self.assertEqual(len(ms), 8)
+
+    def test_merge_copies_ret_copy_needs_whole_pair_unambiguous(self):
+        """Однозначність RET-копії — за всіма рядками пари у вікні (будь-який рахунок і порядок імен): Sackmann RET і
+        завершений; імпорт RET і завершений; w/l поміняні місцями — нічого не відкидається. Контроль — відкидається."""
+        self.write("wta_s.csv", [
+            _row(tourney_date="20260302", winner_name="A A", loser_name="B B", score="6-1 2-0 RET"),
+            _row(tourney_date="20260303", winner_name="A A", loser_name="B B", score="6-1 6-2", tourney_id="2"),
+            _row(tourney_date="20260601", winner_name="C C", loser_name="D D", score="4-1 RET"),
+            _row(tourney_date="20260907", winner_name="E E", loser_name="F F", score="5-2 RET"),
+            _row(tourney_date="20261005", winner_name="G G", loser_name="H H", score="6-3 1-1 RET"),
+            _row(tourney_date="20261102", winner_name="I I", loser_name="J J", score="3-0 RET")])
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date="20260305", winner_name="A A", loser_name="B B", score="6-1 2-0 RET"),
+            _row(tourney_date="20260603", winner_name="C C", loser_name="D D", score="4-1 RET"),
+            _row(tourney_date="20260605", winner_name="C C", loser_name="D D", score="6-3 6-3"),
+            _row(tourney_date="20260908", winner_name="F F", loser_name="E E", score="5-2 RET"),        # w/l поміняні
+            _row(tourney_date="20261006", winner_name="G G", loser_name="H H", score="6-3 1-1 RET"),
+            _row(tourney_date="20261008", winner_name="H H", loser_name="G G", score="6-4 6-4"),        # та сама пара
+            _row(tourney_date="20261104", winner_name="I I", loser_name="J J", score="3-0 RET")])       # копія
+        ms = load_matches()
+        self.assertEqual(merge_copies(ms)["fs_copies"], 1)
+        self.assertNotIn(("I I", True), {(m["w"], m["fs"]) for m in ms})
+        self.assertEqual(len(ms), 12)
 
     def test_merge_copies_needs_recent_matches_on_both_sides(self):
         """Нова 'Li Na' (матч цього року) не зливається з 'Na Li', що грала понад 5 років тому (більше матчів)."""
