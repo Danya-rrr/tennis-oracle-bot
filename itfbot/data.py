@@ -1,5 +1,5 @@
 """База Sackmann: завантаження, розбір рахунку, читання матчів."""
-import csv, glob, os, re, urllib.request, urllib.error, urllib.parse
+import csv, datetime, glob, os, re, urllib.request, urllib.error, urllib.parse
 from collections import Counter, defaultdict
 
 from .config import DATA_DIR, ROUND_ORDER, SOURCES, SURFACES
@@ -227,9 +227,9 @@ def _day(d: int) -> int | None:
 
 def _rename_rotations(matches: list[dict]) -> dict:
     """Ім'я з іншим порядком слів -> варіант з більшою кількістю жіночих матчів, якщо ознак двох різних людей немає:
-    вони не грали одна з одною і не мають матчів в один день. Лише записи з матчем за останні 5 років бази: старі розколи
-    прогнозам не шкодять, а впевненості менше ('Li Na', 1 матч 2016, — не чемпіонка 'Na Li'; повернення після перерви,
-    як у Soboleva 2024 -> 2026, датами від цього не відрізнити). Нічия за кількістю — не чіпаємо."""
+    вони не грали одна з одною і не мають матчів в один день. Лише якщо в ОБОХ записів є матч за останні 5 років бази:
+    старі розколи прогнозам не шкодять, а впевненості менше ('Li Na', 1 матч 2016, — не чемпіонка 'Na Li', що завершила
+    2014; повернення після перерви, як у Soboleva 2024 -> 2026, датами від цього не відрізнити). Нічия — не чіпаємо."""
     n, met, days = Counter(), set(), defaultdict(set)
     for m in matches:
         if m["tour"] == "W":
@@ -239,13 +239,15 @@ def _rename_rotations(matches: list[dict]) -> dict:
     low = {}
     for k in sorted(n):
         low.setdefault(k.lower(), k)
-    recent = max((d for v in days.values() for d in v), default=0) - 50000       # РРРРММДД: 5 років до кінця бази
+    today = int(datetime.date.today().strftime("%Y%m%d"))                   # бита дата з майбутнього не зсуває межу
+    last = max((d for v in days.values() for d in v), default=0)
+    recent = min(last, today) - 50000                                      # РРРРММДД: 5 років до кінця бази
     ren = {}
     for x in n:
         alts = {low.get(r.lower()) for r in name_rotations(x)} - {None, x}
         best = max(alts, key=lambda a: (n[a], a), default=None)        # (кількість, ім'я): однаково при кожному запуску
         if best is not None and n[best] > n[x] and frozenset((x, best)) not in met and not days[x] & days[best] \
-                and max(days[x]) >= recent:
+                and max(days[x]) >= recent and max(days[best]) >= recent:     # обидві: нова 'Li Na' — не 'Na Li' 2014
             ren[x] = best
     return ren
 

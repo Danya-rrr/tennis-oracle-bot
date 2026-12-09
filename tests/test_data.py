@@ -2,7 +2,8 @@
 import csv, os, unittest
 
 from helpers import TmpCase, run_cli
-from itfbot.data import _is_mtb, _num, base_problems, load_matches, merge_copies, parse_games, parse_score, parse_sets
+from itfbot.data import (_is_mtb, _num, base_problems, load_matches, load_training, merge_copies, parse_games,
+                         parse_score, parse_sets)
 
 
 class ParseScore(unittest.TestCase):
@@ -213,6 +214,25 @@ class LoadMatches(TmpCase):
         self.assertEqual(st["fs_copies"], 2)
         self.assertEqual(len([m for m in ms if not m["fs"]]), 8)
         self.assertEqual(st["renamed"], [])            # 'Li Yu'/'Yu Li' грали одна з одною; 'Li Na' — понад 5 років тому
+
+    def test_merge_copies_needs_recent_matches_on_both_sides(self):
+        """Нова 'Li Na' (матч цього року) не зливається з 'Na Li', що грала понад 5 років тому (більше матчів)."""
+        old = [_row(tourney_date=f"201406{d:02d}", winner_name="Na Li", loser_name=f"R{d} R") for d in range(1, 6)]
+        self.write("wta_s.csv", old + [_row(tourney_date="20260105", winner_name="Li Na", loser_name="T T")])
+        ms = load_matches()
+        self.assertEqual(merge_copies(ms)["renamed"], [])
+
+    def test_load_training_merges_matches_and_walkovers(self):
+        """Бектести й калібрування беруть базу з тим самим злиттям, що build (load_training)."""
+        rows = [_row(tourney_date=f"2025{m:02d}01", winner_name="Mio Mushika", loser_name=f"Q{m} Q") for m in (1, 2, 3)]
+        rows.append(_row(tourney_date="20251201", winner_name="Y Y", loser_name="Mushika Mio", score="W/O"))
+        self.write("wta_x.csv", rows)
+        self.write("wta_matches_fs_1.csv", [_row(tourney_date="20251110", winner_name="Mushika Mio", loser_name="Z Z")])
+        wo = []
+        ms = load_training(wo_out=wo)
+        self.assertNotIn("Mushika Mio", {m["w"] for m in ms})
+        self.assertEqual([x[2] for x in wo], ["Mio Mushika"])
+        self.assertEqual(len(load_training()), 4)
 
     def test_merge_copies_without_import_rows(self):
         self.write("wta_s.csv", [_row(), _row(winner_name="C C")])
