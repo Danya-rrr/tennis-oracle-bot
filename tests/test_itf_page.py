@@ -389,6 +389,34 @@ class Names(unittest.TestCase):
         self.assertEqual(ip.swap_spelling("Yan Li", base), ("Li Yan", ""))     # гравчиня сторінки — як swap_order
 
 
+class Repeats(unittest.TestCase):
+    """Повтор рядка власника, вписаного руками скороченим ім'ям і, можливо, з фактичним днем матчу."""
+    ROW = {"date": "2025-06-02", "winner": "Carolina Gasparini", "loser": "Montserrat Marron Baruqui",
+           "score": "6-1 6-4"}
+
+    def old(self, **kw):
+        return dict(self.ROW, **kw)
+
+    def test_same_name(self):
+        for a, b in (("Montserrat Marron Baruqui", "Marron Baruqui M."),
+                     ("Montserrat Marron Baruqui", "M. Marron Baruqui"),
+                     ("Carolina Gasparini", "Gasparini C."), ("Carolina Gasparini", "gasparini, c."),
+                     ("Maia Manuela Citolino", "Manuela Maia Citolino")):
+            self.assertTrue(ip.same_name(a, b), (a, b))
+            self.assertTrue(ip.same_name(b, a), (b, a))
+        for a, b in (("Montserrat Marron Baruqui", "Marron Baruqui A."), ("Carolina Gasparini", "Gasparini"),
+                     ("Carolina Gasparini", "Rossi C."), ("Gasparini C.", "Gasparini A."), ("Anna Li", "")):
+            self.assertFalse(ip.same_name(a, b), (a, b))
+
+    def test_same_match(self):
+        new = dict(self.ROW)
+        self.assertTrue(ip._same_match(new, self.old(winner="Gasparini C.", loser="Marron Baruqui M.")))
+        self.assertTrue(ip._same_match(new, self.old(loser="Marron Baruqui M.", date="2025-06-04")))
+        self.assertFalse(ip._same_match(new, self.old(loser="Marron Baruqui M.", date="2025-06-12")))
+        self.assertFalse(ip._same_match(new, self.old(winner="Marron Baruqui M.", loser="Carolina Gasparini")))
+        self.assertFalse(ip._same_match(new, self.old(loser="Marron Baruqui M.", date="02.06.2025")))
+
+
 class Score(unittest.TestCase):
     def entry(self, result, sets, status=""):
         return ip.Entry(1, "W15 X", TODAY, "Clay", "Main Draw", "1st Round", result=result, opponent="Some One",
@@ -564,6 +592,17 @@ class Command(ModelCase):
         self.assertEqual(tail.count("\r\n"), 8)
         self.assertNotIn(",W15", tail)                       # роздільник власника
         self.assertEqual(len(self.read(self.add)), 10)
+
+    def test_owner_short_names_and_match_day_are_repeats(self):
+        """Власник вписав матч руками: «Прізвище І.», фактичний день (не понеділок) — не дублюється."""
+        owner = ("date,tournament,surface,winner,loser,score,round,qual,new\r\n"
+                 "2026-11-18,W35 Sao Paulo,Clay,Sigrist I.,Blinkova A.,3-6 6-2 10-4,Q1,1,\r\n"
+                 "2026-11-18,W35 Sao Paulo,Clay,Sigrist I.,Blinkova A.,6-0 6-0,Q1,1,\r\n")
+        with open(self.add, "w", encoding="utf-8", newline="") as f:
+            f.write(owner)
+        out = self.run_itf("--dry")
+        self.assertIn("уже у файлі 1", out)
+        self.assertNotIn("2026-11-16,W35 Sao Paulo,Clay,Isadora Sigrist,Anna Blinkova", out)
 
     def test_dry_writes_nothing(self):
         out = self.run_itf("--dry")

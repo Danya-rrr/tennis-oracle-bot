@@ -42,6 +42,7 @@ _JUNIOR = re.compile(r"^J\d{1,3}\b")               # юніорський ITF: J
 _NO_SPLIT = frozenset("mc mac fitz de di da dal dos das du del della der den la le lo van von ten ter st san".split())
 
 BYE, UNPLAYED, FUTURE = "Bye", "не зіграно", "майбутня дата"
+DUP_DAYS = 8                       # рядок власника з фактичним днем матчу, а не понеділком тижня, — той самий матч
 EARLY_QUAL_DAYS = 3                # зіграний матч тижня, що ще не почався (кваліфікація в сб–нд): дата — сьогодні
 BAD_SCORE, NOT_ITF = "незрозумілий рахунок", "не рівень ITF"
 WO_UNKNOWN, BAD_ENTRY, DUPLICATE, USABLE = "W/O без W/L", "незрозумілий запис", "дубль", "придатних"
@@ -580,13 +581,48 @@ def _read_target(path: str) -> tuple[str, bool, str, list[str], list[dict]]:
 
 
 def pending(kind: str, rows: list[dict]) -> tuple[list[dict], int]:
-    """Рядки, яких ще немає у файлі (та сама дата, пара й рахунок) -> (нові, скільки вже є)."""
+    """Рядки, яких ще немає у файлі -> (нові, скільки вже є). Уже є: та сама дата, пара й рахунок (row_key) або
+    той самий рахунок, дата в межах DUP_DAYS і ті самі переможниця й програвша з точністю до скорочення
+    «Прізвище І.» (власник вписує руками і так: 'Marron Baruqui M.' = 'Montserrat Marron Baruqui')."""
     path = _target(kind)
     if not os.path.exists(path):
         return rows, 0
-    old = {row_key(r) for r in _read_target(path)[4]}
-    new = [r for r in rows if row_key(r) not in old]
+    old_rows = _read_target(path)[4]
+    exact = {row_key(r) for r in old_rows}
+    by_score: dict[tuple, list[dict]] = {}
+    for r in old_rows:
+        by_score.setdefault(_score_key(str(r.get("score") or "")), []).append(r)
+    new = [r for r in rows if row_key(r) not in exact
+           and not any(_same_match(r, o) for o in by_score.get(_score_key(r["score"]), ()))]
     return new, len(rows) - len(new)
+
+
+def _same_match(new: dict, old: dict) -> bool:
+    """Рядок конвертера і рядок файлу з тим самим рахунком — той самий матч: дати не далі DUP_DAYS, переможниця й
+    програвша ті самі (same_name)."""
+    try:
+        d1 = datetime.date.fromisoformat(str(new.get("date") or "").strip())
+        d2 = datetime.date.fromisoformat(str(old.get("date") or "").strip())
+    except ValueError:
+        return False
+    return (abs((d1 - d2).days) <= DUP_DAYS and same_name(new.get("winner") or "", old.get("winner") or "")
+            and same_name(new.get("loser") or "", old.get("loser") or ""))
+
+
+def same_name(a: str, b: str) -> bool:
+    """Те саме ім'я: ті самі слова (name_key) або одне — «Прізвище І.» / «І. Прізвище» від іншого, повного (правило
+    повного імені з research_names._for_short: ім'я на той ініціал, прізвище — останні слова або серед них)."""
+    if not a.strip() or not b.strip():
+        return False
+    return name_key(a) == name_key(b) or _short_of(a, b) or _short_of(b, a)
+
+
+def _short_of(short: str, full: str) -> bool:
+    sur, ini = _nm.parse(short)
+    words, own = _nm.parse(full)
+    if not ini or own or not sur or len(words) <= len(sur) or words[0][:1] != ini[0][:1]:
+        return False
+    return words[-len(sur):] == sur or len(sur) > 1 and set(sur) <= set(words[1:])
 
 
 def append_rows(kind: str, rows: list[dict]) -> str:
