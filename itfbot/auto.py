@@ -389,7 +389,7 @@ def _remaining_gaps(a: argparse.Namespace, sch: list[dict]) -> None:
     sheet = os.path.basename(_research.RESEARCH_FILE)
     try:
         res = _assess(a, sch)
-        left = len(_research.sheet_rows(res))
+        left = _research.paid_gaps_left(res)
     except (Exception, SystemExit) as e:
         print(f"⚠ {sheet} не обновлён: повторная оценка не удалась ({_why(e)}).")
         return
@@ -460,8 +460,10 @@ def _prepare_finish(a: argparse.Namespace, sch: list[dict], notes: list[str]) ->
                 print(f"Створено шаблон {path}")
         except Exception as e:
             print(f"⚠ Шаблон {os.path.basename(path)} не создан: {_why(e)}")
-    print(f"Далі: впиши матчі в {os.path.basename(_research.ADD_TEMPLATE)} (WTA — з колонкою level), юніорські — в "
-          f"{os.path.basename(_research.ADD_JUNIOR_TEMPLATE)}; потім {_me()} forecast --oddspapi --telegram")
+    print(f"Далі: сторінки гравчинь із сайту ITF скопіюй у файл і запусти {_me()} research-itf файл.txt (перевірка: "
+          f"--dry); або впиши матчі в {os.path.basename(_research.ADD_TEMPLATE)} (WTA — з колонкою level), "
+          f"юніорські — в {os.path.basename(_research.ADD_JUNIOR_TEMPLATE)}; "
+          f"потім {_me()} forecast --oddspapi --telegram")
     if getattr(a, "telegram", False):
         today = datetime.date.today().toordinal()
         parts = [_research.prepare_text(res, today)] if res is not None else ["ITF bot: список пар не составлен."]

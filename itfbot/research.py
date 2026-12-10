@@ -16,7 +16,7 @@ from .core.match import _core_ctx_or_exit, _core_index, _db_gaps, _is_sel, core_
 from .core.scoring import _ftxt
 from .core.state import _dstr, _me
 from .data import load_matches, parse_score
-from .dataquality import NOT_COLLECTED, QUAL_ROUNDS, SOURCE_GAP
+from .dataquality import NOT_COLLECTED, QUAL_ROUNDS, SOURCE_GAP, _prev_ym
 from .integrations import apify
 from .integrations.flashscore import FS_HEADER, ITF_NAME, WTA_CODES, _fs_cands, _fs_parse_name, import_flashscore_cmd
 from .integrations.oddspapi import _start_ts
@@ -28,8 +28,9 @@ RESEARCH_FILE = os.path.join(HERE, "research.csv")             # ручний л
 ADD_TEMPLATE = os.path.join(HERE, "research_add.csv")          # порожній шаблон для research-add (наявний не чіпаємо)
 # role, junior_hint, junior_n заповнює лише auto --prepare (рядок на кожну гравчиню пари); research і auto --research
 # пишуть той самий формат з порожніми трьома колонками
+# priority — місце гравчині в списку «кого вносити першою» (entry_order; порожньо — пробілів немає), пишуть усі три
 SHEET_COLS = ["player", "db_name", "match", "tournament", "when", "score", "verdict", "gaps", "matches_in_db",
-              "last_match", "role", "junior_hint", "junior_n"]
+              "last_match", "role", "junior_hint", "junior_n", "priority"]
 ADD_COLS = ["date", "tournament", "surface", "winner", "loser", "score", "round"]
 ADD_OPTIONAL = ["qual", "new", "level"]
 ADD_JUNIOR_TEMPLATE = os.path.join(HERE, "research_add_junior.csv")   # те саме для research-add --junior
@@ -41,8 +42,15 @@ NEW_SIDES = {"": (), "winner": ("winner",), "loser": ("loser",), "both": ("winne
 FRESH_DAYS = 21                    # не тягнути вдруге платно: підтягнута за стільки днів (як apify._fill_pick)
 WHY_CANDIDATE, WHY_MEDIAN, WHY_AMB = "кандидат", "оцінка вища за медіану дня", "неоднозначне ім'я"
 WHY_SHARE = "частка геймів сильної не нижча за поріг"          # auto --prepare
-SEVERITY = {"amb": 4, "none": 3, "few": 2, "stale": 1}         # що вищий, то серйозніший пробіл
+SEVERITY = {"amb": 5, "none": 4, "few": 3, "stale": 2, "hole": 1}  # що вищий, то серйозніший пробіл
 ROLE_STRONG, ROLE_WEAK = "сильная", "слабая"                   # колонка role у research.csv (як у Telegram)
+# Пробіл hole (рішення власника 10.12.2026): між сусідніми матчами гравчині (або останнім і днем матчу) понад HOLE_DAYS
+# днів, і цей проміжок зачіпає місяці, де неповна сама база. 45 днів — понад місяць без матчу: звичайна пауза ITF
+# (травма, міжсезоння) коротша, а місяць провалу бази такий проміжок зачіпає майже напевно. Не методологія: лише лист.
+HOLE_DAYS = 45
+LOW_SHARE = 0.25                   # місяць бази неповний: матчів < чверті звичного (правило core.match._db_gaps)
+ITF_STRATA = ("ITF_MAIN", "ITF_QUAL")                          # страти dataquality, з яких складається жіночий ITF
+QUAL_LOOK = 24                     # скільки повних місяців назад шукати місяці без кваліфікацій ITF (лише примітка)
 
 
 @dataclass
@@ -58,6 +66,7 @@ class Player:
     namesakes: tuple[tuple[str, int], ...] = ()  # неоднозначне ім'я: (тезка в базі, її матчів), спершу з більшою кількістю
     junior_hint: bool = False                    # --prepare: можливо, недавно з юніорів (junior.recent_pro)
     junior_n: int = 0                            # --prepare: скільки її юніорських матчів уже внесено (junior.load)
+    hole: str = ""                               # пробіл hole: місяці без її матчів, «06.2026–10.2026»
 
     @property
     def severity(self) -> int:
@@ -76,7 +85,7 @@ class ResearchPair:
 
     @property
     def candidate(self) -> bool:
-        return _is_sel(self.ev["verdict"])
+        return _is_sel(self.ev.get("verdict") or "")
 
     @property
     def ambiguous(self) -> bool:
@@ -177,7 +186,7 @@ def _player(ctx: dict, name: str, base: str, status: str, prof: dict, weak: bool
             txt = ", ".join(f"{k} (матчів: {n})" for k, n in found)
             return Player(name, base, weak, 0, 0, ("amb",), f"ім'я неоднозначне, тезки в базі: {txt}", found)
     n, last = prof["n"], prof["last"] if prof["n"] else 0
-    gaps, why = [], []
+    gaps, why, hole = [], [], ""
     if n == 0:
         gaps.append("none")
         why.append("немає в базі")
@@ -188,7 +197,105 @@ def _player(ctx: dict, name: str, base: str, status: str, prof: dict, weak: bool
         if day - last > FILL_STALE_DAYS:
             gaps.append("stale")
             why.append(f"останній матч {day - last} дн. до цього (> {FILL_STALE_DAYS})")
-    return Player(name, base, weak, n, last, tuple(gaps), "; ".join(why))
+        hole = _fmt_months(_hole_months([e[0] for e in prof.get("h") or ()], day, _gap_months(ctx)))
+        if hole:
+            gaps.append("hole")
+            why.append(f"у базі немає її матчів за {hole} (база за ці місяці неповна) — внеси сторінку ITF")
+    return Player(name, base, weak, n, last, tuple(gaps), "; ".join(why), hole=hole)
+
+
+# ---------- місяці, де неповна сама база ----------
+def _ym(day: int) -> int:
+    d = datetime.date.fromordinal(day)
+    return d.year * 100 + d.month
+
+
+def _month_days(ym: int) -> tuple[int, int]:
+    """Перший і останній день місяця РРРРММ (ordinal)."""
+    first = datetime.date(ym // 100, ym % 100, 1)
+    nxt = datetime.date(first.year + first.month // 12, first.month % 12 + 1, 1)
+    return first.toordinal(), nxt.toordinal() - 1
+
+
+def _fmt_months(months: set[int]) -> str:
+    """{202606, 202607, 202609} -> '06.2026–07.2026, 09.2026' (як у core.match._db_gaps)."""
+    runs: list[list[int]] = []
+    for k in sorted(months):
+        if runs and _prev_ym(k, 1) == runs[-1][1]:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    return ", ".join(_mm(a_) if a_ == b_ else f"{_mm(a_)}–{_mm(b_)}" for a_, b_ in runs)
+
+
+def _mm(ym: int) -> str:
+    return f"{ym % 100:02d}.{ym // 100}"
+
+
+def _db_gap_months(ctx: dict) -> set[int]:
+    """Місяці, які показує core.match._db_gaps (усі жіночі матчі, ctx["months"]): розбір її тексту, щоб правило було
+    одне. Краще, коли _db_gaps віддаватиме й самі місяці (core/match.py — не ця зона)."""
+    out = set()
+    for m1, y1, m2, y2 in re.findall(r"(\d\d)\.(\d{4})(?:–(\d\d)\.(\d{4}))?", _db_gaps(ctx)):
+        k, end = int(y1) * 100 + int(m1), int(y2 or y1) * 100 + int(m2 or m1)
+        while k <= end:
+            out.add(k)
+            k = k + 1 if k % 100 < 12 else (k // 100 + 1) * 100 + 1
+    return out
+
+
+def _itf_low_months(ctx: dict) -> set[int]:
+    """Місяці за 12 повних місяців перед кінцем бази (як у _db_gaps), де жіночих ITF (основна сітка й кваліфікація) у
+    базі < LOW_SHARE еталона того самого місяця (dataquality: медіана за три попередні роки). Потрібно, бо загальний
+    лічильник _db_gaps провал ITF 06–10.2026 не бачить: його закрили імпортовані матчі WTA."""
+    dq = ctx.get("dq")
+    if dq is None or not ctx.get("day"):
+        return set()
+    end = _ym(ctx["day"])
+    out = set()
+    for k in range(1, 13):
+        ym = _prev_ym(end, k)
+        ref = sum(r for r in (dq.cov.ref(ym, st) for st in ITF_STRATA) if r)
+        if ref and sum(dq.cov.cnt.get((ym, st), 0) for st in ITF_STRATA) < LOW_SHARE * ref:
+            out.add(ym)
+    return out
+
+
+def _gap_months(ctx: dict) -> set[int]:
+    return _db_gap_months(ctx) | _itf_low_months(ctx)
+
+
+def _hole_months(days: list[int], day: int, bad: set[int]) -> set[int]:
+    """Неповні місяці бази (bad), які зачіпає проміжок понад HOLE_DAYS між сусідніми матчами з історії days (ordinal)
+    або між останнім із них і днем матчу day. Місяці, де її матч у days є, не беруться. Історія вся після провалу —
+    проміжків через нього немає, і пробілу теж."""
+    if not days or not bad:
+        return set()
+    pts = sorted(days) + [day]
+    out = set()
+    for a_, b_ in zip(pts, pts[1:]):
+        if b_ - a_ <= HOLE_DAYS:
+            continue
+        for ym in bad:
+            first, last = _month_days(ym)
+            if max(a_ + 1, first) <= min(b_ - 1, last):          # є день місяця строго між двома матчами
+                out.add(ym)
+    return out - {_ym(d) for d in days}
+
+
+def _qual_low_months(ctx: dict) -> set[int]:
+    """Місяці за QUAL_LOOK повних місяців перед кінцем бази, де кваліфікацій ITF < LOW_SHARE еталона."""
+    dq = ctx.get("dq")
+    if dq is None or not ctx.get("day"):
+        return set()
+    end = _ym(ctx["day"])
+    out = set()
+    for k in range(1, QUAL_LOOK + 1):
+        ym = _prev_ym(end, k)
+        ref = dq.cov.ref(ym, "ITF_QUAL")
+        if ref and dq.cov.cnt.get((ym, "ITF_QUAL"), 0) < LOW_SHARE * ref:
+            out.add(ym)
+    return out
 
 
 def _db_notes(ctx: dict) -> list[str]:
@@ -197,10 +304,18 @@ def _db_notes(ctx: dict) -> list[str]:
     gaps = _db_gaps(ctx)
     if gaps:
         out.append(f"У базі майже немає матчів за {gaps}: у будь-кого з гравчинь може бракувати матчів цих місяців.")
+    itf = _itf_low_months(ctx) - _db_gap_months(ctx)
+    if itf:
+        out.append(f"Жіночих матчів ITF у базі за {_fmt_months(itf)} майже немає (< {LOW_SHARE:.0%} звичного): кому їх "
+                   "бракує, видно в пробілі «немає її матчів за …».")
     if ctx.get("dq"):
         end = datetime.date.fromordinal(ctx["day"])
         win = ctx["dq"].cov.window(int(end.strftime("%Y%m%d")), "ITF_QUAL")
-        if win[SOURCE_GAP] + win[NOT_COLLECTED] >= 0.5:
+        qual = _fmt_months(_qual_low_months(ctx))
+        if qual:
+            out.append(f"Кваліфікацій ITF за {qual} у базі майже немає — сторінка ITF гравчині їх містить: «0 матчів» "
+                       "ще не означає дебют.")
+        elif win[SOURCE_GAP] + win[NOT_COLLECTED] >= 0.5:
             out.append("Кваліфікацій ITF за останні 12 місяців у базі майже немає: «0 матчів» ще не означає дебют.")
     return out
 
@@ -247,15 +362,35 @@ def by_priority(res: Research) -> Research:
     return Research(pairs, res.stats, res.evaluated, res.medians, res.notes)
 
 
+def entry_order(res: Research) -> list[tuple[ResearchPair, Player]]:
+    """Кого вносити першою (сторінки ITF, research_add.csv): гравчині з будь-яким пробілом, кожна раз — з найважливішою
+    своєю парою. Спершу слабка в парах-кандидатах, далі сильна кандидатів, далі слабка й сильна решти пар; за рівності —
+    серйозніший пробіл, далі порядок пар у списку."""
+    ranked = sorted(((not (rp.candidate and p.weak), not rp.candidate, not p.weak, -p.severity, i), rp, p)
+                    for i, rp in enumerate(res.pairs) for p in rp.players if p.gaps)
+    out, seen = [], set()
+    for _key, rp, p in ranked:
+        if p.name not in seen:
+            seen.add(p.name)
+            out.append((rp, p))
+    return out
+
+
+def _ranks(res: Research) -> dict[str, int]:
+    """Ім'я з розкладу -> місце в entry_order (з 1): колонка priority у research.csv."""
+    return {p.name: i for i, (_rp, p) in enumerate(entry_order(res), 1)}
+
+
 def prepare_rows(res: Research) -> list[list]:
-    """Рядки research.csv для --prepare: кожна гравчиня кожної пари (перша її пара за часом), з role і юніорськими."""
-    rows, seen = [], set()
+    """Рядки research.csv для --prepare: кожна гравчиня кожної пари (перша її пара за часом), з role, юніорськими і
+    місцем у списку «кого вносити першою» (priority; порожньо — пробілів немає)."""
+    rows, seen, ranks = [], set(), _ranks(res)
     for rp in res.pairs:
         for p in rp.players:
             if p.name in seen:
                 continue
             seen.add(p.name)
-            rows.append(_sheet_row(rp, p) + [p.role, "1" if p.junior_hint else "", p.junior_n])
+            rows.append(_sheet_row(rp, p) + [p.role, "1" if p.junior_hint else "", p.junior_n, ranks.get(p.name, "")])
     return rows
 
 
@@ -299,7 +434,50 @@ def prepare_report(res: Research, min_share: float = CORE_MIN_SHARE) -> list[str
     n_pl = len({p.name for rp in res.pairs for p in rp.players})
     n_hint = len({p.name for rp in res.pairs for p in rp.players if p.junior_hint})
     out.append(f"Гравчинь у списку: {n_pl}, з них «можливо, недавно з юніорів» (🎓?): {n_hint}")
+    return out + entry_lines(res)
+
+
+def entry_lines(res: Research) -> list[str]:
+    """Консоль: блок «кого вносити першою» (entry_order) з причинами."""
+    order = entry_order(res)
+    if not order:
+        return ["Внести сторінки ITF: нікого — пробілів у гравчинь списку немає."]
+    out = ["Внести сторінки ITF (спершу важливіші):"]
+    for i, (rp, p) in enumerate(order, 1):
+        cand = " (кандидат)" if rp.candidate else ""
+        out.append(f"{i:>2}. {'слабка' if p.weak else 'сильна'} {p.name}{cand}: {p.why}")
     return out
+
+
+def _why_ru(p: Player, day: int) -> str:
+    """Пробелы игрока по-русски (Telegram); day — день матча."""
+    txt = {"amb": "тезки в базе", "none": "нет в базе", "few": f"{p.n} м. в базе (< {FAV_MIN_N})",
+           "stale": f"посл. матч за {day - p.last} дн. до матча", "hole": f"нет её матчей за {p.hole} (база неполная)"}
+    return "; ".join(txt[g] for g in p.gaps)
+
+
+def _tg_entries(res: Research) -> list[str]:
+    """Telegram: блок «кого вносить первым»; пусто — без блока. Игроки не из пар-кандидатов, у которых только провал
+    базы (hole), — одной строкой в конце, по тому же порядку: их обычно большинство, а причина у всех одна."""
+    order = entry_order(res)
+    if not order:
+        return []
+    out, rest = ["", "Внести страницы ITF (сначала важнее):"], []
+    for rp, p in order:
+        if p.gaps == ("hole",) and not rp.candidate:
+            rest.append(p.name)
+            continue
+        who = (ROLE_WEAK if p.weak else ROLE_STRONG) + (", кандидат" if rp.candidate else "")
+        out.append(f"{len(out) - 1}. {p.name} — {who}: {_why_ru(p, rp.ev.get('day') or 0)}")
+    if rest:
+        out.append("Ещё нет их матчей за месяцы, когда база неполная: " + ", ".join(rest))
+    return out
+
+
+def paid_gaps_left(res: Research) -> int:
+    """Скільки гравчинь із пробілом, який закриває платний добір (усе, крім hole: його закриває сторінка ITF).
+    Для рядка Telegram після auto --research: інакше він ішов би майже щодня через провал бази 06–10.2026."""
+    return len({p.name for rp in res.pairs for p in rp.players if set(p.gaps) - {"hole"}})
 
 
 def _ddmm(day: int, today: int) -> str:
@@ -335,8 +513,11 @@ def prepare_text(res: Research, today: int) -> str:
         when = _hhmm(ev) if ev["day"] == today and _hhmm(ev) else _when_ru(ev["meta"].get("when", ""))
         out.append(f"{when} {str(ev['meta'].get('t') or '')[:30]}{' · квал' if ev['qual'] else ''}")
         out += ["  " + _tg_player(p, today) for p in rp.players]
-    out += ["", f"Впиши матчи в {os.path.basename(ADD_TEMPLATE)} (WTA — с колонкой level), юниорские — в "
-                f"{os.path.basename(ADD_JUNIOR_TEMPLATE)}.",
+    out += _tg_entries(res)
+    out += ["", f"Скопируй страницы игроков с сайта ITF в файл и запусти: {_me()} research-itf файл.txt "
+                "(проверка: --dry).",
+            f"Впиши матчи в {os.path.basename(ADD_TEMPLATE)} (WTA — с колонкой level), юниорские — в "
+            f"{os.path.basename(ADD_JUNIOR_TEMPLATE)}.",
             f"Потом: {_me()} forecast --oddspapi --telegram"]
     return "\n".join(out)
 
@@ -351,7 +532,8 @@ def _recent(fresh_days: int) -> set[str]:
 def fill_list(res: Research, budget_usd: float, fresh_days: int = FRESH_DAYS) -> tuple[list[str], float]:
     """Імена (як у розкладі) для apify.sol_fill у межах бюджету і кошторис, $. Порядок: пари з res.pairs, у парі спершу
     серйозніший пробіл. Без пробілів не беремо. Пари з неоднозначним ім'ям платно не добираємо: за скороченим ім'ям
-    можна оплатити матчі не тієї тезки, а пара без уточнення лишиться виключеною."""
+    можна оплатити матчі не тієї тезки, а пара без уточнення лишиться виключеною. Пробіл hole сам по собі платно не
+    добирається: витрати лишаються такими, як до нього (його закривають сторінкою ITF, research-itf)."""
     recent = _recent(fresh_days)
     price = apify.SOL_PER_PLAYER * apify.SOL_PRICE
     out, seen, est = [], set(), 0.0
@@ -359,7 +541,7 @@ def fill_list(res: Research, budget_usd: float, fresh_days: int = FRESH_DAYS) ->
         if rp.ambiguous:
             continue
         for p in sorted(rp.players, key=lambda s: (-s.severity, not s.weak)):     # --prepare кладе сильну першою
-            if not p.gaps or {p.name, p.base} & (recent | seen):
+            if not set(p.gaps) - {"hole"} or {p.name, p.base} & (recent | seen):
                 continue
             if est + price > budget_usd + 1e-9:
                 return out, est
@@ -371,13 +553,14 @@ def fill_list(res: Research, budget_usd: float, fresh_days: int = FRESH_DAYS) ->
 
 def sheet_rows(res: Research) -> list[list]:
     """Рядки research.csv: по одному на гравчиню з пробілом (перша, найважливіша її пара)."""
-    rows, seen = [], set()
+    rows, seen, ranks = [], set(), _ranks(res)
     for rp in res.pairs:
         for p in rp.players:
             if not p.gaps or p.name in seen:
                 continue
             seen.add(p.name)
-            rows.append(_sheet_row(rp, p) + ["", "", ""])            # role, junior_hint, junior_n — лише для --prepare
+            # role, junior_hint, junior_n — лише для --prepare; priority — місце в entry_order
+            rows.append(_sheet_row(rp, p) + ["", "", "", ranks.get(p.name, "")])
     return rows
 
 
@@ -436,7 +619,7 @@ def research_cmd(a: argparse.Namespace) -> None:
     """Офлайн: розклад -> пари для добору і пробіли даних -> консоль, research.csv, шаблон research_add.csv."""
     ctx = _core_ctx_or_exit()
     res = assess_schedule(core_cmds._load_schedule(a), ctx=ctx, min_share=a.min_share, min_score=a.min_score)
-    print("\n".join(report_lines(res)))
+    print("\n".join(report_lines(res) + [""] + entry_lines(res)))
     names, est = fill_list(res, a.usd, a.fresh_days)
     if names:
         print(f"\nДля платного добору (бюджет ${a.usd:.2f}): гравчинь {len(names)}, кошторис ≈ ${est:.2f}. "
@@ -450,7 +633,8 @@ def research_cmd(a: argparse.Namespace) -> None:
         created_jr = ensure_junior_template()
     except OSError as e:
         sys.exit(f"Не вдалося записати {os.path.basename(RESEARCH_FILE)} (відкритий в Excel?): {e}")
-    print(f"\nРучний лист: {RESEARCH_FILE} (гравчинь: {n})")
+    print(f"\nРучний лист: {RESEARCH_FILE} (гравчинь: {n}; колонка priority — кого вносити першою)")
+    print(f"Сторінки гравчинь із сайту ITF скопіюй у файл і запусти: {_me()} research-itf файл.txt (перевірка: --dry)")
     print(f"Знайдені матчі впиши в {ADD_TEMPLATE}{' (створено шаблон)' if created else ''} і запусти: "
           f"{_me()} research-add {os.path.basename(ADD_TEMPLATE)}")
     print(f"Юніорські матчі — в {ADD_JUNIOR_TEMPLATE}{' (створено шаблон)' if created_jr else ''}: "

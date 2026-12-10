@@ -158,7 +158,7 @@ class Telegram(AutoResearchBase):
         self.telegram_on()
         code, out, err, _m = self.run_auto("--research", "--telegram", sheet=mock.Mock(return_value=0))
         self.assertIn("пробелы в данных", self.sent()[-1])                   # пробіли рахуються з оцінки, не з запису
-        with mock.patch.object(research, "sheet_rows", lambda res: []):
+        with mock.patch.object(research, "paid_gaps_left", lambda res: 0):   # лише hole чи без пробілів
             code, out, err, _m = self.run_auto("--research", "--telegram")
         self.assertEqual(code, 0, err + out)
         self.assertTrue(self.sent())

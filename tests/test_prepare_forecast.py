@@ -208,7 +208,8 @@ class PrepareText(unittest.TestCase):
                                                         research.ResearchPair(ev, "", (a, b))], {}, 2, {}, []))
         self.assertEqual(len(rows), 2)
         self.assertEqual([len(r) for r in rows], [len(research.SHEET_COLS)] * 2)
-        self.assertEqual([r[-3:] for r in rows], [["сильная", "", 0], ["слабая", "1", 0]])
+        self.assertEqual([r[-4:-1] for r in rows], [["сильная", "", 0], ["слабая", "1", 0]])
+        self.assertEqual([r[-1] for r in rows], ["", 1])                  # priority: лише в кого є пробіл
         self.assertEqual(rows[1][1], "")                                  # немає в базі — db_name порожнє
 
 

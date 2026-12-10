@@ -32,6 +32,9 @@ REVIEWED = {
     "itfbot/integrations/oddspapi.py:_op_watch_save": "oddspapi_watch.json",
     "itfbot/integrations/oddspapi.py:_usage_save": "oddspapi_usage.json",
     "itfbot/integrations/oddspapi.py:oddspapi_prepare": "oddspapi_fixtures.json",
+    "itfbot/itf_page.py:append_rows":
+        "research_add.csv / research_add_junior.csv у корені від research-itf: текст власника переписується як був "
+        "(BOM, роздільник, кінці рядків), нові рядки — у кінець (atomic_write); немає файлу — шаблон ensure_*template",
     "itfbot/journals/positions.py:_write_pos": "positions.csv у корені",
     "itfbot/journals/predictions.py:_save": "predictions.csv у корені (atomic_write)",
     "itfbot/ledger.py:append_record": "match_xref.jsonl (шлях від виклику), лише дописування",

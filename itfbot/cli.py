@@ -29,6 +29,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   fill          - свіжі матчі гравчинь-кандидаток (Apify, платно) разом з кефами на тотал; auto --fill-usd 1 робить це щодня
   import-flashscore - додати результати зі скрапера (з кваліфікацією) у базу
   research-add  - додати в базу матчі, внесені вручну (CSV); після цього потрібен build
+  research-itf  - текст сторінки гравчині з сайту ITF (скопійований вручну) -> рядки research_add.csv, без мережі
   find / alias  - знайти гравчиню за частиною імені / прив'язати написання з букмекера до імені в базі
   data-quality  - покриття бази за місяцями й оцінка історії гравчинь
 
@@ -65,6 +66,7 @@ from .integrations.cito import cito_cmd
 from .integrations.flashscore import import_flashscore_cmd
 from .integrations.oddspapi import OP_BOOKS, OP_MAX, OP_MONTH_CAP, odds_test_cmd, recheck_cmd
 from .integrations.telegram import tg_test_cmd
+from .itf_page import research_itf_cmd
 from .journals.core_log import core_review_cmd
 from .journals.positions import pos_cmd, pos_result_cmd, pos_review_cmd
 from .journals.predictions import pred_review_cmd
@@ -257,6 +259,12 @@ def _add_research(sub):
                                 "(шаблон research_add.csv)")
     p.add_argument("--junior", action="store_true",
                    help="юніорські матчі гравчинь бази: у data/junior/, не в базу (build не потрібен)")
+    p = _command(sub, "research-itf", research_itf_cmd,
+                 help="текст сторінок гравчинь із сайту ITF -> рядки research_add.csv і research_add_junior.csv "
+                      "(без мережі; далі forecast)")
+    p.add_argument("file", help="TXT: сторінка (кілька сторінок підряд) гравчині ITF World Tennis Tour, скопійована "
+                                "цілком (Ctrl+A, Ctrl+C)")
+    p.add_argument("--dry", action="store_true", help="лише показати рядки, нічого не записувати")
 
 
 # ---------- журнали ----------

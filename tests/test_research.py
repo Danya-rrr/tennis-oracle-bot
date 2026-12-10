@@ -637,6 +637,158 @@ class FillListRecent(unittest.TestCase):
                 self.assertEqual(research.fill_list(res, 100.0)[0], ["Rival R."], key)
 
 
+def ymd(y, m, d):
+    return datetime.date(y, m, d).toordinal()
+
+
+def months_ctx(bad=(202606, 202607, 202608, 202609, 202610), dq=None):
+    """ctx без моделі: база до 09.12.2026, 3000 матчів на місяць, у місяцях bad — 300 (< 25 %: _db_gaps їх бачить)."""
+    months = {}
+    for y in (2024, 2025, 2026):
+        for m in range(1, 13):
+            if y * 100 + m <= 202611:
+                months[y * 100 + m] = 300 if y * 100 + m in bad else 3000
+    return {"months": months, "day": ymd(2026, 12, 9), "dq": dq}
+
+
+def itf_cov():
+    """dataquality.Coverage: ITF_MAIN 1500 на місяць, за 06–10.2026 — 100; кваліфікацій ITF (1000 на місяць) немає з
+    01.2025 до 10.2026. Загальний лічильник months при цьому рівний (як після імпорту WTA 06–11.2026)."""
+    from itfbot.dataquality import Coverage
+    cov = Coverage()
+    for y in (2022, 2023, 2024, 2025, 2026):
+        for m in range(1, 13):
+            ym = y * 100 + m
+            if ym > 202611:
+                continue
+            cov.cnt[(ym, "ITF_MAIN")] = 100 if 202606 <= ym <= 202610 else 1500
+            cov.cnt[(ym, "ITF_QUAL")] = 0 if 202501 <= ym <= 202610 else 1000
+    return argparse.Namespace(cov=cov)
+
+
+def prof(days, n=30):
+    """Профіль core_match: n матчів, історія h — дні матчів (ordinal), останній — найпізніший."""
+    days = sorted(days)
+    return {"n": n, "last": days[-1] if days else 0, "h": [[d, "Opp", 1] for d in days]}
+
+
+class Hole(unittest.TestCase):
+    """Пробіл hole (рішення власника 10.12.2026): проміжок > HOLE_DAYS між сусідніми матчами (або останнім і днем
+    матчу), що зачіпає місяці неповної бази."""
+    DAY = ymd(2026, 12, 10)
+    BEFORE = [ymd(2026, 4, 6), ymd(2026, 4, 20), ymd(2026, 5, 4), ymd(2026, 5, 11), ymd(2026, 5, 25)]
+    AFTER = [ymd(2026, 11, 2), ymd(2026, 11, 9), ymd(2026, 11, 16), ymd(2026, 11, 30), ymd(2026, 12, 7)]
+
+    def player(self, days, ctx=None, n=30):
+        return research._player(ctx or months_ctx(), "Hole H.", "Hanna Hole", "ok", prof(days, n), True, self.DAY)
+
+    def test_matches_before_and_after_the_gap_months(self):
+        p = self.player(self.BEFORE + self.AFTER)
+        self.assertEqual((p.gaps, p.hole), (("hole",), "06.2026–10.2026"))
+        self.assertEqual(p.why, "у базі немає її матчів за 06.2026–10.2026 (база за ці місяці неповна) — внеси "
+                                "сторінку ITF")
+
+    def test_matches_inside_the_gap_months(self):
+        inside = [ymd(2026, 6, 15), ymd(2026, 7, 20), ymd(2026, 8, 24), ymd(2026, 9, 28)]   # проміжки < 45 днів
+        self.assertEqual(self.player(self.BEFORE[-1:] + inside + self.AFTER).gaps, ())
+        self.assertLessEqual(max(b - a for a, b in zip(self.BEFORE[-1:] + inside, inside + self.AFTER[:1])),
+                             research.HOLE_DAYS)
+
+    def test_months_with_her_match_are_not_named(self):
+        p = self.player(self.BEFORE + [ymd(2026, 8, 12)] + self.AFTER)
+        self.assertEqual(p.hole, "06.2026–07.2026, 09.2026–10.2026")
+
+    def test_whole_history_after_the_gap(self):
+        late = [ymd(2026, 11, d) for d in (2, 4, 6, 9, 11, 16, 18, 23, 25)] + [ymd(2026, 12, 7)]
+        self.assertEqual(self.player(late).gaps, ())
+
+    def test_no_gap_months_in_base(self):
+        self.assertEqual(research._db_gaps(months_ctx(bad=())), "")
+        self.assertEqual(self.player(self.BEFORE + self.AFTER, months_ctx(bad=())).gaps, ())
+
+    def test_last_match_before_the_gap_is_stale_and_hole(self):
+        p = self.player(self.BEFORE)
+        self.assertEqual((p.gaps, p.hole), (("stale", "hole"), "06.2026–10.2026"))
+        self.assertGreater(SEVERITY_OF(p, "stale"), SEVERITY_OF(p, "hole"))
+
+    def test_none_and_few_keep_their_order(self):
+        self.assertEqual(self.player([], n=0).gaps, ("none",))
+        self.assertEqual(self.player(self.BEFORE + self.AFTER, n=8).gaps, ("few", "hole"))
+
+    def test_itf_gap_hidden_by_wta_in_months_is_found_by_dq(self):
+        """Загальний лічильник рівний (_db_gaps порожній), але ITF за 06–10.2026 < 25 % еталона (dataquality)."""
+        ctx = months_ctx(bad=(), dq=itf_cov())
+        self.assertEqual(research._db_gaps(ctx), "")
+        self.assertEqual(research._itf_low_months(ctx), {202606, 202607, 202608, 202609, 202610})
+        self.assertEqual(self.player(self.BEFORE + self.AFTER, ctx).hole, "06.2026–10.2026")
+        notes = research._db_notes(ctx)
+        self.assertIn("Жіночих матчів ITF у базі за 06.2026–10.2026 майже немає", notes[0])
+        self.assertTrue(notes[1].startswith("Кваліфікацій ITF за 01.2025–10.2026 у базі майже немає — сторінка ITF "
+                                            "гравчині їх містить"), notes)
+
+    def test_db_gap_note_is_not_repeated_for_itf(self):
+        notes = research._db_notes(months_ctx(dq=itf_cov()))
+        self.assertTrue(notes[0].startswith("У базі майже немає матчів за 06.2026–10.2026"), notes)
+        self.assertFalse([n for n in notes if n.startswith("Жіночих матчів ITF")], notes)
+
+
+def SEVERITY_OF(_p, gap):
+    return research.SEVERITY[gap]
+
+
+class EntryOrder(unittest.TestCase):
+    """Блок «кого вносити першою»: гравчині з пробілом; спершу слабка кандидатів."""
+    def pairs(self):
+        P, day = research.Player, ymd(2026, 12, 10)
+        ev = lambda verdict: {"verdict": verdict, "day": day, "score": 60, "meta": {"when": "", "t": "W15 X"},
+                              "fav": "", "dog": "", "qual": False}
+        early = research.ResearchPair(ev("СЛАБКИЙ"), "", (P("Strong N.", "Strong N.", False, 0, 0, ("none",), "немає"),
+                                                         P("Weak F.", "Weak F.", True, 4, day - 3, ("few",), "мало")))
+        clean = research.ResearchPair(ev("СЛАБКИЙ"), "", (P("Clean A.", "Clean A.", False, 90, day - 2, (), ""),
+                                                         P("Clean B.", "Clean B.", True, 90, day - 2, (), "")))
+        cand = research.ResearchPair(ev("КАНДИДАТ"), "", (
+            P("Cand S.", "Cand S.", False, 40, day - 60, ("stale",), "давно"),
+            P("Cand W.", "Cand W.", True, 40, day - 3, ("hole",), "діра", hole="06.2026–10.2026")))
+        again = research.ResearchPair(ev("СЛАБКИЙ"), "", (cand.players[1], early.players[1]))
+        return research.Research([early, clean, cand, again], {}, 4, {}, [])
+
+    def test_order_and_ranks(self):
+        res = self.pairs()
+        self.assertEqual([p.name for _rp, p in research.entry_order(res)],
+                         ["Cand W.", "Cand S.", "Weak F.", "Strong N."])
+        lines = research.entry_lines(res)
+        self.assertEqual(lines[0], "Внести сторінки ITF (спершу важливіші):")
+        self.assertEqual(lines[1], " 1. слабка Cand W. (кандидат): діра")
+        self.assertEqual(lines[4], " 4. сильна Strong N.: немає")
+        rows = {r[0]: r[-1] for r in research.prepare_rows(res)}
+        self.assertEqual(rows, {"Strong N.": 4, "Weak F.": 3, "Clean A.": "", "Clean B.": "", "Cand S.": 2,
+                                "Cand W.": 1})
+        self.assertEqual({r[0]: r[-1] for r in research.sheet_rows(res)},
+                         {"Strong N.": 4, "Weak F.": 3, "Cand S.": 2, "Cand W.": 1})
+        empty = research.Research([res.pairs[1]], {}, 1, {}, [])
+        self.assertEqual(research.entry_order(empty), [])
+        self.assertIn("нікого", research.entry_lines(empty)[0])
+
+    def test_telegram_folds_hole_only_players_and_paid_count(self):
+        res = self.pairs()
+        day, P = res.pairs[0].ev["day"], research.Player
+        ev = {"verdict": "СЛАБКИЙ", "day": day, "score": 50, "meta": {"when": "", "t": "W15 Y"}, "fav": "", "dog": "",
+              "qual": False}
+        res.pairs.append(research.ResearchPair(ev, "", (
+            P("Hole A.", "Hole A.", False, 60, day - 2, ("hole",), "діра", hole="07.2026"),
+            P("Hole B.", "Hole B.", True, 60, day - 2, ("hole",), "діра", hole="08.2026"))))
+        lines = research._tg_entries(res)
+        self.assertEqual(lines[2], "1. Cand W. — слабая, кандидат: нет её матчей за 06.2026–10.2026 (база неполная)")
+        self.assertEqual(len(lines), 2 + 4 + 1)
+        self.assertEqual(lines[-1], "Ещё нет их матчей за месяцы, когда база неполная: Hole B., Hole A.")
+        self.assertEqual(research.paid_gaps_left(res), 3)     # Strong N., Weak F., Cand S.; hole не рахується
+
+    def test_hole_alone_is_not_paid_for(self):
+        res = self.pairs()
+        # у парі спершу серйозніший пробіл (none > few); Cand W. лише з hole — платно не добирається
+        self.assertEqual(research.fill_list(res, 100.0)[0], ["Strong N.", "Weak F.", "Cand S."])
+
+
 class Scenario(ResearchBase):
     def test_research_add_build_closes_the_gap(self):
         self.schedule([item("Newgirl Z.", FAV_B), item("Other Q.", "Nobody Q.")])
@@ -659,8 +811,10 @@ class Scenario(ResearchBase):
         res = research.assess_schedule([item("Newgirl Z.", FAV_B)], min_share=0.0, min_score=0.0)
         rp, = res.pairs                                      # пороги 0: пара у відборі, видно пробіли
         got = {p.name: (p.base, p.n, p.gaps) for p in rp.players}
-        self.assertEqual(got["Newgirl Z."], (NEW, 13, ()))
-        self.assertEqual(got[FAV_B][2], ())
+        self.assertEqual(got["Newgirl Z."], (NEW, 13, ()))          # уся її історія — після провалу: hole немає
+        # синтетична база закінчується 12.2025, тож місяці до сьогодні в ній порожні (провал і для _db_gaps), а в FAV_B
+        # між матчами 2025 і вчорашнім ручним — рік: пробіл hole (але не stale і не few)
+        self.assertEqual(got[FAV_B][2], ("hole",))
 
 if __name__ == "__main__":
     unittest.main()
