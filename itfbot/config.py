@@ -21,6 +21,12 @@ SOURCES = {
 }
 
 START_ELO = 1500.0
+# Навчаний старт новачка в Elo (рішення власника 10.12.2026 — дослід, ВИМКНЕНО до заміру на тоталах): нова гравчиня
+# починає не з START_ELO, а з рівня дебютанток, який оновлюється лише за минулим — ковзним середнім Elo гравчинь
+# на їхньому ELO_ROOKIE_AT-му матчі з кроком ELO_ROOKIE_RATE (як glicko.ROOKIE_AT/ROOKIE_RATE); окремий рівень
+# у кожному пулі (загальний і кожне покриття). Параметри задано заздалегідь, не підбирались.
+ELO_ROOKIE = os.environ.get("ITF_ELO_ROOKIE", "").strip() == "1"   # увімкнути для заміру: ITF_ELO_ROOKIE=1
+ELO_ROOKIE_AT, ELO_ROOKIE_RATE = 10, 0.02
 SURFACES = ("Clay", "Hard", "Grass", "Carpet")
 SURF_WEIGHT = 0.5
 MAX_KELLY_FRACTION = 0.25

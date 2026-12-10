@@ -2,33 +2,84 @@
 import math
 from collections import defaultdict
 
+from . import config
 from .config import MIN_SURFACE_N, START_ELO, SURFACES, SURF_WEIGHT, TENDENCY_K
 
 GSHARE_SLOPE = 0.55          # запасна лінійна формула частки геймів фаворита від імовірності перемоги (Totals.p_game)
 
 
 # ---------- Elo (хто виграє) ----------
+class _Pool(dict):
+    """Рейтинги одного пулу Elo (загальний або одного покриття): гравчиня -> рейтинг.
+    Невідома гравчиня має рейтинг start (рівень дебютанток пулу), і читання її НЕ записує (на відміну від defaultdict):
+    з навченим стартом записане при читанні значення «замерзло» б на рівні моменту читання, а гравчиня ще не грала.
+    Запис з'являється лише при оновленні (Elo.update) або явному присвоєнні. .get(p, x) повертає x, як у dict."""
+
+    def __init__(self, start: float = START_ELO, *args) -> None:
+        super().__init__(*args)
+        self.start = start
+
+    def __missing__(self, p: str) -> float:
+        return self.start
+
+    def copy(self) -> "_Pool":
+        return _Pool(self.start, self)
+
+
 class Elo:
-    def __init__(self):
-        self.r = defaultdict(lambda: START_ELO)
-        self.rs = defaultdict(lambda: defaultdict(lambda: START_ELO))
+    """Загальний Elo і Elo на кожному покритті. Нова гравчиня стартує з рівня дебютанток пулу (_Pool.start).
+    При config.ELO_ROOKIE (дослід, рішення власника 10.12.2026; типово вимкнено) рівень дебютанток кожного пулу
+    вчиться лише за минулим: коли гравчиня досягає config.ELO_ROOKIE_AT-го матчу в пулі, start += ELO_ROOKIE_RATE·(її
+    рейтинг − start), як glicko.Glicko2.rookie. Вимкнено — start завжди START_ELO, тобто числа такі самі, як раніше."""
+
+    def __init__(self) -> None:
+        self.r = _Pool()
+        self.rs = defaultdict(_Pool)
         self.n = defaultdict(int)
         self.ns = defaultdict(lambda: defaultdict(int))
+        self.rookie_on = False         # load: чи зібрано модель з ELO_ROOKIE (core_match звіряє з перемикачем)
+
+    @property
+    def rookie(self) -> float:
+        """Рівень дебютанток загального Elo: з цього рейтингу стартує нова гравчиня."""
+        return self.r.start
+
+    def start(self, surface: str | None = None) -> float:
+        """Рівень дебютанток пулу: загального (surface=None) чи покриття. Записів не створює."""
+        if surface is None:
+            return self.r.start
+        pool = self.rs.get(surface)
+        return pool.start if pool is not None else START_ELO
+
+    def surf_rating(self, p: str, surface: str) -> float:
+        """Рейтинг p на покритті surface; невідома — рівень дебютанток цього покриття. Записів не створює."""
+        pool = self.rs.get(surface)
+        return pool[p] if pool is not None else START_ELO
 
     @staticmethod
     def _k(n):
         return 250.0 / ((n + 5) ** 0.4)
 
-    def rating(self, p, surface):
+    def rating(self, p: str, surface: str | None) -> float:
         if surface in SURFACES:
-            return (1 - SURF_WEIGHT) * self.r[p] + SURF_WEIGHT * self.rs[surface][p]
+            return (1 - SURF_WEIGHT) * self.r[p] + SURF_WEIGHT * self.surf_rating(p, surface)
         return self.r[p]
 
     def prob(self, a, b, surface):
         d = self.rating(a, surface) - self.rating(b, surface)
         return 1.0 / (1.0 + 10 ** (-d / 400.0))
 
-    def update(self, w, l, surface, ret=False):
+    @staticmethod
+    def _learn_rookie(pool: _Pool, n: dict, w: str, l: str) -> None:
+        """Після матчу: гравчиня, що щойно зіграла ELO_ROOKIE_AT-й матч у пулі, зсуває рівень дебютанток пулу до свого
+        рейтингу (уже після матчу, як у glicko). Лише при config.ELO_ROOKIE; модуль читається під час роботи."""
+        if not config.ELO_ROOKIE:
+            return
+        for p in (w, l):
+            if n[p] == config.ELO_ROOKIE_AT:
+                pool.start += config.ELO_ROOKIE_RATE * (pool[p] - pool.start)
+
+    def update(self, w: str, l: str, surface: str | None, ret: bool = False) -> None:
         ks = 0.7 if ret else 1.0
         p = 1.0 / (1.0 + 10 ** (-(self.r[w] - self.r[l]) / 400.0))
         kw, kl = self._k(self.n[w]) * ks, self._k(self.n[l]) * ks
@@ -36,25 +87,36 @@ class Elo:
         self.r[l] -= kl * (1 - p)
         self.n[w] += 1
         self.n[l] += 1
+        self._learn_rookie(self.r, self.n, w, l)
         if surface in SURFACES:
-            ps = 1.0 / (1.0 + 10 ** (-(self.rs[surface][w] - self.rs[surface][l]) / 400.0))
-            ksw, ksl = self._k(self.ns[surface][w]) * ks, self._k(self.ns[surface][l]) * ks
-            self.rs[surface][w] += ksw * (1 - ps)
-            self.rs[surface][l] -= ksl * (1 - ps)
-            self.ns[surface][w] += 1
-            self.ns[surface][l] += 1
+            rs, ns = self.rs[surface], self.ns[surface]
+            ps = 1.0 / (1.0 + 10 ** (-(rs[w] - rs[l]) / 400.0))
+            ksw, ksl = self._k(ns[w]) * ks, self._k(ns[l]) * ks
+            rs[w] += ksw * (1 - ps)
+            rs[l] -= ksl * (1 - ps)
+            ns[w] += 1
+            ns[l] += 1
+            self._learn_rookie(rs, ns, w, l)
 
-    def dump(self):
+    def dump(self) -> dict:
+        """rookie / rookie_s — рівні дебютанток (загальний і покриттів); без ELO_ROOKIE завжди START_ELO."""
         return {"r": dict(self.r), "n": dict(self.n),
                 "rs": {s: dict(d) for s, d in self.rs.items()},
-                "ns": {s: dict(d) for s, d in self.ns.items()}}
+                "ns": {s: dict(d) for s, d in self.ns.items()},
+                "rookie": self.r.start, "rookie_s": {s: d.start for s, d in self.rs.items()},
+                "rookie_on": bool(config.ELO_ROOKIE)}
 
     @classmethod
-    def load(cls, d):
+    def load(cls, d: dict) -> "Elo":
+        """Стара модель без rookie / rookie_s — рівні START_ELO (так вона й рахувалась)."""
         e = cls()
         e.r.update(d["r"]); e.n.update(d["n"])
+        e.r.start = d.get("rookie", START_ELO)
+        e.rookie_on = bool(d.get("rookie_on", False))
+        rookie_s = d.get("rookie_s", {})
         for s, dd in d["rs"].items():
             e.rs[s].update(dd)
+            e.rs[s].start = rookie_s.get(s, START_ELO)
         for s, dd in d["ns"].items():
             e.ns[s].update(dd)
         return e

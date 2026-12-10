@@ -113,7 +113,8 @@ class ApplyTests(unittest.TestCase):
             self.assertAlmostEqual(c2["C"].g["Young"][i], ref.g["Young"][i], places=12)
             self.assertAlmostEqual(c2["C"].off["Hard"]["Young"][i], ref.off["Hard"]["Young"][i], places=12)
         er = copy.deepcopy(self.ctx["elo"])
-        er.r["Kid A"] = er.rs["Hard"]["Kid A"] = J._elo_debut()
+        # рівень дебютанток пулу: START_ELO, якщо ELO_ROOKIE вимкнено
+        er.r["Kid A"], er.rs["Hard"]["Kid A"] = J._elo_debut(er.start()), J._elo_debut(er.start("Hard"))
         er.update("Young", "Kid A", "Hard")
         self.assertAlmostEqual(c2["elo"].r["Young"], er.r["Young"], places=9)
         self.assertAlmostEqual(c2["elo"].rs["Hard"]["Young"], er.rs["Hard"]["Young"], places=9)
@@ -126,6 +127,32 @@ class ApplyTests(unittest.TestCase):
         win_vet = J.apply(self.ctx, "Young", "Pro 0", "Hard", D0, juniors(jm("Young", "Vet", D0 - 10)))[0]
         self.assertGreater(win_vet["C"].g["Young"][0], win_kid["C"].g["Young"][0])   # перемога над дорослою важить більше
         self.assertGreater(win_vet["elo"].r["Young"], win_kid["elo"].r["Young"])
+
+    def test_unknown_junior_opponent_from_learned_rookie_level(self):
+        """Навчений рівень дебютанток Elo (config.ELO_ROOKIE): юніорка поза базою — від нього, а не від START_ELO;
+        нова в базі гравчиня теж стартує з нього. Контекст не змінюється (і читанням теж)."""
+        e = self.ctx["elo"]
+        e.r.start, e.rs["Hard"].start = 1400.0, 1450.0          # як після build з ELO_ROOKIE
+        self.assertEqual(J._elo_debut(1400.0) - 1400.0, J._elo_debut() - START_ELO)
+        before = snapshot(self.ctx)
+        m = jm("Young", "Kid A", D0 - 10, sets=((6, 2), (3, 6), (1, 0)))
+        n = jm("Newbie", "Kid B", D0 - 10)
+        with mock.patch.object(J, "JUNIOR_W", 1.0):
+            c2, _ = J.apply(self.ctx, "Young", "Vet", "Hard", D0, juniors(m))
+            c3, _ = J.apply(self.ctx, "Newbie", "Vet", "Hard", D0, juniors(n))
+        self.assertEqual(snapshot(self.ctx), before)
+        self.assertEqual((e.r.start, e.rs["Hard"].start), (1400.0, 1450.0))
+        self.assertNotIn("Kid A", e.r)
+        self.assertNotIn("Newbie", e.r)
+        er = copy.deepcopy(e)
+        er.r["Kid A"], er.rs["Hard"]["Kid A"] = J._elo_debut(1400.0), J._elo_debut(1450.0)
+        er.update("Young", "Kid A", "Hard")
+        self.assertAlmostEqual(c2["elo"].r["Young"], er.r["Young"], places=9)
+        self.assertAlmostEqual(c2["elo"].rs["Hard"]["Young"], er.rs["Hard"]["Young"], places=9)
+        er.r["Kid B"], er.rs["Hard"]["Kid B"] = J._elo_debut(1400.0), J._elo_debut(1450.0)
+        er.update("Newbie", "Kid B", "Hard")                     # Newbie немає в базі — з 1400 / 1450
+        self.assertAlmostEqual(c3["elo"].r["Newbie"], er.r["Newbie"], places=9)
+        self.assertAlmostEqual(c3["elo"].rs["Hard"]["Newbie"], er.rs["Hard"]["Newbie"], places=9)
 
     def test_filters_by_date_and_adult_count(self):
         jun = juniors(jm("Young", "Kid A", D0), jm("Young", "Kid B", D0 + 3), jm("Young", "Kid C", D0 - JUNIOR_MAX_AGE_DAYS - 1),

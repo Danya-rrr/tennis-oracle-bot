@@ -92,15 +92,15 @@ def _cow_elo(elo: Elo) -> Elo:
 
 
 # ---------- зважене оновлення ----------
-def _elo_debut() -> float:
+def _elo_debut(base: float = START_ELO) -> float:
     """Elo юніорської суперниці, якої немає в дорослій базі: аналог Core.mu0 + JUNIOR_OPP_SHIFT для PSR.
-    Elo, на відміну від PSR, рівня дебютанток не вчить: кожна нова гравчиня починає з START_ELO, тож START_ELO — її
-    «рівень дебютанток». Зсув JUNIOR_OPP_SHIFT задано в логіті частки геймів; у ймовірність перемоги його переводить
-    обернена запасна формула Totals.p_game (частка геймів = 0.5 + GSHARE_SLOPE·(p − 0.5)), у бали — шкала Elo.prob.
-    −0.15 дає ≈ −48 балів. На даних не перевірено."""
+    base — рівень дебютанток пулу Elo (Elo.start(): з нього стартує нова гравчиня бази). Без config.ELO_ROOKIE Elo його
+    не вчить і base = START_ELO; з ним — навчений рівень (загальний чи покриття). Зсув JUNIOR_OPP_SHIFT задано в логіті
+    частки геймів; у ймовірність перемоги його переводить обернена запасна формула Totals.p_game (частка геймів =
+    0.5 + GSHARE_SLOPE·(p − 0.5)), у бали — шкала Elo.prob. −0.15 дає ≈ −48 балів. На даних не перевірено."""
     p = 0.5 + (_sig(-JUNIOR_OPP_SHIFT) - 0.5) / GSHARE_SLOPE       # дебютантка бази проти юніорки
     p = min(max(p, 0.01), 0.99)
-    return START_ELO - 400.0 * math.log10(p / (1.0 - p))
+    return base - 400.0 * math.log10(p / (1.0 - p))
 
 
 def _psr_step(C: Core, C2: Core, p: str, opp: str, m: dict) -> None:
@@ -140,18 +140,17 @@ def _psr_step(C: Core, C2: Core, p: str, opp: str, m: dict) -> None:
 def _elo_step(elo: Elo, E2: Elo, p: str, opp: str, m: dict, n_p: float, ns_p: float) -> None:
     """Один юніорський матч в Elo гравчині p (загальний і на покритті): JUNIOR_W зміни, яку дав би Elo.update.
     n_p, ns_p — скільки матчів «зараховано» перед цим (дорослі + JUNIOR_W на кожен юніорський): від них залежить K.
-    Суперниця з дорослої бази — її поточний Elo з elo; інакше _elo_debut()."""
+    Суперниця з дорослої бази — її поточний Elo з elo; інакше _elo_debut(рівень дебютанток пулу)."""
     s = m["surface"]
     known = elo.n.get(opp, 0) > 0
-    deb = _elo_debut()
-    sc = Elo()
-    sc.r[p], sc.n[p] = E2.r.get(p, START_ELO), n_p
-    sc.r[opp], sc.n[opp] = (elo.r.get(opp, START_ELO), elo.n.get(opp, 0)) if known else (deb, 0)
+    sc = Elo()                                   # невідомі в базі — з рівня дебютанток пулу, без записів у elo
+    sc.r[p], sc.n[p] = E2.r[p], n_p
+    sc.r[opp], sc.n[opp] = (elo.r[opp], elo.n.get(opp, 0)) if known else (_elo_debut(elo.start()), 0)
     surf = s in SURFACES
     if surf:
-        sc.rs[s][p], sc.ns[s][p] = E2.rs[s].get(p, START_ELO), ns_p
-        ors, ons = elo.rs.get(s, {}), elo.ns.get(s, {})
-        sc.rs[s][opp], sc.ns[s][opp] = (ors.get(opp, START_ELO), ons.get(opp, 0)) if known else (deb, 0)
+        sc.rs[s][p], sc.ns[s][p] = E2.surf_rating(p, s), ns_p
+        sc.rs[s][opp], sc.ns[s][opp] = ((elo.surf_rating(opp, s), elo.ns.get(s, {}).get(opp, 0)) if known
+                                        else (_elo_debut(elo.start(s)), 0))
     r0 = sc.r[p]
     rs0 = sc.rs[s][p] if surf else None
     sc.update(m["w"], m["l"], s)

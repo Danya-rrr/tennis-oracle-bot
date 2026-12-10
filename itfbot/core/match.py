@@ -1,7 +1,7 @@
 """Core Engine: оцінка одного матчу, друк картки, зіставлення імен."""
 import datetime, json, math, re, sys
 
-from .. import calibration as _cal, model
+from .. import calibration as _cal, config as _config, model
 from ..config import (
     CAT_NAMES, CAT_W, CF_NAMES, CORE_HCP, CORE_LINES, CORE_MIN_EDGE, CORE_MIN_SCORE, CORE_MIN_SHARE, DAY_UA,
     DEFAULT_TAX, FAV_MIN_N, FULL_SHIFT, MAX_STAKE_PCT, ODDS_HI, ODDS_LO, PRIO_DAYS, PUSH_REFUND_FULL, STALE_DAYS, SURFACES, WIN_TAX_FROM,
@@ -55,9 +55,19 @@ def _prior_from(raw: dict) -> dict | None:
     return {key: _bins_from(b) for key, b in block["bins"].items()}
 
 
+def _elo_check(elo) -> None:
+    """Модель, зібрана з іншим значенням config.ELO_ROOKIE, мовчки не застосовується: NoPrior (auto перебудує сам,
+    решта команд попросить build). Стара модель без поля rookie_on — зібрана без навченого старту."""
+    built = bool(getattr(elo, "rookie_on", False))
+    if built != bool(_config.ELO_ROOKIE):
+        raise NoPrior("Elo в model.json зібрано " + ("з" if built else "без") + " навченого старту новачка, а перемикач "
+                      "ELO_ROOKIE " + ("вимкнено" if built else "увімкнено") + ".")
+
+
 def _ctx_from(raw, dq_raw, elo, tot, pt):
     if not raw or raw.get("names") != CF_NAMES:
         raise NoCore()
+    _elo_check(elo)
     bins = _bins_from(raw["bins"])
     C = Core.load(raw["state"])
     from ..dataquality import Live
