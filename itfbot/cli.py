@@ -34,6 +34,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
 
 ПЕРЕВІРКИ:
   backtest-core - перевірка гіпотези на історії: навчання / підбір порогів / незалежний тест
+  backtest-tails - Elo проти Glicko-2 на хвостах «сильна — маловідома», перекалібровка, LCB, ризик зняття
   backtest, backtest-totals, simulate, tune - walk-forward перевірки Elo і тоталів
   preflight     - готовність без мережі: ключі (лише наявність), база, модель, журнали, список неперевіреного
   odds-test, tg-test - перевірити ключ OddsPapi / Telegram
@@ -71,6 +72,7 @@ from .model import build
 from .players import alias_cmd
 from .preflight import preflight_cmd
 from .research import FRESH_DAYS, research_add_cmd, research_cmd
+from .tails import backtest_tails_cmd
 from .util import start_from
 
 
@@ -326,6 +328,15 @@ def _add_checks(sub):
     p.add_argument("--eval-from", type=int, dest="eval_from", help="початок незалежного тесту, YYYYMMDD")
     _threshold_args(p)
     p.add_argument("--tax", type=float, default=DEFAULT_TAX)
+    p = _command(sub, "backtest-tails", backtest_tails_cmd,
+                 help="P(перемога фаворитки) на хвостах: Elo і Glicko-2, перекалібровка, досвід, LCB, ризик зняття (лише замір)")
+    p.add_argument("--fit-from", type=int, default=20220101, dest="fit_from", help="початок відрізка підбору, YYYYMMDD")
+    p.add_argument("--eval-from", type=int, default=20250101, dest="eval_from", help="початок перевірки, YYYYMMDD")
+    p.add_argument("--tail-p", type=float, default=0.70, dest="tail_p", help="хвіст: P фаворитки не нижче")
+    p.add_argument("--tail-n", type=int, default=10, dest="tail_n", help="хвіст: у слабшої менше стількох матчів")
+    p.add_argument("--z", type=float, default=1.0, help="нижня межа розриву: μ − z·σ")
+    p.add_argument("--keep-seen", action="store_true", dest="keep_seen",
+                   help="не прибирати з перевірки пари з predictions.csv і core_log.csv")
     for name, fn in (("backtest", backtest), ("backtest-totals", backtest_totals)):
         p = _command(sub, name, lambda a, fn=fn: fn(a.test_fraction), help="walk-forward перевірка на історії")
         p.add_argument("--test-fraction", type=float, default=0.2)
