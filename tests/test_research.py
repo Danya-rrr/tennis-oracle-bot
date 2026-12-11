@@ -495,14 +495,43 @@ class ResearchAdd(ResearchBase):
         self.assertEqual(sorted((r["winner_name"], r["loser_name"], r["score"]) for r in self.manual_rows()),
                          [("Fani Roussou", FAV_A, "6-3 6-4"), ("Fani Roussou", FAV_B, "6-2 6-2")])
 
-    def test_abbreviation_that_build_would_not_merge_is_not_an_alias(self):
-        """Одне правило з build: «Anna Filipa Roussou» теж підходить до «Roussou F.» (ініціал від будь-якого слова), тож
-        build запис не зіллє — і research-add не вважає матч під ним матчем «Fani Roussou»."""
-        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1"),
-                         (ago(400), "Anna Filipa Roussou", FAV_B, "6-1 6-1")])
-        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")])
-        self.assertNotIn("під іншим записом", out)
-        self.assertEqual([r["winner_name"] for r in self.manual_rows()], ["Fani Roussou"])
+    def test_same_match_under_abbreviation_with_other_full_namesakes_is_not_doubled(self):
+        """«Чи матч уже є в базі» — не «чи зіллє build записи»: «Anna Filipa Roussou» чи «Fiona Roussou» теж підходять
+        до «Roussou F.», і build запис не зіллє, але та сама переможниця й той самий рахунок у тижневому вікні — той
+        самий матч: рядок не пишеться (інакше в FAV_A дві поразки, а копію _fs_ build не відсіє)."""
+        for other in ("Anna Filipa Roussou", "Fiona Roussou"):
+            for f in self.manual_files():
+                os.remove(f)
+            self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1"), (ago(400), other, FAV_B, "6-1 6-1")])
+            out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")])
+            self.assertIn("рядок 2 пропущено: матч уже є в базі під іншим записом гравчині", out, other)
+            self.assertEqual(self.manual_rows(), [], other)
+
+    def test_retired_and_match_tiebreak_under_abbreviated_record(self):
+        """_score_sig: RET збігається з RET (сети недограного матчу в базі обнулено), але не з дограним матчем;
+        матч-тай-брейк «10-7» і «[10-7]» — той самий сет (1, 0)."""
+        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-2 2-0 RET"), (ago(30), "Roussou F.", FAV_B, "6-3 4-6 10-7")])
+        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-2 1-0 ret."),
+                          row(winner="Fani Roussou", loser=FAV_B, new="winner", date=ago(35), score="6-3 4-6 [10-7]")])
+        self.assertEqual(out.count("під іншим записом гравчині"), 2, out)
+        self.assertEqual(self.manual_rows(), [])
+        for f in glob.glob(self.path("data", ".fs_seen")):
+            os.remove(f)
+        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-2 6-0")])
+        self.assertNotIn("під іншим записом", out)                         # дограний матч проти RET — інший
+        self.assertEqual(len(self.manual_rows()), 1)
+
+    def test_refused_link_is_not_an_alias(self):
+        """Рішення same для скороченого запису, якому підходить ще одна повна тезка, не діє і для відсіву дублів
+        (link_refusal, як у resolve). «Volkowa D.» — інше написання, тож за самим скороченням (short_of) аліасом
+        «Darya Volkova» він не буває: лише через рішення власника."""
+        self.links_cleanup()
+        L.append_link("Volkowa D.", "Darya Volkova", L.SAME)
+        alone = known("Volkowa D.", "Darya Volkova")
+        self.assertEqual(research._aliases("Darya Volkova", alone), {"darya volkova", "volkowa d"})
+        rival = known("Volkowa D.", "Darya Volkova", "Diana Volkowa")
+        self.assertTrue(nm.link_refusal("Volkowa D.", "Darya Volkova", rival))
+        self.assertEqual(research._aliases("Darya Volkova", rival), {"darya volkova"})
 
     def test_link_for_abbreviation_that_fits_two_full_names_is_not_applied(self):
         """Рішення same для скороченого «Ivanova M.» не діє, якщо скороченню підходить ще одна повна тезка (як у build,
@@ -706,15 +735,21 @@ class ResearchAddJunior(ResearchBase):
         self.assertEqual(self.junior_files(), [])
 
     def test_player_known_only_by_abbreviated_record(self):
-        """Гравчиня сторінки ITF, яка в базі лише «Roussou F.» (build зіллє запис з «Fani Roussou»): юніорський рядок —
-        під цим записом. Скороченню підходить ще одна повна тезка — запис не її: як і раніше, жодної гравчині з бази."""
+        """Гравчиня з дорослих рядків (research_add.csv), яка в базі лише «Roussou F.» (build зіллє запис з «Fani
+        Roussou»): юніорський рядок — під цим записом. Ім'я не з дорослих рядків до скороченого запису не прив'язується:
+        юніорська суперниця «Fiona Roussou» не йде в історію дорослої «Roussou F.», а «Fani Roussou» проти юніорки —
+        як і раніше, жодної гравчині з бази."""
         self.write_data([(ago(300), "Roussou F.", FAV_A, "6-1 6-1")])
+        self.refused([row(winner="Fani Roussou", loser=KID)], "жодної гравчині з бази")
+        code, out, err = self.add([row(winner=FAV_B, loser="Fiona Roussou", date=ago(50))])
+        self.assertEqual(code, 0, err)
+        self.assertIn("«Fiona Roussou» — немає в базі, юніорська суперниця", out)
+        self.write_adult([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")])
         code, out, err = self.add([row(winner="Fani Roussou", loser=KID)])
         self.assertEqual(code, 0, err)
         self.assertIn("«Fani Roussou» -> Roussou F. (база)", out)
-        self.assertEqual([(r["winner_name"], r["loser_name"]) for r in self.junior_rows()], [("Roussou F.", KID)])
-        self.write_data([(ago(300), "Roussou F.", FAV_A, "6-1 6-1"), (ago(200), "Fiona Roussou", FAV_B, "6-1 6-1")])
-        self.refused([row(winner="Fani Roussou", loser="Kid Other", date=ago(40))], "жодної гравчині з бази")
+        self.assertEqual([(r["winner_name"], r["loser_name"]) for r in self.junior_rows()],
+                         [(FAV_B, "Fiona Roussou"), ("Roussou F.", KID)])
 
     def write_adult(self, rows):
         with open(self.path("research_add.csv"), "w", newline="", encoding="utf-8") as f:
@@ -745,10 +780,23 @@ class ResearchAddJunior(ResearchBase):
         self.write_adult([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")])
         code, out, err = self.add([row(winner="Fani Roussou", loser=KID, date=ago(400))])
         self.assertEqual(code, 0, err)
-        self.assertIn("рядок 2 пропущено: «Fani Roussou» ще немає в базі", out)
+        self.assertIn("рядок 2 пропущено: «Fani Roussou» ще немає в базі: внеси її дорослі рядки", out)
+        self.assertIn("Нових юніорських матчів немає: 1 рядків чекають гравчиню в базі", out)
+        self.assertNotIn("усе вже записано", out)
         self.assertNotIn("Зіставлено: «Fani Roussou»", out)
         self.assertEqual(self.junior_rows(), [])
         self.refused([row(winner="Kid One", loser=KID)], "жодної гравчині з бази")     # не з research_add.csv — помилка
+        os.remove(self.path("research_add.csv"))                       # forecast --add: дорослі рядки з іншого файлу
+        self.refused([row(winner="Fani Roussou", loser=KID, date=ago(400))], "жодної гравчині з бази")
+        other = self.path("my_add.csv")
+        self.addCleanup(lambda: os.path.exists(other) and os.remove(other))
+        os.rename(self.add_file([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")]), other)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            got = research.research_add_cmd(argparse.Namespace(
+                file=self.add_file([row(winner="Fani Roussou", loser=KID, date=ago(400))]), junior=True,
+                adult_file=other))
+        self.assertEqual(got, 0)
+        self.assertIn("«Fani Roussou» ще немає в базі", out.getvalue())
 
     def test_junior_template(self):
         self.assertTrue(research.ensure_junior_template())

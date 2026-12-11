@@ -668,7 +668,7 @@ def _place_junior(out: Checked, r: dict, base: _nm.Names, coming: set[str]) -> N
     known = []
     for col in ("winner", "loser"):
         try:
-            known.append(_rs._resolve_junior(r[col], base)[1] or _nm.fold(r[col]) in coming)
+            known.append(_rs._resolve_junior(r[col], base, coming)[1] or _nm.fold(r[col]) in coming)
         except ValueError as e:
             out.bad.append(("junior", r, f"research-add не прийме «{r[col]}»: {e}"))
             return

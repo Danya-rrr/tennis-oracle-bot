@@ -17,7 +17,7 @@ from .core.match import (_core_ctx_or_exit, _core_index, _db_gaps, _is_sel, core
                          translit_hint)
 from .core.scoring import _ftxt
 from .core.state import _dstr, _me
-from .data import load_matches, parse_score, parse_sets
+from .data import abbrev_fits_name, load_matches, parse_score, parse_sets
 from .dataquality import NOT_COLLECTED, QUAL_ROUNDS, SOURCE_GAP, _prev_ym
 from .integrations import apify
 from .integrations.flashscore import FS_HEADER, ITF_NAME, WTA_CODES, _fs_cands, _fs_parse_name, import_flashscore_cmd
@@ -760,12 +760,13 @@ def _norm_level(text: str, tournament: str) -> str:
                      "чи рівень ITF (W15, 15)")
 
 
-def _resolve_junior(name: str, base: _nm.Names) -> tuple[str, bool]:
+def _resolve_junior(name: str, base: _nm.Names, coming: set[str] = frozenset()) -> tuple[str, bool]:
     """Ім'я з юніорського файлу -> (ім'я, чи є в базі). Однозначно знайдена в базі — написання бази; немає в базі або
     лише схожий запис — як уписано (юніорська суперниця). Тезки, одне слово, пара — ValueError, як у _nm.resolve.
-    Рішення власника same (name_links.csv) — ім'я бази. Повне ім'я, під яким у базі лише скорочений запис, що його
-    build зіллє з цим ім'ям ('Fani Roussou' / 'Roussou F.', _short_record), — цей запис: її дорослі рядки research-add
-    міг пропустити як дублі під ним (_skip_aliased), і юніорські інакше лишились би без гравчині з бази."""
+    Рішення власника same (name_links.csv) — ім'я бази. coming — згорнуті імена дорослих рядків (research_add.csv чи
+    цього запуску research-itf): таке повне ім'я, під яким у базі лише скорочений запис, що його build зіллє з ним
+    ('Fani Roussou' / 'Roussou F.', _short_record), — цей запис: її дорослі рядки research-add міг пропустити як дублі
+    під ним (_skip_aliased). Решта імен (юніорська суперниця 'Fiona Roussou') до скороченого запису не прив'язується."""
     _nm._shape(name)
     linked = _nm.linked(name, base)
     if linked:
@@ -780,7 +781,7 @@ def _resolve_junior(name: str, base: _nm.Names) -> tuple[str, bool]:
         raise ValueError(f"«{name}»: неоднозначно, у базі {_nm.listing(base, found)}. Напиши повне ім'я, як у базі")
     if found:
         return next(iter(found)), True
-    short = _short_record(name, base) if not ini else None
+    short = _short_record(name, base) if not ini and _nm.fold(name) in coming else None
     return (short, True) if short else (name, False)
 
 
@@ -802,6 +803,7 @@ class _Row:
     known: dict[str, bool] = field(default_factory=dict)   # --junior: колонка -> чи є гравчиня в базі
     level_err: str = ""                           # помилка level: не блокує, якщо матч уже є в базі (див. _check_file)
     skip: str = ""                                # чому рядок пропускається без запису
+    wait: bool = False                            # --junior: гравчиня ще не в базі, рядок допишеться пізніше
 
 
 def _values(row: dict) -> dict[str, str]:
@@ -837,9 +839,9 @@ def _declare(base: _nm.Names, rows: list[tuple[int, dict]], marked: set[str]) ->
 
 
 def _check_extra(v: dict[str, str], out: _Row, junior: bool, coming: set[str] = frozenset()) -> list[str]:
-    """Колонка new; для --junior — ще й умова «хоча б одна гравчиня з бази». coming — згорнуті імена з
-    research_add.csv (_adult_file_names): гравчиня, чиїх дорослих рядків ще немає в базі (research-add пропустив їх як
-    дублі чи відсіяв), — рядок пропускається з поясненням і лишається у файлі, а не зупиняє запуск (forecast)."""
+    """Колонка new; для --junior — ще й умова «хоча б одна гравчиня з бази». coming — згорнуті імена з файлу дорослих
+    рядків (_adult_file_names): гравчиня, якої ще немає в базі, — рядок пропускається з поясненням і лишається у
+    файлі, а не зупиняє запуск (forecast)."""
     if not junior:
         return [] if v["new"].lower() in NEW_SIDES else [f"new «{v['new']}»: очікується winner, loser, both або порожньо"]
     errors = []
@@ -849,8 +851,9 @@ def _check_extra(v: dict[str, str], out: _Row, junior: bool, coming: set[str] = 
     if len(out.known) == 2 and not any(out.known.values()):
         wait = [out.typed[c] for c in ("winner", "loser") if _nm.fold(out.typed[c]) in coming]
         if wait and not errors:
-            out.skip = (f"«{wait[0]}» ще немає в базі: її рядки з {os.path.basename(ADD_TEMPLATE)} не внесено (дублі "
-                        "під іншим записом чи відсів). Рядок лишається у файлі й допишеться, коли вона буде в базі")
+            out.wait = True
+            out.skip = (f"«{wait[0]}» ще немає в базі: внеси її дорослі рядки (research-add), потім повтори "
+                        "research-add --junior; рядок лишається у файлі")
         else:
             errors.append("жодної гравчині з бази: юніорські матчі потрібні лише для гравчинь бази")
     return errors
@@ -891,7 +894,7 @@ def _check_row(line: int, row: dict, base: _nm.Names, marked: set[str], fresh: s
     def player(col):
         out.typed[col] = v[col]
         if junior:
-            out.names[col], out.known[col] = _resolve_junior(v[col], base)
+            out.names[col], out.known[col] = _resolve_junior(v[col], base, coming)
         elif _nm.fold(v[col]) in marked:
             out.names[col] = _nm.resolve_declared(v[col], base)
             if _nm.fold(out.names[col]) in fresh:
@@ -1004,7 +1007,9 @@ _Seen = tuple[int, str, object]          # (день ordinal, згорнута �
 
 def _score_sig(sets: list | None, status: str) -> object:
     """Рахунок для порівняння матчу рядка й бази: сети з боку переможниці (матч-тай-брейк — (1, 0), як data.parse_sets),
-    'RET' (сети недограного матчу не порівнюються: у базі їх обнулено) або 'W/O'."""
+    'RET' (сети недограного матчу не порівнюються: у базі їх обнулено) або 'W/O'. W/O буває лише в рядку: load_matches
+    віддає W/O бази в wo_out, тож у _pair_days їх немає, і W/O рядка під іншим записом ні з чим не збігається (без цієї
+    гілки він мав би None, як нерозібраний рахунок бази). W/O тієї самої пари відсіває _drop_repeats."""
     if status in ("retired", "walkover"):
         return "RET" if status == "retired" else "W/O"
     return tuple(sets) if sets else None
@@ -1033,7 +1038,7 @@ def _base_twin(r: _Row, in_base: dict[frozenset, list[_Seen]], base: _nm.Names |
     """Пара бази (згорнута), під якою цей матч уже є, у вікні −16…+10 днів від дати рядка, або None. base=None — лише
     та сама пара; інакше й записи _aliases обох сторін. exact=False — сама пара не рахується (її відсіває імпорт).
     Під іншим записом — лише з тією самою переможницею й тим самим рахунком: реванш тієї ж пари через тиждень (інший
-    турнір у вікні) — інший матч, і рядок не губиться."""
+    турнір у вікні) — інший матч, і рядок не губиться. Нерозібраний рахунок (None) під іншим записом не збігається."""
     if len(r.names) < 2 or "date" not in r.item:
         return None
     day = datetime.date.fromisoformat(r.item["date"]).toordinal()
@@ -1046,24 +1051,26 @@ def _base_twin(r: _Row, in_base: dict[frozenset, list[_Seen]], base: _nm.Names |
             p = frozenset((w, l))
             if w == l or p == own and not exact:
                 continue
-            if any(-16 <= d - day <= 10 and (p == own or (bw, bs) == (w, sig)) for d, bw, bs in in_base.get(p, ())):
+            if any(-16 <= d - day <= 10 and (p == own or sig is not None and (bw, bs) == (w, sig))
+                   for d, bw, bs in in_base.get(p, ())):
                 return p
     return None
 
 
 def _aliases(name: str, base: _nm.Names) -> set[str]:
-    """Записи бази (згорнуті), під якими може стояти ця гравчиня: саме ім'я; «Прізвище І.», який build зіллє з повним
-    name (research_names.build_merges — те саме правило, що в research-itf і build); імена, пов'язані з нею рішенням
-    власника same (name_links.csv)."""
+    """Записи бази (згорнуті), під якими може стояти ця гравчиня: саме ім'я; «Прізвище І.», що підходить до повного
+    name (research_names.short_of або правило build data.abbrev_fits_name); імена, пов'язані з нею рішенням власника
+    same (name_links.csv), крім рішень, які не діють (research_names.link_refusal). Тут питання «чи цей матч уже є в
+    базі», а не «чи зіллє build записи»: інші повні тезки скорочення не заважають (build_merges — для declared і
+    юніорських рядків), бо збіг ще й переможниці й рахунку в тижневому вікні (_base_twin) — сильний доказ."""
     out = {_nm.fold(name)}
     words, own = _nm.parse(name, dotted_lead=True)
     if not own:
         for other in _nm._sharing(base, words[1:]):           # скорочення — від прізвища, не від імені
-            if base.parsed[other][1] and _nm.build_merges(other, name, base):
+            if base.parsed[other][1] and (_nm.short_of(other, name) or abbrev_fits_name(other, name)):
                 out.add(_nm.fold(other))
-    links = _nm.links_of(base)
-    for _i, a, b, dec in links.pairs.values():
-        if dec == _nl.SAME and _nm.fold(name) in (_nm.fold(a), _nm.fold(b)):
+    for _i, a, b, dec in _nm.links_of(base).pairs.values():
+        if dec == _nl.SAME and _nm.fold(name) in (_nm.fold(a), _nm.fold(b)) and not _nm.link_refusal(a, b, base):
             out |= {_nm.fold(a), _nm.fold(b)}
     return out
 
@@ -1084,13 +1091,14 @@ def _skip_aliased(checked: list[_Row], base: _nm.Names, in_base: dict[frozenset,
 
 
 def _check_file(rows: list[tuple[int, dict]], walkovers: list[tuple], junior: bool = False,
-                spelled: dict[str, str] | None = None) -> tuple[list[_Row], list[str]]:
-    """junior: імена без позначок new; spelled — написання суперниць з уже записаних data/junior (див. _finish_junior)."""
+                spelled: dict[str, str] | None = None, adult: str | None = None) -> tuple[list[_Row], list[str]]:
+    """junior: імена без позначок new; spelled — написання суперниць з уже записаних data/junior (див. _finish_junior);
+    adult — файл дорослих рядків для _adult_file_names (None — research_add.csv)."""
     matches = load_matches(wo_out=walkovers)
     base = _base_names(matches, walkovers)
     marked = set() if junior else _declared(rows)
     fresh = set() if junior else _declare(base, rows, marked)
-    coming = _adult_file_names() if junior else set()
+    coming = _adult_file_names(adult) if junior else set()
     in_base = None
     checked, errors = [], []
     for ln, row in rows:
@@ -1117,11 +1125,12 @@ def _check_file(rows: list[tuple[int, dict]], walkovers: list[tuple], junior: bo
 
 
 # ---------- юніорські матчі (research-add --junior) ----------
-def _adult_file_names() -> set[str]:
-    """Згорнуті імена з research_add.csv: forecast вносить його раніше за юніорський файл. Немає чи не читається —
-    порожньо (помилку файлу покаже його власний research-add)."""
+def _adult_file_names(path: str | None = None) -> set[str]:
+    """Згорнуті імена з файлу дорослих рядків (None — research_add.csv; forecast --add — його файл): forecast вносить
+    його раніше за юніорський. Немає чи не читається — порожньо (помилку файлу покаже його власний research-add)."""
+    path = path or ADD_TEMPLATE
     try:
-        rows = _read_add_file(ADD_TEMPLATE) if os.path.exists(ADD_TEMPLATE) else []
+        rows = _read_add_file(path) if os.path.exists(path) else []
     except SystemExit:
         return set()
     return {_nm.fold(_values(r)[c]) for _ln, r in rows for c in ("winner", "loser")} - {""}
@@ -1215,17 +1224,20 @@ def _write_junior(items: list[dict]) -> str:
         n += 1
 
 
-def _add_junior(path: str, rows: list[tuple[int, dict]]) -> int:
-    """research-add --junior: перевірка всього файлу, відсів повторів проти data/junior, запис. -> записано матчів."""
+def _add_junior(path: str, rows: list[tuple[int, dict]], adult: str | None = None) -> int:
+    """research-add --junior: перевірка всього файлу, відсів повторів проти data/junior, запис. -> записано матчів.
+    adult — файл дорослих рядків, з якого гравчині «ще прийдуть» у базу (_adult_file_names)."""
     old, spelled = _junior_seen()
-    checked, errors = _check_file(rows, [], junior=True, spelled=spelled)
+    checked, errors = _check_file(rows, [], junior=True, spelled=spelled, adult=adult)
     if errors:
         sys.exit(f"{os.path.basename(path)}: помилки, нічого не записано:\n  " + "\n  ".join(errors))
     items, notes = _drop_repeats(checked, [], old)
     for note in _junior_notes(checked) + notes:
         print(note)
     if not items:
-        print("Нових юніорських матчів немає: усе вже записано.")
+        waiting = sum(r.wait for r in checked)
+        print(f"Нових юніорських матчів немає: {waiting} рядків чекають гравчиню в базі (див. вище)." if waiting
+              else "Нових юніорських матчів немає: усе вже записано.")
         return 0
     fn = _write_junior(items)
     print(f"Записано юніорських матчів: {len(items)} -> {fn}")
@@ -1241,7 +1253,7 @@ def research_add_cmd(a: argparse.Namespace) -> int:
         print(f"У {os.path.basename(a.file)} немає рядків з матчами: додавати нічого.")
         return 0
     if getattr(a, "junior", False):
-        return _add_junior(a.file, rows)
+        return _add_junior(a.file, rows, getattr(a, "adult_file", None))
     walkovers: list[tuple] = []
     checked, errors = _check_file(rows, walkovers)
     if errors:
