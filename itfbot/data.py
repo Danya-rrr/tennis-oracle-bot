@@ -373,16 +373,23 @@ def _apply_renames(matches: list[dict], wo: list | None, ren: dict) -> None:
 _LINKS_WARNED: set[str] = set()
 
 
+def owner_links() -> name_links.Links:
+    """Рішення власника з name_links.csv для щоденних команд (build, research-add, research-itf, names-check, добір):
+    зіпсований файл (не UTF-8 після Excel, відкритий, битий CSV) -> порожні рішення з Links.error і одне попередження
+    на процес (у stdout, як решта виводу build), а не зупинка."""
+    lk = name_links.load_links_safe()
+    if lk.error:
+        msg = f"⚠ {redact(lk.error)}"
+        if msg not in _LINKS_WARNED:
+            _LINKS_WARNED.add(msg)
+            print(msg)
+    return lk
+
+
 def _links_or_none() -> name_links.Links | None:
     """Рішення власника з name_links.csv; зіпсований файл -> попередження (одне на процес) і None: build не падає."""
-    lk = name_links.load_links_safe()
-    if not lk.error:
-        return lk
-    msg = f"⚠ {redact(lk.error)}"
-    if msg not in _LINKS_WARNED:
-        _LINKS_WARNED.add(msg)
-        print(msg)
-    return None
+    lk = owner_links()
+    return None if lk.error else lk
 
 
 def _abbrev_parts(name: str) -> tuple[list[str], list[str]] | None:
@@ -399,11 +406,16 @@ def _full_index(names: Iterable[str]) -> dict[str, list[tuple[str, list[str]]]]:
     """Слово -> [(повне ім'я бази, його слова)]: для _abbrev_others без проходу по всій базі на кожне рішення."""
     idx: dict[str, list[tuple[str, list[str]]]] = defaultdict(list)
     for n in names:
-        if "." not in n:
-            w = _name_parts(n)
-            for t in set(w):
-                idx[t].append((n, w))
+        _index_full(idx, n)
     return idx
+
+
+def _index_full(idx: dict[str, list[tuple[str, list[str]]]], name: str) -> None:
+    """Додає ім'я в індекс _full_index (скорочене, з крапкою, — ні): для research_names, що доповнює індекс."""
+    if "." not in name:
+        w = _name_parts(name)
+        for t in set(w):
+            idx[t].append((name, w))
 
 
 def _abbrev_others(x: str, same: set[str], idx: dict[str, list[tuple[str, list[str]]]]) -> list[str]:

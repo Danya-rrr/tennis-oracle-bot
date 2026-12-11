@@ -1,6 +1,6 @@
 """research-itf: текст сторінки гравчині з сайту ITF -> рядки research_add.csv. Фікстура — у форматі зразка власника
 (08.12.2026), імена вигадані. Мережі немає: команда сайт не відкриває."""
-import argparse, codecs, csv, datetime, glob, io, os, random, unittest
+import argparse, codecs, contextlib, csv, datetime, glob, io, os, random, unittest
 
 from helpers import FAV_A, ModelCase, TmpCase, run_cli
 from itfbot import itf_page as ip
@@ -308,7 +308,9 @@ def convert(text, base=None, today=TODAY):
     return ip.convert(pages, base or nm.index({FAV_A: 50}), today)
 
 
-class Names(unittest.TestCase):
+class Names(TmpCase):
+    """TmpCase: name_links.csv з кореня проєкту не читається (індекс без links читає його з config.NAME_LINKS_FILE)."""
+
     def test_glued_names(self):
         cases = {
             "MirianaTona": "Miriana Tona",
@@ -474,7 +476,7 @@ class Score(unittest.TestCase):
             self.assertEqual(parse_score(got, mtb=True), (total, len(sets)), got)
 
 
-class Pages(unittest.TestCase):
+class Pages(TmpCase):
     def test_rows_reasons_and_dedup_between_pages(self):
         res = convert(PAGE_A + PAGE_B)
         self.assertEqual(as_tuples(res.rows["adult"]), EXPECTED)
@@ -591,6 +593,59 @@ class OwnerNames(TmpCase):
             self.assertEqual(chk.asks["Fani Roussou"], [(want, kind, base.count[want])], other)
             self.assertEqual(len(chk.held["Fani Roussou"]), 3)
             self.assertIn('name-link "Fani Roussou" "' + want + '"', "\n".join(ip.ask_lines(chk)))
+
+    def test_abbreviated_record_candidate_offers_only_new_player(self):
+        """Вид S: у базі лише «Roussou F.», якому підходить ще одна повна тезка. same на скорочення змішав би історію
+        двох людей — пропонується лише --other (повне ім'я з new) з поясненням."""
+        base = nm.index({FAV_A: 50, "Roussou F.": 1, "Fiona Roussou": 4})
+        _res, chk = checked(ROUSSOU, base)
+        line, = ip.ask_lines(chk, base)
+        self.assertIn('name-link "Fani Roussou" "Roussou F." --other', line)
+        self.assertNotIn('name-link "Fani Roussou" "Roussou F.";', line)
+        self.assertNotIn("Та сама:", line)
+        self.assertIn("Fiona Roussou (матчів: 4)", line)
+        self.assertIn("лише якщо він однозначний", line)
+        self.assertNotIn("Та сама:", "\n".join(ip.ask_lines(chk)))                    # і без base
+        # суперниця, чий однозначний скорочений запис build зіллє: same не змішує людей — звичайне питання
+        opp = page(FAV_A, block("W15 Kyiv", "04 May to 10 May 2026",
+                                [("1st Round", "W", "KaterynaDiatlova", "6-1 6-1")]))
+        one = nm.index({FAV_A: 50, "Diatlova K.": 7})
+        _res, chk = checked(opp, one)
+        self.assertEqual(chk.asks, {"Kateryna Diatlova": [("Diatlova K.", "S", 7)]})
+        line, = ip.ask_lines(chk, one)
+        self.assertIn("Та сама:", line)
+        self.assertIn('name-link "Kateryna Diatlova" "Diatlova K.";', line)
+        L.append_link("Fani Roussou", "Roussou F.", L.OTHER)
+        _res, chk = checked(ROUSSOU, nm.index(dict(base.count)))
+        self.assertEqual(chk.asks, {})
+        self.assertEqual({r["new"] for r in chk.rows["adult"] if "Fani Roussou" in (r["winner"], r["loser"])},
+                         {"winner", "loser"})
+
+    def test_declared_only_if_build_merges_the_abbreviation(self):
+        """Одне правило з build: «Anna Filipa Roussou» теж підходить до «Roussou F.» (ініціал від будь-якого слова,
+        data.abbrev_fits_name), тож build запис не зіллє — research-itf не оголошує «Fani Roussou» сама, а питає."""
+        from itfbot.data import abbrev_fits_name
+        self.assertTrue(abbrev_fits_name("Roussou F.", "Anna Filipa Roussou"))
+        base = nm.index({FAV_A: 50, "Roussou F.": 1, "Anna Filipa Roussou": 7})
+        self.assertEqual(ip.abbrev_only("Fani Roussou", base), [])
+        res, chk = checked(ROUSSOU, base)
+        self.assertEqual(res.declared, set())
+        self.assertEqual(chk.asks["Fani Roussou"], [("Roussou F.", "S", 1)])
+        self.assertIn("Anna Filipa Roussou", ip.ask_lines(chk, base)[0])
+        self.assertEqual(ip.abbrev_only("Fani Roussou", nm.index({FAV_A: 50, "Roussou F.": 1})), ["Roussou F."])
+
+    def test_broken_name_links_file_is_a_warning(self):
+        """name_links.csv у cp1250 (Excel): research-itf розбирає сторінки без рішень, попередження одне."""
+        from unittest import mock
+        from itfbot import data
+        with open(self.path("name_links.csv"), "wb") as f:
+            f.write("name,base_name,decision,date\nŠárka Nováková,Sarka Novakova,same,2026-12-11\n".encode("cp1250"))
+        text = page(FAV_A, block("W15 Kyiv", "04 May to 10 May 2026", [
+            ("2nd Round", "W", "ValeriiaIushchenko", "6-3 6-3"), ("1st Round", "W", "IrisPalmer", "6-1 6-1")]))
+        with mock.patch.object(data, "_LINKS_WARNED", set()), contextlib.redirect_stdout(io.StringIO()) as out:
+            _res, chk = checked(text, nm.index({FAV_A: 50, "Valeriya Yushchenko": 284}))
+        self.assertEqual(out.getvalue().count("name_links.csv не прочитано"), 1)
+        self.assertEqual(chk.asks, {"Valeriia Iushchenko": [("Valeriya Yushchenko", "A", 284)]})
 
     def test_translit_opponent_waits_then_same_or_other(self):
         text = page(FAV_A, block("W15 Kyiv", "04 May to 10 May 2026", [

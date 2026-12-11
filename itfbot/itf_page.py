@@ -19,7 +19,7 @@ from . import research as _rs
 from . import research_names as _nm
 from .config import ROUND_ORDER
 from .core.state import _me
-from .data import abbrev_fits_name, load_matches
+from .data import load_matches
 from .util import _surf_norm, atomic_write
 
 _WRAP = re.compile(r"^</?pasted_content\b[^>]*>$", re.I)
@@ -394,8 +394,8 @@ def resolve_player(name: str, base: _nm.Names) -> tuple[str, str]:
 
 def abbrev_only(name: str, base: _nm.Names) -> list[str]:
     """Повне ім'я, під яким у базі є лише скорочені записи ('Fani Roussou' / 'Roussou F.'): -> ці записи, якщо кожен
-    підходить до name (same_name і правило build data.abbrev_fits_name) і більше ні до кого з повних імен бази, а інших
-    схожих записів (повних імен, транслітерацій) без рішення власника немає. Інакше []."""
+    build зіллє з name (research_names.build_merges: data.abbrev_fits_name і більше ні до кого з повних імен бази за
+    правилом build), а інших схожих записів (повних імен, транслітерацій) без рішення власника немає. Інакше []."""
     try:
         found, sim = _nm.similar(name, base)
     except ValueError:
@@ -405,11 +405,8 @@ def abbrev_only(name: str, base: _nm.Names) -> list[str]:
     target, left = _nm.decide(name, sim, _nm.links_of(base))
     if target or left.translit or not left.near:
         return []
-    for short in left.near:
-        words, own = base.parsed[short]
-        if not own or not _short_of(short, name) or not abbrev_fits_name(short, name) \
-                or _nm._for_short(base, words, own)[0] - {short}:
-            return []
+    if not all(base.parsed[short][1] and _nm.build_merges(short, name, base) for short in left.near):
+        return []
     return sorted(left.near)
 
 
@@ -671,7 +668,7 @@ def _place_junior(out: Checked, r: dict, base: _nm.Names, coming: set[str]) -> N
     known = []
     for col in ("winner", "loser"):
         try:
-            known.append(_rs._resolve_junior(r[col], base)[1] or _nm.fold(r[col]) in coming)
+            known.append(_rs._resolve_junior(r[col], base, coming)[1] or _nm.fold(r[col]) in coming)
         except ValueError as e:
             out.bad.append(("junior", r, f"research-add не прийме «{r[col]}»: {e}"))
             return
@@ -687,16 +684,36 @@ def _place_junior(out: Checked, r: dict, base: _nm.Names, coming: set[str]) -> N
     out.bad.append(("junior", r, "жодної гравчині з бази — research-add --junior відкине рядок"))
 
 
-def ask_lines(chk: Checked) -> list[str]:
-    """Розділ «Перевір, чи це та сама гравчиня»: рядок на ім'я з кандидатами й готовими командами name-link."""
+def ask_lines(chk: Checked, base: _nm.Names | None = None) -> list[str]:
+    """Розділ «Перевір, чи це та сама гравчиня»: рядок на ім'я з кандидатами й готовими командами name-link.
+    Кандидат виду S (у базі лише скорочений запис), якого build з цим ім'ям не зливає (research_names.build_merges;
+    без base — вважається, що не зливає), — без команди same: short_ask."""
     out = []
     for name in sorted(chk.asks):
         cands, n_rows = chk.asks[name], len(chk.held.get(name, ()))
+        first, kind = cands[0][0], cands[0][1]
+        if kind == "S" and (base is None or not _nm.build_merges(first, name, base)):
+            out.append(short_ask(name, n_rows, cands[0], base))
+            continue
         alts = "; ".join(f"«{n}» ({k} м., {ASK_KIND.get(t, t)})" for n, t, k in cands[:3])
-        first = cands[0][0]
         out.append(f"«{name}» (рядків: {n_rows}) — схоже на {alts}. Та сама: {_me()} name-link \"{name}\" \"{first}\"; "
                    f"інша: {_me()} name-link \"{name}\" \"{first}\" --other")
     return out
+
+
+def short_ask(name: str, n_rows: int, cand: tuple[str, str, int], base: _nm.Names | None) -> str:
+    """Питання про ім'я, під яким у базі лише скорочений запис ('Fani Roussou' / 'Roussou F.'), що його build не
+    зіллє: same на скорочення змішало б історію різних гравчинь, тож пропонується лише оголосити її новою (--other;
+    рядки підуть з позначкою new). Пояснення — хто ще підходить скороченню (якщо є base) або що запис не підходить."""
+    short, _kind, n = cand
+    rivals = _nm.abbrev_rivals(short, name, base) if base is not None else []
+    why = (f"йому підходить і {_nm.listing(base, rivals)}" if rivals and base is not None
+           else "build не зливає його з цим повним ім'ям (за правилом build запис до нього не підходить)"
+           if base is not None else "build може не злити його з цим повним ім'ям")
+    return (f"«{name}» (рядків: {n_rows}) — у базі лише скорочений запис «{short}» ({n} м.), але {why}. Не зв'язуй їх "
+            f"як ту саму: name-link на скорочення змішав би історію різних гравчинь. Якщо це вона — оголоси її новою: "
+            f"{_me()} name-link \"{name}\" \"{short}\" --other (рядки підуть з позначкою new); скорочений запис "
+            "build склеїть з нею, лише якщо він однозначний")
 
 
 # ---------- запис ----------
@@ -852,7 +869,7 @@ def _file_names() -> set[str]:
     return {_nm.fold(str(r.get(c) or "")) for r in _read_target(path)[4] for c in ("winner", "loser")} - {""}
 
 
-def _print_problems(chk: Checked) -> None:
+def _print_problems(chk: Checked, base: _nm.Names | None = None) -> None:
     if chk.bad:
         print("\nНЕ записано — research-add зупинився б на цих рядках (і forecast разом з ним). Виправ ім'я (як у базі "
               "або повне ім'я з позначкою new) і впиши рядок руками:")
@@ -860,7 +877,7 @@ def _print_problems(chk: Checked) -> None:
             print(f"  {os.path.basename(_target(kind))}: {_csv_line(r, _template_cols(kind))}\n      {why}")
     if chk.asks:
         print("\nПеревір, чи це та сама гравчиня (рядки з цими іменами не записано до рішення; після name-link запусти "
-              "research-itf ще раз — допише їх без повторів):\n  " + "\n  ".join(ask_lines(chk)))
+              "research-itf ще раз — допише їх без повторів):\n  " + "\n  ".join(ask_lines(chk, base)))
 
 
 def _write(chk: Checked, have: dict[str, int], dry: bool) -> int:
@@ -893,7 +910,7 @@ def research_itf_cmd(a: argparse.Namespace) -> int:
              + ", ".join(sorted(chk.fresh))] if chk.fresh else []
     if res.warnings + fresh:
         print("\nПопередження:\n  " + "\n  ".join(res.warnings + fresh))
-    _print_problems(chk)
+    _print_problems(chk, base)
     written = _write(chk, {kind: have for kind, (_rows, have) in new.items()}, a.dry)
     held = len({id(r) for rows in chk.held.values() for _k, r in rows})
     if chk.bad or held:

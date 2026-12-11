@@ -63,6 +63,31 @@ class NamesCheck(TmpCase):
         self.assertIn("«Valeriia Iushchenko»: кандидатів немає", out)
         self.assertIn("«Nobody Here»: кандидатів немає", out)
 
+    def test_abbreviated_records_are_not_pairs(self):
+        """Пари — лише повних імен: «Yang Y.» / «Ya Jiang» (згортка y/j -> i для піньїня хибна) іде окремим коротким
+        розділом у кінці; понад SHORT_MAX скорочених записів — лише кількість."""
+        extra = [m(20240304, "Yang Y.", "Ya Jiang"), m(20240311, "Su Jeong Jang", "Some One"),
+                 m(20240318, "Zhang J.", "Jiaxue Zang")]
+        out = "\n".join(nc.report(MATCHES + extra, data_dir=self.path("data")))
+        self.assertIn("A 2, B 1", out)                                           # як без скорочених записів
+        heads = [x for x in out.splitlines() if x[:2] in ("A ", "B ")]
+        self.assertFalse([x for x in heads if "Yang" in x or "Zhang" in x], heads)
+        self.assertNotIn('name-link "Yang Y."', out)
+        tail = out[out.index("Скорочені записи з кандидатом"):]
+        self.assertIn("Скорочені записи з кандидатом іншого написання: 2", tail)
+        self.assertIn("«Yang Y.» 1 м. — «Su Jeong Jang» 1 м., «Ya Jiang» 1 м.", tail)
+        self.assertIn("«Zhang J.» 1 м. — «Jiaxue Zang» 1 м.", tail)
+        many = [m(20240401 + i, f"Zhang {c}.", f"{c}iaxue Zang") for i, c in enumerate("JKLMNOPQRSTUVWXYZ")]
+        lines = nc.report(MATCHES + many, data_dir=self.path("data"))
+        short = [x for x in lines if "Скорочені записи" in x]
+        self.assertEqual(len(short), 1)
+        self.assertIn(f"Скорочені записи з кандидатом іншого написання: {len('JKLMNOPQRSTUVWXYZ')}", short[0])
+        self.assertIn("Список не друкую", short[0])
+        self.assertFalse([x for x in lines if x.startswith("    «Zhang")])
+        given = "\n".join(nc.report(MATCHES + extra, ["Yang Y."], data_dir=self.path("data")))
+        self.assertIn("«Yang Y.» 1 м. — «Su Jeong Jang» 1 м., «Ya Jiang» 1 м.", given)
+        self.assertNotIn("кандидатів немає", given)
+
     def test_command_reads_base_and_writes_nothing(self):
         before = sorted(os.listdir(self.tmp))
         buf = io.StringIO()
