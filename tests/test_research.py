@@ -3,8 +3,9 @@
 import argparse, contextlib, csv, datetime, glob, io, json, os, unittest
 from unittest import mock
 
-from helpers import FAV_A, FAV_B, ModelCase, future_iso, run_cli
+from helpers import FAV_A, FAV_B, ModelCase, TmpCase, future_iso, run_cli
 from itfbot import core_cmds, junior, research
+from itfbot import name_links as L
 from itfbot.integrations.flashscore import FS_HEADER
 from itfbot import research_names as nm
 from itfbot.core.match import _core_index, core_ctx
@@ -423,6 +424,66 @@ class ResearchAdd(ResearchBase):
         self.assertIn("Нових матчів немає", out)
         self.assertEqual(len(self.manual_rows()), 2)
 
+    def links_cleanup(self):
+        path = self.path("name_links.csv")
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+
+    def test_translit_candidate_is_a_similar_record_until_owner_decides(self):
+        self.links_cleanup()
+        base = known("Darya Volkova", "Karman Thandi", "Vaidehi Chaudhari")
+        for bad in ("Daria Volkova", "Karman Kaur Thandi", "Vaidehee Chaudhari"):
+            with self.assertRaises(ValueError, msg=bad) as e:
+                nm.resolve(bad, base)
+            self.assertIn(f'name-link "{bad}"', str(e.exception))
+        self.assertIn("(інша транслітерація)", str(self.raises(lambda: nm.resolve("Daria Volkova", base))))
+        self.assertEqual(nm.resolve("Daria Volkova", base, links=False, translit=False), ("Daria Volkova", True))
+        L.append_link("Daria Volkova", "Darya Volkova", L.SAME)
+        L.append_link("Karman Kaur Thandi", "Karman Thandi", L.OTHER)
+        base = known("Darya Volkova", "Karman Thandi", "Vaidehi Chaudhari")      # рішення читаються раз на індекс
+        self.assertEqual(nm.resolve("Daria Volkova", base), ("Darya Volkova", False))
+        self.assertEqual(nm.resolve("DARIA volkova", base), ("Darya Volkova", False))
+        self.assertEqual(nm.resolve("Karman Kaur Thandi", base), ("Karman Kaur Thandi", True))
+        with self.assertRaises(ValueError):
+            nm.resolve("Karman Kaur Thandi", base, links=False)
+        self.assertEqual(research._resolve_junior("Daria Volkova", base), ("Darya Volkova", True))
+
+    def raises(self, fn):
+        with self.assertRaises(ValueError) as e:
+            fn()
+        return e.exception
+
+    def test_research_add_with_translit_name_and_decision(self):
+        self.links_cleanup()
+        self.write_data([(ago(300), "Darya Volkova", FAV_A, "6-1 6-1")])
+        self.refused([row(winner="Daria Volkova")], 'name-link "Daria Volkova" "Darya Volkova"')
+        L.append_link("Daria Volkova", "Darya Volkova", L.SAME)
+        out = self.added([row(winner="Daria Volkova")])
+        self.assertIn("«Daria Volkova» -> Darya Volkova", out)
+        self.assertEqual(self.manual_rows()[0]["winner_name"], "Darya Volkova")
+
+    def test_match_under_abbreviated_record_is_not_doubled(self):
+        """Імпорт записав «Roussou F.» з днем матчу; рядок сторінки ITF — понеділок тижня, повне ім'я з new."""
+        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1")])
+        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35)),
+                          row(winner="Fani Roussou", loser=FAV_B, new="winner", date=ago(35), score="6-3 6-3")])
+        self.assertIn("рядок 2 пропущено: матч уже є в базі під іншим записом гравчині (Anna Blinkova — Roussou F.)",
+                      out)
+        self.assertEqual([(r["winner_name"], r["loser_name"]) for r in self.manual_rows()], [("Fani Roussou", FAV_B)])
+
+    def test_abbreviation_of_two_full_names_is_not_the_same_match(self):
+        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1"), (ago(400), "Fiona Roussou", FAV_B, "6-1 6-1")])
+        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35))])
+        self.assertNotIn("під іншим записом", out)
+        self.assertEqual([r["winner_name"] for r in self.manual_rows()], ["Fani Roussou"])
+
+    def test_match_under_linked_spelling_is_not_doubled(self):
+        self.links_cleanup()
+        self.write_data([(ago(30), "Daria Volkova", FAV_A, "6-1 6-1"), (ago(200), "Darya Volkova", FAV_B, "6-1 6-1")])
+        L.append_link("Daria Volkova", "Darya Volkova", L.SAME)
+        out = self.added([row(winner="Darya Volkova", date=ago(35)), row(winner="Darya Volkova", date=ago(80))])
+        self.assertIn("рядок 2 пропущено: матч уже є в базі під іншим записом гравчині", out)
+        self.assertEqual(len(self.manual_rows()), 1)                    # другий рядок — інший тиждень
+
     def test_two_new_marks_with_swapped_words_are_refused(self):
         self.refused([row(winner=NEW, new="winner"), row(winner="Newgirl Zed", new="winner", date=ago(40))], "рядок 3:")
 
@@ -734,6 +795,45 @@ class Hole(unittest.TestCase):
 
 def SEVERITY_OF(_p, gap):
     return research.SEVERITY[gap]
+
+
+class NameGap(TmpCase):
+    """Пробіл name? (11.12.2026): імені розкладу немає в базі, але є кандидат іншого написання — власник вирішує
+    name-link до прогнозу (auto --prepare); платно не добирається."""
+    DAY = ymd(2026, 12, 10)
+
+    def ctx(self):
+        n = {"Darya Volkova": 43, "Hind Heddar": 80, "Other P.": 3}
+        return {"elo": argparse.Namespace(n=n), "low": {k.lower(): k for k in n}}
+
+    def player(self, name, ctx=None, status="none", weak=True):
+        return research._player(ctx or self.ctx(), name, name, status, {"n": 0, "last": 0}, weak, self.DAY)
+
+    def test_gap_text_and_order(self):
+        p = self.player("Daria Volkova")
+        self.assertEqual((p.gaps, p.alts), (("name?",), (("Darya Volkova", "A", 43),)))
+        self.assertIn('name-link "Daria Volkova" "Darya Volkova"', p.why)
+        self.assertGreater(research.SEVERITY["amb"], research.SEVERITY["name?"])
+        self.assertGreater(research.SEVERITY["name?"], research.SEVERITY["none"])
+        self.assertEqual(self.player("Zed Newgirl").gaps, ("none",))
+        self.assertEqual(self.player("Daria Volkova", status="ok").gaps, ("none",))   # статус ok — не питаємо
+        L.append_link("Daria Volkova", "Darya Volkova", L.OTHER)
+        self.assertEqual(self.player("Daria Volkova").gaps, ("none",))
+
+    def test_prepare_text_sheet_and_no_paid_fill(self):
+        ctx = self.ctx()
+        ev = {"verdict": "КАНДИДАТ", "day": self.DAY, "score": 60, "meta": {"when": "", "t": "W15 X"}, "fav": "",
+              "dog": "", "qual": False, "share": 0.6, "excl": []}
+        strong = research.Player("Hind Heddar", "Hind Heddar", False, 80, self.DAY - 3, ("few",), "мало")
+        rp = research.ResearchPair(ev, "", (self.player("Daria Volkova", ctx), strong))
+        res = research.Research([rp], {}, 1, {}, [])
+        text = research.prepare_text(res, self.DAY)
+        self.assertIn("Daria Volkova — нет в базе, похоже на Darya Volkova (43 м.)", text)
+        self.assertIn('name-link "Daria Volkova" "Darya Volkova" (другая — с --other)', text)
+        self.assertEqual(research.fill_list(res, 100.0)[0], ["Hind Heddar"])
+        self.assertEqual(research.paid_gaps_left(res), 1)
+        self.assertIn("name-link", research.sheet_rows(res)[0][7])
+        self.assertIn('name-link "Daria Volkova"', "\n".join(research.entry_lines(res)))
 
 
 class EntryOrder(unittest.TestCase):

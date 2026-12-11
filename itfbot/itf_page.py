@@ -11,7 +11,7 @@
 Кваліфікація того самого турніру йде після основної сітки рядком «Draw: Qualifying Draw» без повтору назви. Розділ
 «… World Tennis Points» — таблиця очок, не матчі: на ньому розбір сторінки закінчується. У файлі може бути кілька
 сторінок підряд; обгортки <pasted_content …> ігноруються."""
-import argparse, codecs, csv, datetime, io, os, re, sys
+import argparse, codecs, csv, datetime, glob, io, os, re, sys
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -19,7 +19,7 @@ from . import research as _rs
 from . import research_names as _nm
 from .config import ROUND_ORDER
 from .core.state import _me
-from .data import load_matches
+from .data import abbrev_fits_name, load_matches
 from .util import _surf_norm, atomic_write
 
 _WRAP = re.compile(r"^</?pasted_content\b[^>]*>$", re.I)
@@ -38,6 +38,7 @@ _RET = re.compile(r"^(ret\.?|retd\.?|retired)$", re.I)
 _WO = re.compile(r"^(w/o|wo|walk ?over)$", re.I)
 _ITF = re.compile(r"^W(\d{1,3})\b")                # жіночий ITF: W15 … W100 (рівень з назви бере research-add)
 _JUNIOR = re.compile(r"^J\d{1,3}\b")               # юніорський ITF: J30 … J500 -> research_add_junior.csv
+_JUNIOR_TYPE = re.compile(r"^(J\d{1,3}|JGS)$", re.I)  # «Tournament type: J100», «JGS» (юніорський «Шолом»)
 # ліва частина склейки, після якої межу «мала -> Велика» не розділяємо: McLean, MacKenzie, DeLuca, DiMaggio, LeBlanc …
 _NO_SPLIT = frozenset("mc mac fitz de di da dal dos das du del della der den la le lo van von ten ter st san".split())
 
@@ -66,12 +67,14 @@ class Entry:
     problem: str = ""                             # чому запис не розібрано (з номером рядка)
     rnd: str = ""                                 # код ROUND_ORDER або ''
     qual: bool = False
+    kind: str = ""                                # 'adult' | 'junior'; '' — за назвою турніру (_kind)
 
 
 @dataclass
 class Page:
     line: int
     name: str                                     # з шапки
+    source: str = ""                              # файл (коли їх кілька)
     entries: list[Entry] = field(default_factory=list)
     other: int = 0                                # матчів у турнірах не рівня ITF (BJK, WTA 125 …)
     other_names: list[str] = field(default_factory=list)
@@ -149,7 +152,7 @@ def parse_page(page: Page, lines: list[tuple[int, str]]) -> Page:
         ln, s = lines[i]
         if i + 1 < len(lines) and _WEEK.match(lines[i + 1][1]):
             block = {"name": s, "week": _week(lines[i + 1][1]), "surface": "", "draw": "", "cur": None,
-                     "itf": bool(_kind(s)), "fresh": True, "broken": False}
+                     "kind": _kind(s), "itf": bool(_kind(s)), "fresh": True, "broken": False}
             if not block["itf"]:
                 page.other_names.append(s)
             i += 2
@@ -165,11 +168,19 @@ def parse_page(page: Page, lines: list[tuple[int, str]]) -> Page:
 
 def _block_line(page: Page, block: dict, ln: int, s: str) -> None:
     """Один рядок усередині блоку турніру. Шапка турніру (City/Town, Tournament type) після матчів цього блоку —
-    новий турнір, чий рядок тижня не розпізнано: його матчі не приписуються попередньому, а пропускаються."""
+    новий турнір, чий рядок тижня не розпізнано: його матчі не приписуються попередньому, а пропускаються.
+    «Tournament type: J100» / «JGS» до перших матчів блоку — юніорський турнір, хоч би як він називався
+    («Roland Garros Junior Championships»)."""
+    head = _HEADER.match(s)
+    if head and head.group(1).lower() == "tournament type" and block["fresh"] and not block["broken"] \
+            and _JUNIOR_TYPE.match(s.partition(":")[2].strip()):
+        if not block["itf"] and block["name"] in page.other_names:
+            page.other_names.remove(block["name"])
+        block["itf"], block["kind"] = True, "junior"
+        return
     if not block["itf"]:
         page.other += s == "v"                    # BJK, WTA 125 …: лише лічильник
         return
-    head = _HEADER.match(s)
     if head and head.group(1).lower() in ("city/town", "tournament type") and not block["fresh"]:
         if not block["broken"]:
             page.notes.append(f"рядок {ln}: початок турніру без розпізнаного рядка тижня — його матчі пропущено, "
@@ -191,7 +202,8 @@ def _block_line(page: Page, block: dict, ln: int, s: str) -> None:
         return
     if _is_round(s):
         block["fresh"] = False
-        block["cur"] = Entry(ln, block["name"], block["week"], block["surface"], block["draw"], s)
+        block["cur"] = Entry(ln, block["name"], block["week"], block["surface"], block["draw"], s,
+                             kind=block["kind"])
         page.entries.append(block["cur"])
     elif block["cur"] is not None:
         block["cur"].body.append((ln, s))
@@ -359,17 +371,46 @@ def resolve_player(name: str, base: _nm.Names) -> tuple[str, str]:
     """Ім'я з шапки сторінки -> (ім'я для файлу, примітка). Написання бази береться, лише якщо воно однозначне:
     ті самі слова в іншому порядку з більшою кількістю матчів (індекс bag із research_names, як swap_order, але для
     будь-якої перестановки: 'Manuela Maia Citolino' -> 'Maia Manuela Citolino'; нічия між варіантами — не вибираємо) або
-    збіг research_names.resolve. Інакше — як у шапці і примітка."""
+    збіг research_names.resolve (з рішеннями власника name_links). Інакше — як у шапці і примітка. У базі лише
+    скорочений запис ('Roussou F.', abbrev_only) — повне ім'я з шапки (рядки підуть з позначкою new, див. convert)."""
+    linked = _nm.linked(name, base)
+    if linked:
+        return linked, f"у базі як «{linked}» (рішення name-link)"
     swap = swap_spelling(name, base)
     if swap:
         return swap[0], swap[1] or f"у базі як «{swap[0]}» (матчів: {base.count.get(swap[0], 0)})"
     try:
         got, new = _nm.resolve(name, base)
     except ValueError as e:
+        short = abbrev_only(name, base)
+        if short:
+            return name, (f"у базі лише скорочений запис {_nm.listing(base, short)} — пишу повне ім'я з позначкою "
+                          "new; build зіллє скорочений запис з ним")
         return name, f"лишаю як у шапці; research-add: {e}"
     if new:
         return name, "нова для бази"
     return got, "" if got == name else f"у базі як «{got}»"
+
+
+def abbrev_only(name: str, base: _nm.Names) -> list[str]:
+    """Повне ім'я, під яким у базі є лише скорочені записи ('Fani Roussou' / 'Roussou F.'): -> ці записи, якщо кожен
+    підходить до name (same_name і правило build data.abbrev_fits_name) і більше ні до кого з повних імен бази, а інших
+    схожих записів (повних імен, транслітерацій) без рішення власника немає. Інакше []."""
+    try:
+        found, sim = _nm.similar(name, base)
+    except ValueError:
+        return []
+    if found or not sim.near:
+        return []
+    target, left = _nm.decide(name, sim, _nm.links_of(base))
+    if target or left.translit or not left.near:
+        return []
+    for short in left.near:
+        words, own = base.parsed[short]
+        if not own or not _short_of(short, name) or not abbrev_fits_name(short, name) \
+                or _nm._for_short(base, words, own)[0] - {short}:
+            return []
+    return sorted(left.near)
 
 
 # ---------- рахунок і рядок research_add ----------
@@ -470,15 +511,18 @@ class Result:
     lines: list[str] = field(default_factory=list)       # зведення по сторінках
     warnings: list[str] = field(default_factory=list)
     renamed: list[str] = field(default_factory=list)      # суперниці: написання бази з іншим порядком слів
+    declared: set[str] = field(default_factory=set)       # гравчині сторінок лише зі скороченим записом у базі (new)
 
 
 def convert(pages: list[Page], base: _nm.Names, today: datetime.date) -> Result:
     """Сторінки -> рядки для обох файлів без дублів між сторінками + зведення й попередження."""
     res, seen, spelled, notes, squashed = Result(), set(), {}, {}, squashed_index(base)
     for p in pages:
-        spelled[name_key(p.name)], notes[p.line] = resolve_player(p.name, base)
+        spelled[name_key(p.name)], notes[id(p)] = resolve_player(p.name, base)
+        if spelled[name_key(p.name)] == p.name and abbrev_only(p.name, base):
+            res.declared.add(p.name)
     for p in pages:
-        player, why = spelled[name_key(p.name)], Counter()
+        player, why, src = spelled[name_key(p.name)], Counter(), f"{p.source}: " if p.source else ""
         for e in p.entries:
             if e.raw and e.raw.lower() != "bye":
                 _opponent(e, base, squashed, spelled, res)
@@ -487,13 +531,13 @@ def convert(pages: list[Page], base: _nm.Names, today: datetime.date) -> Result:
                 row, reason = None, DUPLICATE
             if row:
                 seen.add(row_key(row))
-                res.rows["junior" if _kind(e.tournament) == "junior" else "adult"].append(row)
+                res.rows["junior" if (e.kind or _kind(e.tournament)) == "junior" else "adult"].append(row)
             why[reason or USABLE] += 1
-            res.warnings += [warn] if warn else []
-        res.warnings += p.notes
+            res.warnings += [src + warn] if warn else []
+        res.warnings += [src + n for n in p.notes]
         why[NOT_ITF] += p.other
-        head = f"Сторінка «{p.name}» (рядок {p.line})" + (f": {notes[p.line]}" if notes[p.line] else "")
-        res.lines.append(head)
+        head = f"Сторінка «{p.name}» ({src.rstrip(': ') + ', ' if src else ''}рядок {p.line})"
+        res.lines.append(head + (f": {notes[id(p)]}" if notes[id(p)] else ""))
         res.lines.append(f"  матчів: {len(p.entries) + p.other}; " + ", ".join(f"{k} {v}" for k, v in why.items() if v)
                          + (f" ({'; '.join(p.other_names)})" if p.other_names else ""))
     return res
@@ -501,53 +545,158 @@ def convert(pages: list[Page], base: _nm.Names, today: datetime.date) -> Result:
 
 def _opponent(e: Entry, base: _nm.Names, squashed: dict[str, set[str]], spelled: dict[tuple, str],
               res: Result) -> None:
-    """e.opponent: розділення склейки (opponent_name), потім написання гравчині іншої сторінки файлу або бази з іншим
-    порядком слів (swap_spelling). Заміни — у res.renamed, нічиї — у res.warnings, по рядку на ім'я."""
+    """e.opponent: розділення склейки (opponent_name), потім написання гравчині іншої сторінки файлу, рішення власника
+    name-link (same -> ім'я бази) або бази з іншим порядком слів (swap_spelling). Заміни — у res.renamed, нічиї — у
+    res.warnings, по рядку на ім'я."""
     e.opponent, note = opponent_name(e.raw, squashed)
     if name_key(e.opponent) in spelled:                               # суперниця — гравчиня іншої сторінки файлу
         e.opponent = spelled[name_key(e.opponent)]
         return
     if note:
         res.warnings.append(f"рядок {e.line}: {note}")
-    swap = swap_spelling(e.opponent, base, keep_known=True)
+    linked = _nm.linked(e.opponent, base)
+    swap = (linked, "") if linked else swap_spelling(e.opponent, base, keep_known=True)
     if swap:
+        how = "рішення name-link" if linked else "у базі"
         out, line = (res.warnings, f"«{e.opponent}»: {swap[1]}") if swap[1] else \
-            (res.renamed, f"«{e.opponent}» -> «{swap[0]}» (у базі, матчів: {base.count.get(swap[0], 0)})")
+            (res.renamed, f"«{e.opponent}» -> «{swap[0]}» ({how}, матчів: {base.count.get(swap[0], 0)})")
         if line not in out:
             out.append(line)
         e.opponent = swap[0]
 
 
-def name_warnings(new: dict[str, list[dict]], base: _nm.Names) -> tuple[list[str], list[tuple[str, dict, str]]]:
-    """new — рядки, яких ще немає у файлах ({'adult': …, 'junior': …}). -> (попередження: нові для бази імена;
-    відкинуті: [(kind, рядок, причина)] — ім'я, яке research-add не прийме (та сама перевірка research_names /
-    research._resolve_junior), або юніорський рядок без жодної гравчині з бази). Відкинуті рядки у файл не пишуться:
-    research-add зупинився б на них, а forecast — разом з усім файлом."""
-    fresh: set[str] = set()
-    bad: list[tuple[str, dict, str]] = []
-    for kind, rows in new.items():
-        for r in rows:
-            why = _row_names(kind, r, base, fresh)
-            if why:
-                bad.append((kind, r, why))
-    out = ["Нові для бази імена (research-add прийме як нових; перевір, чи не описка): " + ", ".join(sorted(fresh))]
-    return (out if fresh else []), bad
+# ---------- імена рядків: що прийме research-add, а що чекає рішення власника ----------
+@dataclass
+class Verdict:
+    """Ім'я рядка після перевірки research_names (як у research-add)."""
+    name: str                                     # ім'я для рядка
+    new: bool = False                             # позначити в колонці new
+    fresh: bool = False                           # нове для бази
+    ask: list[tuple[str, str, int]] = field(default_factory=list)   # кандидати без рішення: (ім'я бази, вид, матчів)
+    bad: str = ""                                 # чому research-add не прийме
 
 
-def _row_names(kind: str, r: dict, base: _nm.Names, fresh: set[str]) -> str:
-    """Причина, з якої research-add відкине рядок через ім'я, або ''. Нові для бази імена дорослих — у fresh."""
+ASK_KIND = {"A": "інша транслітерація", "B": "інша транслітерація, 1 літера", "L": "довше чи коротше повне ім'я",
+            "S": "у базі лише скорочений запис"}
+
+
+def judge(name: str, base: _nm.Names, declared: set[str]) -> Verdict:
+    """Ім'я дорослого рядка. declared — гравчині сторінок лише зі скороченим записом у базі (повне ім'я з new).
+    Схожість, яку зняло рішення власника (name_links): same -> ім'я бази, other -> як на сторінці з позначкою new
+    (research-add і без name_links.csv не сплутає її зі схожим записом)."""
+    if name in declared:
+        return Verdict(name, new=True, fresh=True)
+    try:
+        got, is_new = _nm.resolve(name, base)
+    except ValueError as e:
+        ask = ask_candidates(name, base)
+        return Verdict(name, ask=ask) if ask else Verdict(name, bad=f"research-add не прийме «{name}»: {e}")
+    try:
+        plain = _nm.resolve(name, base, links=False)[0]
+    except ValueError:
+        plain = None
+    if plain != got:
+        full = not _nm.parse(name, dotted_lead=True)[1]
+        return Verdict(name if is_new else got, new=is_new and full, fresh=is_new)
+    return Verdict(name, fresh=is_new)
+
+
+def ask_candidates(name: str, base: _nm.Names) -> list[tuple[str, str, int]]:
+    """Нове ім'я, схоже на запис бази, про який власник ще не вирішив: інша транслітерація (util.translit_candidates;
+    тоді й решта схожих записів) або один схожий запис — довше чи коротше повне ім'я ('L'), «Прізвище І.» ('S').
+    -> [(ім'я бази, 'A'|'B'|'L'|'S', матчів)], спершу транслітерації; [] — питати нема про що (кілька схожих записів
+    без транслітерації — помилка імені, як раніше)."""
+    try:
+        found, sim = _nm.similar(name, base)
+    except ValueError:
+        return []
+    if found:
+        return []
+    _target, left = _nm.decide(name, sim, _nm.links_of(base))
+    if not left.translit and len(left.near) != 1:
+        return []
+    got = list(left.translit) + [(n, "S" if base.parsed[n][1] else "L") for n in sorted(left.near)]
+    return sorted(((n, t, base.count.get(n, 0)) for n, t in got), key=lambda x: (x[1], -x[2], x[0]))
+
+
+@dataclass
+class Checked:
+    """Нові рядки після перевірки імен."""
+    rows: dict[str, list[dict]] = field(default_factory=lambda: {"adult": [], "junior": []})   # до запису
+    fresh: set[str] = field(default_factory=set)                   # нові для бази імена
+    bad: list[tuple[str, dict, str]] = field(default_factory=list)  # (kind, рядок, причина): research-add не прийме
+    asks: dict[str, list[tuple[str, str, int]]] = field(default_factory=dict)   # ім'я -> кандидати
+    held: dict[str, list[tuple[str, dict]]] = field(default_factory=dict)       # ім'я -> рядки до рішення
+
+
+def check_names(new: dict[str, list[dict]], base: _nm.Names, declared: set[str], known: set[str]) -> Checked:
+    """new — рядки, яких ще немає у файлах. Дорослі — judge; юніорські — research._resolve_junior, і гравчиня, чиї
+    дорослі рядки пишуться в цьому запуску або вже є в research_add.csv (known — згорнуті імена звідти), вважається
+    з бази: research-add --junior іде після research-add дорослих (forecast) і побачить її в data/*.csv.
+    Рядки з іменем, про яке власник ще не вирішив (ask_candidates), чекають рішення: повторний запуск їх допише."""
+    out, cache = Checked(), {}
+    for r in new["adult"]:
+        vs = {}
+        for col in ("winner", "loser"):
+            if r[col] not in cache:
+                cache[r[col]] = judge(r[col], base, declared)
+            vs[col] = cache[r[col]]
+        _place_adult(out, r, vs)
+    coming = known | {_nm.fold(r[c]) for r in out.rows["adult"] for c in ("winner", "loser")}
+    for r in new["junior"]:
+        _place_junior(out, r, base, coming)
+    return out
+
+
+def _place_adult(out: Checked, r: dict, vs: dict[str, Verdict]) -> None:
+    bad = next((v.bad for v in vs.values() if v.bad), "")
+    asks = [v for v in vs.values() if v.ask]
+    if bad:
+        out.bad.append(("adult", r, bad))
+    elif asks:
+        for v in asks:
+            out.asks[v.name] = v.ask
+            out.held.setdefault(v.name, []).append(("adult", r))
+    elif _nm.fold(vs["winner"].name) == _nm.fold(vs["loser"].name):
+        out.bad.append(("adult", r, "переможниця і суперниця — та сама гравчиня (рішення name-link?)"))
+    else:
+        sides = [c for c in ("winner", "loser") if vs[c].new]
+        row = dict(r, winner=vs["winner"].name, loser=vs["loser"].name,
+                   new="both" if len(sides) == 2 else sides[0] if sides else r.get("new", ""))
+        out.rows["adult"].append(row)
+        out.fresh |= {v.name for v in vs.values() if v.fresh}
+
+
+def _place_junior(out: Checked, r: dict, base: _nm.Names, coming: set[str]) -> None:
     known = []
     for col in ("winner", "loser"):
         try:
-            if kind == "junior":
-                known.append(_rs._resolve_junior(r[col], base)[1])
-            elif _nm.resolve(r[col], base)[1]:
-                fresh.add(r[col])
+            known.append(_rs._resolve_junior(r[col], base)[1] or _nm.fold(r[col]) in coming)
         except ValueError as e:
-            return f"research-add не прийме «{r[col]}»: {e}"
-    if kind == "junior" and not any(known):
-        return "жодної гравчині з бази — research-add --junior відкине рядок"
-    return ""
+            out.bad.append(("junior", r, f"research-add не прийме «{r[col]}»: {e}"))
+            return
+    if any(known):
+        out.rows["junior"].append(r)
+        return
+    for col in ("winner", "loser"):                   # гравчиня сторінки може чекати рішення про ім'я
+        ask = out.asks.get(r[col]) or ask_candidates(r[col], base)
+        if ask:
+            out.asks[r[col]] = ask
+            out.held.setdefault(r[col], []).append(("junior", r))
+            return
+    out.bad.append(("junior", r, "жодної гравчині з бази — research-add --junior відкине рядок"))
+
+
+def ask_lines(chk: Checked) -> list[str]:
+    """Розділ «Перевір, чи це та сама гравчиня»: рядок на ім'я з кандидатами й готовими командами name-link."""
+    out = []
+    for name in sorted(chk.asks):
+        cands, n_rows = chk.asks[name], len(chk.held.get(name, ()))
+        alts = "; ".join(f"«{n}» ({k} м., {ASK_KIND.get(t, t)})" for n, t, k in cands[:3])
+        first = cands[0][0]
+        out.append(f"«{name}» (рядків: {n_rows}) — схоже на {alts}. Та сама: {_me()} name-link \"{name}\" \"{first}\"; "
+                   f"інша: {_me()} name-link \"{name}\" \"{first}\" --other")
+    return out
 
 
 # ---------- запис ----------
@@ -618,11 +767,7 @@ def same_name(a: str, b: str) -> bool:
 
 
 def _short_of(short: str, full: str) -> bool:
-    sur, ini = _nm.parse(short)
-    words, own = _nm.parse(full)
-    if not ini or own or not sur or len(words) <= len(sur) or words[0][:1] != ini[0][:1]:
-        return False
-    return words[-len(sur):] == sur or len(sur) > 1 and set(sur) <= set(words[1:])
+    return _nm.short_of(short, full)
 
 
 def append_rows(kind: str, rows: list[dict]) -> str:
@@ -662,40 +807,98 @@ def _order(row: dict) -> tuple:
     return row["date"], ROUND_ORDER.get(row["round"], 0)
 
 
-def research_itf_cmd(a: argparse.Namespace) -> int:
-    """Текст сторінок гравчинь ITF -> рядки research_add.csv і research_add_junior.csv (a.dry — лише друк).
-    -> скільки рядків записано."""
-    pages = [parse_page(p, body) for p, body in split_pages(read_lines(a.file))]
+def input_paths(a: argparse.Namespace) -> list[str]:
+    """a.files (список) або a.file (рядок чи список): файли й папки; з папки — усі *.txt за абеткою."""
+    given = getattr(a, "files", None) or getattr(a, "file", None)
+    items = [given] if isinstance(given, str) else list(given or [])
+    out: list[str] = []
+    for path in items:
+        if os.path.isdir(path):
+            found = sorted(glob.glob(os.path.join(path, "*.txt")), key=lambda x: os.path.basename(x).lower())
+            if not found:
+                sys.exit(f"{path}: у папці немає файлів *.txt")
+            out += found
+        else:
+            out.append(path)
+    if not out:
+        sys.exit("Вкажи файл або папку з текстом сторінок ITF")
+    return out
+
+
+def read_pages(paths: list[str]) -> list[Page]:
+    """Сторінки з усіх файлів; файл без шапки — пропуск із повідомленням (один такий файл — зупинка)."""
+    pages: list[Page] = []
+    many = len(paths) > 1
+    for path in paths:
+        got = [parse_page(p, body) for p, body in split_pages(read_lines(path))]
+        if not got and not many:
+            sys.exit(f"{os.path.basename(path)}: немає шапки «<Ім'я> Women's Singles Overview» — це не текст "
+                     "сторінки гравчині з сайту ITF?")
+        if not got:
+            print(f"⚠ {os.path.basename(path)}: немає шапки «<Ім'я> Women's Singles Overview» — пропускаю")
+        for p in got:
+            p.source = os.path.basename(path) if many else ""
+        pages += got
     if not pages:
-        sys.exit(f"{os.path.basename(a.file)}: немає шапки «<Ім'я> Women's Singles Overview» — це не текст сторінки "
-                 "гравчині з сайту ITF?")
+        sys.exit("У жодному файлі немає шапки «<Ім'я> Women's Singles Overview»: нічого не розібрано")
+    return pages
+
+
+def _file_names() -> set[str]:
+    """Згорнуті імена з рядків, уже наявних у research_add.csv (їх research-add внесе в базу раніше за юніорські)."""
+    path = _target("adult")
+    if not os.path.exists(path):
+        return set()
+    return {_nm.fold(str(r.get(c) or "")) for r in _read_target(path)[4] for c in ("winner", "loser")} - {""}
+
+
+def _print_problems(chk: Checked) -> None:
+    if chk.bad:
+        print("\nНЕ записано — research-add зупинився б на цих рядках (і forecast разом з ним). Виправ ім'я (як у базі "
+              "або повне ім'я з позначкою new) і впиши рядок руками:")
+        for kind, r, why in chk.bad:
+            print(f"  {os.path.basename(_target(kind))}: {_csv_line(r, _template_cols(kind))}\n      {why}")
+    if chk.asks:
+        print("\nПеревір, чи це та сама гравчиня (рядки з цими іменами не записано до рішення; після name-link запусти "
+              "research-itf ще раз — допише їх без повторів):\n  " + "\n  ".join(ask_lines(chk)))
+
+
+def _write(chk: Checked, have: dict[str, int], dry: bool) -> int:
+    written = 0
+    for kind, rows in chk.rows.items():
+        if not rows and not have[kind]:
+            continue
+        name = os.path.basename(_target(kind))
+        print(f"\n{name}: нових рядків {len(rows)}" + (f", уже у файлі {have[kind]}" if have[kind] else ""))
+        print("\n".join("  " + _csv_line(r, _template_cols(kind)) for r in rows))
+        if rows and not dry:
+            append_rows(kind, rows)
+            written += len(rows)
+    return written
+
+
+def research_itf_cmd(a: argparse.Namespace) -> int:
+    """Текст сторінок гравчинь ITF (файли й папки) -> рядки research_add.csv і research_add_junior.csv (a.dry — лише
+    друк). -> скільки рядків записано."""
+    pages = read_pages(input_paths(a))
     base = load_base()
     res = convert(pages, base, datetime.date.today())
     print("\n".join(res.lines))
     if res.renamed:
-        print("\nСуперниці в написанні бази (інший порядок слів, дефіс чи регістр):\n  " + "\n  ".join(res.renamed))
+        print("\nСуперниці в написанні бази (інший порядок слів, дефіс, регістр чи рішення name-link):\n  "
+              + "\n  ".join(res.renamed))
     new = {kind: pending(kind, sorted(res.rows[kind], key=_order)) for kind in ("adult", "junior")}
-    fresh, bad = name_warnings({kind: rows for kind, (rows, _have) in new.items()}, base)
-    warns = res.warnings + fresh
-    if warns:
-        print("\nПопередження:\n  " + "\n  ".join(warns))
-    if bad:
-        print("\nНЕ записано — research-add зупинився б на цих рядках (і forecast разом з ним). Виправ ім'я (як у базі "
-              "або повне ім'я з позначкою new) і впиши рядок руками:")
-        for kind, r, why in bad:
-            print(f"  {os.path.basename(_target(kind))}: {_csv_line(r, _template_cols(kind))}\n      {why}")
-        dropped = {id(r) for _k, r, _w in bad}
-        new = {kind: ([r for r in rows if id(r) not in dropped], have) for kind, (rows, have) in new.items()}
-    written = 0
-    for kind, (rows, have) in new.items():
-        if not rows and not have:
-            continue
-        name = os.path.basename(_target(kind))
-        print(f"\n{name}: нових рядків {len(rows)}" + (f", уже у файлі {have}" if have else ""))
-        print("\n".join("  " + _csv_line(r, _template_cols(kind)) for r in rows))
-        if rows and not a.dry:
-            append_rows(kind, rows)
-            written += len(rows)
+    chk = check_names({kind: rows for kind, (rows, _have) in new.items()}, base, res.declared, _file_names())
+    fresh = ["Нові для бази імена (research-add прийме як нових; перевір, чи не описка): "
+             + ", ".join(sorted(chk.fresh))] if chk.fresh else []
+    if res.warnings + fresh:
+        print("\nПопередження:\n  " + "\n  ".join(res.warnings + fresh))
+    _print_problems(chk)
+    written = _write(chk, {kind: have for kind, (_rows, have) in new.items()}, a.dry)
+    held = len({id(r) for rows in chk.held.values() for _k, r in rows})
+    if chk.bad or held:
+        print(f"\nНе записано: {len(chk.bad)} рядків (research-add не прийме ім'я), чекають рішення про ім'я — "
+              f"{held} рядків ({len(chk.asks)} імен).")
     if a.dry:
         print("\n--dry: нічого не записано.")
     elif written:
