@@ -197,6 +197,11 @@ class JournalTests(helpers.TmpCase):
         self.assertEqual((filled, left), (1, 1))
         got = {r["match_day"]: r["total_games"] for r in P.read()}
         self.assertEqual(got, {d0.isoformat(): "", YDAY.isoformat(): "15"})
+        # наступний запуск: рядок D+1 уже з результатом, але матч бази все одно його (11.12.2026: Allen — Mushika)
+        rows, filled, left = P.fill_results()
+        self.assertEqual((filled, left), (0, 1))
+        got = {r["match_day"]: r["total_games"] for r in P.read()}
+        self.assertEqual(got, {d0.isoformat(): "", YDAY.isoformat(): "15"})
 
     def test_favourite_lost_and_missing_result(self):
         self.db_with_result(YDAY, FAV_A, FAV_B, "6-4 3-6 7-5")
@@ -538,6 +543,31 @@ class JournalLeaksTests(helpers.TmpCase):
         got = resmatch.assign(rows, lambda r: [m], today="2026-11-20")
         self.assertEqual(sorted(got), [0, 1])                                    # матч базы — одной группе, но всей группе
         self.assertIs(got[0], got[1])
+
+    def test_assign_settled_rows_keep_their_match(self):
+        """Рядок, що вже має результат, займає свій матч і в наступних запусках; рядок того ж дня й пари отримує той самий."""
+        from itfbot.journals import resmatch
+        m = {"w": "A One", "l": "B Two", "date": 20261109}
+        mk = lambda d: {"match_day": d, "p1": "A One", "p2": "B Two"}
+        cands = lambda r: [m]
+        self.assertEqual(resmatch.assign([mk("2026-11-08")], cands, today="2026-11-20"), {0: m})              # як раніше
+        self.assertEqual(resmatch.assign([mk("2026-11-08")], cands, today="2026-11-20", settled=[mk("2026-11-09")]), {})
+        self.assertEqual(resmatch.assign([mk("2026-11-09")], cands, today="2026-11-20", settled=[mk("2026-11-09")]), {0: m})
+        self.assertEqual(resmatch.assign([mk("2026-11-09")], cands, today="2026-11-20", settled=[mk("2026-11-01")]), {0: m})
+        # на рівній відстані (D-1 заповнений, D+1 чекає, матч на D) матч лишається за заповненим
+        self.assertEqual(resmatch.assign([mk("2026-11-10")], cands, today="2026-11-20", settled=[mk("2026-11-08")]), {})
+        # заповнений рядок за сьогодні (позицію розрахували вручну) тримає матч і при include_today=False
+        self.assertEqual(resmatch.assign([mk("2026-11-08")], cands, today="2026-11-09", include_today=False,
+                                         settled=[mk("2026-11-09")]), {})
+
+    def test_settled_near_bounds(self):
+        from itfbot.journals import resmatch
+        mk = lambda d, t="": {"match_day": d, "p1": "A One", "p2": "B Two", "total_games": t}
+        done = lambda r: bool(r["total_games"])
+        rows = [mk("2026-11-01", "15"), mk("2026-11-02", "16"), mk("2026-11-05", "RET"), mk("2026-11-11"), mk("", "17")]
+        got = resmatch.settled_near(rows, [rows[3], mk("")], done)
+        self.assertEqual([r["match_day"] for r in got], ["2026-11-02", "2026-11-05"])        # межа: 11.11 − 9 днів
+        self.assertEqual(resmatch.settled_near(rows, [mk("")], done), [])
 
 
 class JournalWriteFailureTests(CoreBase):

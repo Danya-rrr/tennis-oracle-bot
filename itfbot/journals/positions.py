@@ -212,13 +212,14 @@ def pos_cmd(a):
         print(f"   Після матчу: {_me()} pos-result {nid} --total <геймів> --margin <різниця геймів фаворитки> --set1 6-1   (або --auto, якщо результат уже в базі)")
 
 
-def _auto_settle(need: list[dict]) -> int:
+def _auto_settle(need: list[dict], rows: list[dict]) -> int:
     """Розрахунок відкритих позицій із бази. Матч шукає resmatch.assign (ближчий за датою у вікні ±3 дні, один матч на одну
     пару й день; позиції на сьогоднішні й майбутні матчі не розраховуються: результат у базі міг би належати іншому матчу
     тієї ж пари). Усі позиції одного матчу (різні ринки) беруть той самий результат. -> скільки розраховано."""
     dmin = min(r["match_day"] for r in need).replace("-", "")
-    res = result_index(load_matches(), _date_shift(int(dmin), -8), merged_names())
-    found = _resmatch.assign(need, lambda r: res.get(frozenset((r["p1"], r["p2"])), []), include_today=False)
+    res = result_index(load_matches(), _date_shift(int(dmin), -4 * _resmatch.WINDOW_DAYS), merged_names())
+    settled = _resmatch.settled_near(rows, need, lambda r: bool(r["outcome"]))       # розраховані займають свій матч
+    found = _resmatch.assign(need, lambda r: res.get(frozenset((r["p1"], r["p2"])), []), include_today=False, settled=settled)
     done = 0
     for i, m in sorted(found.items()):
         r = need[i]
@@ -250,7 +251,7 @@ def pos_result_cmd(a):
         if not need:
             print("Відкритих позицій з відомою датою немає.")
             return
-        done = _auto_settle(need)
+        done = _auto_settle(need, rows)
         _write_pos(rows)
         print(f"Розраховано з бази: {done}. Лишилось відкритих: {sum(1 for r in rows if not r['outcome'])} (результати потрапляють у базу через auto або import-flashscore).")
         return

@@ -195,8 +195,10 @@ def core_review_cmd(a):
     need = [r for r in rows if not (r.get("total_games") or "").strip()]
     if need:
         dmin = min(r["match_day"] for r in need).replace("-", "")
-        res = result_index(load_matches(), _date_shift(int(dmin), -8), merged_names())
-        found = _resmatch.assign(need, lambda r: res.get(frozenset((r["p1"], r["p2"])), []))   # матч бази — одній парі й дню
+        res = result_index(load_matches(), _date_shift(int(dmin), -4 * _resmatch.WINDOW_DAYS), merged_names())
+        settled = _resmatch.settled_near(rows, need, lambda r: bool((r.get("total_games") or "").strip()))
+        found = _resmatch.assign(need, lambda r: res.get(frozenset((r["p1"], r["p2"])), []),   # матч бази — одній парі й дню
+                                 settled=settled)
         filled = 0
         for i, m in found.items():
             r = need[i]

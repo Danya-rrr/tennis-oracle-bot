@@ -344,6 +344,18 @@ class PositionsEndToEnd(ModelCase):
         r, = self.rows()
         self.assertEqual((r["total_games"], r["outcome"]), ("15", "W"))
 
+    def test_pos_result_auto_does_not_reuse_match_of_settled_position(self):
+        """Перенесений матч: позиція D+1 уже розрахована, позиція D відкрита — матч бази D+1 не її (11.12.2026)."""
+        self.pos()                                                   # u15.5 на DAY (2026-11-14)
+        self._base_match("2026-11-14", FAV_B, FAV_A)
+        self.assertEqual(run_cli("pos-result", "--auto")[0], 0)
+        self.assertEqual(self.rows()[0]["outcome"], "W")
+        run_cli("pos", FAV_A, FAV_B, "--market", "u15.5", "--odds", "2.11", "--stake", "10", "--date", "2026-11-13")
+        code, out, _ = run_cli("pos-result", "--auto")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([r["outcome"] for r in self.rows()], ["W", ""])
+        self.assertIn("Розраховано з бази: 0", out)
+
     def test_pos_result_auto_skips_today_and_future_positions(self):
         today = datetime.date.today()
         for d in (today, today + datetime.timedelta(days=2)):

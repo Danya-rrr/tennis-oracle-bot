@@ -248,7 +248,7 @@ def fill_results(rows=None, today=None):
     dmin = int(min(r["match_day"] for r in need).replace("-", ""))
     res = defaultdict(list)                  # слово фамилии -> матчи: в базе и в журнале имя может быть написано по-разному
     for m in load_matches():
-        if m["tour"] == "W" and m["date"] >= _date_shift(dmin, -2):
+        if m["tour"] == "W" and m["date"] >= _date_shift(dmin, -4 * _resmatch.WINDOW_DAYS):   # і для рядків settled_near
             for t in _toks(m["w"])[0] | _toks(m["l"])[0]:
                 res[t].append(m)
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -260,7 +260,8 @@ def fill_results(rows=None, today=None):
         return [m for m in found if (same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"]))
                 or (same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"]))]
     filled = 0
-    for i, m in _resmatch.assign(need, cands, today).items():
+    settled = _resmatch.settled_near(rows, need, lambda r: bool((r.get("total_games") or "").strip()))
+    for i, m in _resmatch.assign(need, cands, today, settled=settled).items():
         r = need[i]
         if m["total"] is None or m["ret"]:
             r.update(total_games="RET", fav_won="", result="не доиграно")
