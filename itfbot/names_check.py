@@ -7,13 +7,14 @@
 '?' — немає), чи грали між собою, матчі в один день (дата Sackmann — понеділок тижня: в одному турнірі одна в
 кваліфікації, а друга в основній сітці — не конфлікт, а ознака тієї самої гравчині, рахується окремо), рішення з
 name_links.csv."""
-import argparse, csv, glob, os
+import argparse, csv, glob, os, sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from . import name_links as _nl
 from .config import DATA_DIR
 from .data import load_matches
+from .model import load_model
 from .util import translit_candidates, translit_index
 
 KIND = {"A": "транслітерація", "B": "транслітерація, 1 літера"}
@@ -158,3 +159,28 @@ def names_check_cmd(a: argparse.Namespace) -> None:
     """names-check [--names "A" "B" …]: пари транслітерацій серед жіночих повних імен бази з доказами. Лише друк."""
     names = [n.strip() for n in (getattr(a, "names", None) or []) if n.strip()] or None
     print("\n".join(report(load_matches(), names)))
+
+
+def name_link_cmd(a: argparse.Namespace) -> None:
+    """name-link "Ім'я" "Ім'я в базі" [--other]: записати рішення власника. Ім'я бази — жіноче, з model.json."""
+    elo, _tot, pt = load_model()
+    low = {k.lower(): k for k in elo.n if pt.get(k) in (None, "W")}
+    base = low.get(a.base_name.strip().lower())
+    if base is None:
+        sys.exit(f"«{a.base_name}» немає серед гравчинь у model.json (точне написання; шукай: find <прізвище>). "
+                 "Нічого не записано.")
+    if _nl._key(a.name) == _nl._key(base):
+        sys.exit(f"«{a.name}» і «{base}» — те саме написання, рішення не потрібне. Нічого не записано.")
+    dec = _nl.OTHER if a.other else _nl.SAME
+    own = low.get(a.name.strip().lower())
+    if own and dec == _nl.SAME:
+        print(f"Увага: «{own}» теж є в базі (матчів: {elo.n.get(own, 0)}). build зіллє її історію в «{base}» "
+              f"(матчів: {elo.n.get(base, 0)}); передумаєш — name-link \"{a.name}\" \"{base}\" --other.")
+    try:
+        _nl.append_link(a.name, base, dec)
+    except OSError as e:
+        sys.exit(f"Не вдалося записати {os.path.basename(_nl._path(None))} (відкритий в Excel?): {e}")
+    except (UnicodeDecodeError, csv.Error, ValueError) as e:
+        sys.exit(f"{os.path.basename(_nl._path(None))} не прочитано ({type(e).__name__}): збережи його як CSV UTF-8")
+    what = "та сама гравчиня, що" if dec == _nl.SAME else "ІНША гравчиня, ніж"
+    print(f"Записано: «{a.name}» — {what} «{base}» (матчів у базі: {elo.n.get(base, 0)}).")

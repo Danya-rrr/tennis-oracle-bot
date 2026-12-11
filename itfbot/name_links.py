@@ -1,13 +1,13 @@
 """Рішення власника про написання імен (name_links.csv, рішення власника 11.12.2026).
 
 Одна тенісистка на сайті ITF, у базі й у конторах пишеться по-різному ('Daria Volkova' / 'Darya Volkova'). Бот лише
-знаходить кандидатів (util.translit_candidates) і показує їх; рішення приймає власник командою name-link:
+знаходить кандидатів (util.translit_candidates) і показує їх; рішення приймає власник командою name-link (names_check):
   same  — «X — це та сама гравчиня, що в базі під Y»: розклад, card, research-add беруть Y;
   other — «X — інша гравчиня, ніж Y»: кандидата більше не пропонувати, X можна завести як нову.
 Файл: name,base_name,decision,date; лише дописування. Рішення належить парі імен у будь-якому порядку, і пізніший рядок
 про ту саму пару важить більше (зокрема записаний у зворотному порядку).
-Модуль легкий (лише config і util): його читають research_names і core/match."""
-import argparse, codecs, csv, datetime, io, os, sys
+Модуль легкий (лише config і util): його читають research_names, core/match, data; команда — у names_check."""
+import codecs, csv, datetime, io, os
 from dataclasses import dataclass, field
 
 from . import config as _config
@@ -149,29 +149,3 @@ def append_link(name: str, base_name: str, decision: str, path: str | None = Non
     with atomic_write(p, "w", newline="", encoding="utf-8-sig" if bom else "utf-8") as f:
         f.write(text + buf.getvalue())
     return p
-
-
-def name_link_cmd(a: argparse.Namespace) -> None:
-    """name-link "Ім'я" "Ім'я в базі" [--other]: записати рішення власника. Ім'я бази — жіноче, з model.json."""
-    from .model import load_model                                   # важкий імпорт лише для команди
-    elo, _tot, pt = load_model()
-    low = {k.lower(): k for k in elo.n if pt.get(k) in (None, "W")}
-    base = low.get(a.base_name.strip().lower())
-    if base is None:
-        sys.exit(f"«{a.base_name}» немає серед гравчинь у model.json (точне написання; шукай: find <прізвище>). "
-                 "Нічого не записано.")
-    if _key(a.name) == _key(base):
-        sys.exit(f"«{a.name}» і «{base}» — те саме написання, рішення не потрібне. Нічого не записано.")
-    dec = OTHER if a.other else SAME
-    own = low.get(a.name.strip().lower())
-    if own and dec == SAME:
-        print(f"Увага: «{own}» теж є в базі (матчів: {elo.n.get(own, 0)}). build зіллє її історію в «{base}» "
-              f"(матчів: {elo.n.get(base, 0)}); передумаєш — name-link \"{a.name}\" \"{base}\" --other.")
-    try:
-        append_link(a.name, base, dec)
-    except OSError as e:
-        sys.exit(f"Не вдалося записати {os.path.basename(_path(None))} (відкритий в Excel?): {e}")
-    except (UnicodeDecodeError, csv.Error, ValueError) as e:
-        sys.exit(f"{os.path.basename(_path(None))} не прочитано ({type(e).__name__}): збережи його як CSV UTF-8")
-    what = "та сама гравчиня, що" if dec == SAME else "ІНША гравчиня, ніж"
-    print(f"Записано: «{a.name}» — {what} «{base}» (матчів у базі: {elo.n.get(base, 0)}).")
