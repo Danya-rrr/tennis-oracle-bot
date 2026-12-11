@@ -331,6 +331,19 @@ def _joined_same(ra: set, rb: set) -> bool:
     return bool({"".join(x) for x in itertools.permutations(ra)} & {"".join(x) for x in itertools.permutations(rb)})
 
 
+def utf8_stdio() -> None:
+    """Вивід у файл або стара консоль Windows (cp1250): не падати на кирилиці. Консоль — заміна невідомих символів, файл і
+    канал — UTF-8. Для itf_bot.py і скриптів tools/ (11.12.2026: markets_calib.py падав на виводі у файл)."""
+    for s_ in (sys.stdout, sys.stderr):
+        try:
+            if s_.isatty():
+                s_.reconfigure(errors="replace")
+            else:
+                s_.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def same_player(a, b):
     """Одна ли это игрок под разными написаниями: OddsPapi даёт 'Felitsata Dorofeeva-Rybas', Apify — 'Dorofeeva-Rybas F.'.
     Нужна общая фамилия (слово от 2 букв; одна общая частица de/van/el не считается, если у обоих есть и другие слова),

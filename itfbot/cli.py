@@ -75,7 +75,7 @@ from .players import alias_cmd
 from .preflight import preflight_cmd
 from .research import FRESH_DAYS, research_add_cmd, research_cmd
 from .tails import backtest_tails_cmd
-from .util import start_from
+from .util import start_from, utf8_stdio
 
 
 # ---------- спільні групи аргументів ----------
@@ -378,14 +378,7 @@ def build_parser():
 
 
 def main():
-    for s_ in (sys.stdout, sys.stderr):      # вивід у файл або стара консоль Windows: не падати на символах поза кодуванням
-        try:
-            if s_.isatty():
-                s_.reconfigure(errors="replace")
-            else:
-                s_.reconfigure(encoding="utf-8", errors="replace")
-        except (AttributeError, ValueError):
-            pass
+    utf8_stdio()                             # вивід у файл або стара консоль Windows: не падати на символах поза кодуванням
     a = build_parser().parse_args()
     a.fn(a)
 
