@@ -16,7 +16,7 @@ from .state import Core, NoCore, NoPrior, P_LAST, P_N, _dstr, _me, _side_full, c
 from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, slug_pick, swap_order
 from ..model import load_model
 from ..players import load_aliases
-from ..util import _truthy, level_group
+from ..util import _truthy, level_group, translit_match
 
 
 def core_ctx(model_path=None, dq_path=None):
@@ -537,8 +537,10 @@ def _ctx_links(ctx: dict) -> _nl.Links:
     except OSError:
         sig = (p, None, None)
     if "_links" not in ctx or ctx.get("_links_sig") != sig:
-        ctx["_links"] = _nl.load_links(p) if sig[1] is not None else _nl.Links()
+        ctx["_links"] = _nl.load_links_safe(p) if sig[1] is not None else _nl.Links()
         ctx["_links_sig"] = sig
+        if ctx["_links"].error:                      # битий файл не зупиняє розбір імен: рішень просто немає
+            print(f"⚠ {ctx['_links'].error}", file=sys.stderr)
     return ctx["_links"]
 
 
@@ -548,10 +550,21 @@ def _owner_same(name: str, ctx: dict) -> str | None:
     return ctx["low"].get(base.strip().lower()) if base else None
 
 
+def _slug_allows(own: str, slug: str | None) -> bool:
+    """Рішення власника для імені розкладу не діє, якщо slug Apify явно про іншу людину: не підходить ні словами
+    (slug_pick), ні іншою транслітерацією ('kokotukha-dominika' і 'Dominika Kokotuha' — та сама). Рішення, записане для
+    'Ivanova M.', не має віддати історію Maria гравчині зі slug 'ivanova-margarita'. Немає slug — рішення діє."""
+    sp = slug_pick([own], slug)
+    if sp is None or sp[0]:
+        return True
+    return bool(translit_match(str(slug).replace("-", " "), own))
+
+
 def translit_hint(name: str, ctx: dict) -> list[tuple[str, str, int]]:
     """Кандидати з бази для імені в іншій транслітерації ('Daria Volkova' -> 'Darya Volkova'): [(ім'я, 'A'|'B',
-    матчів)] — лише показати власнику, рішення він записує через name-link. Лише повні імена. Ім'я з бази або вже
-    підтверджене (same) — без кандидатів, відхилені пари (other) — без них. Жіночі імена з лічильниками живуть у ctx
+    матчів)] — лише показати власнику, рішення він записує через name-link. Ім'я з бази або вже
+    підтверджене (same) — без кандидатів, відхилені пари (other) — без них; скорочене ('Kokotukha D.') — за словами
+    прізвища (util.translit_short_match). Жіночі імена з лічильниками живуть у ctx
     одним dict: на ньому тримається кеш індексу name_links.hints."""
     counts = ctx.get("_w_counts")
     if counts is None:
@@ -571,7 +584,7 @@ def core_resolve_fs(name: str, ctx: dict, slug: str | None = None) -> tuple[str,
     idx, low, prof = ctx["idx"], ctx["low"], ctx["C"].prof
     nm = name.strip()
     own = _owner_same(nm, ctx)
-    if own:
+    if own and _slug_allows(own, slug):
         return own, "ok"
     alt = swap_order(nm, low, ctx["elo"].n)          # 'Mushika Mio' -> 'Mio Mushika': інший порядок слів, основна історія
     if alt:

@@ -80,6 +80,16 @@ class Links(TmpCase):
         counts["Masa Jankovic"] = 10
         self.assertEqual(L.hints("Masha Jankovic", counts, cache), [("Masa Jankovic", "A", 10)])
 
+    def test_safe_load_survives_excel_codepage(self):
+        with open(self.path("name_links.csv"), "wb") as f:
+            f.write("name,base_name,decision\nŁucja Kowalska,Lucja Kowalska,same\n".encode("cp1250"))
+        with self.assertRaises(UnicodeDecodeError):
+            L.load_links()
+        lk = L.load_links_safe()
+        self.assertEqual(lk.pairs, {})
+        self.assertIn("UTF-8", lk.error)
+        self.assertIsNone(L.same_as("Łucja Kowalska"))
+
     def test_unknown_decision_is_refused(self):
         with self.assertRaises(ValueError):
             L.append_link("A B", "C D", "maybe")

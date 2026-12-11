@@ -27,11 +27,24 @@ def _path(path: str | None) -> str:
 
 @dataclass
 class Links:
-    """Рішення з файлу: пара ключів -> (номер рядка, name, base_name, рішення)."""
+    """Рішення з файлу: пара ключів -> (номер рядка, name, base_name, рішення); error — чому файл не прочитано
+    (load_links_safe), тоді рішень немає."""
     pairs: dict[frozenset, tuple[int, str, str, str]] = field(default_factory=dict)
+    error: str = ""
+    _same: dict[str, str] | None = field(default=None, repr=False, compare=False)
 
     def get(self, a: str, b: str) -> tuple[int, str, str, str] | None:
         return self.pairs.get(frozenset((_key(a), _key(b))))
+
+    def same_map(self) -> dict[str, str]:
+        """Ключ імені (колонка name) -> ім'я бази за найпізнішим рішенням same; будується раз на Links."""
+        if self._same is None:
+            last: dict[str, tuple[int, str]] = {}
+            for i, n, base, dec in self.pairs.values():
+                if dec == SAME and (_key(n) not in last or i > last[_key(n)][0]):
+                    last[_key(n)] = (i, base)
+            self._same = {k: base for k, (_i, base) in last.items()}
+        return self._same
 
 
 def _read(path: str) -> tuple[str, bool, str]:
@@ -57,17 +70,25 @@ def load_links(path: str | None = None) -> Links:
     return out
 
 
+def load_links_safe(path: str | None = None) -> Links:
+    """Як load_links, але не падає: файл не прочитано (відкритий, не UTF-8 після Excel, битий CSV) — порожні рішення
+    з поясненням у Links.error. Для щоденних команд і build: через цей файл вони не мають зупинятись."""
+    try:
+        return load_links(path)
+    except (OSError, UnicodeDecodeError, csv.Error, ValueError) as e:
+        return Links(error=f"{os.path.basename(_path(path))} не прочитано ({type(e).__name__}: {e}); "
+                           "рішення name-link не діють — збережи файл як CSV UTF-8")
+
+
 def same_as(name: str, links: Links | None = None) -> str | None:
     """Ім'я бази, яким власник підтвердив name (рішення same, name — у колонці name), або None. Кілька — найпізніше."""
-    lk = links if links is not None else load_links()
-    k = _key(name)
-    got = [(i, base) for i, n, base, dec in lk.pairs.values() if dec == SAME and _key(n) == k]
-    return max(got)[1] if got else None
+    lk = links if links is not None else load_links_safe()
+    return lk.same_map().get(_key(name))
 
 
 def decided(name: str, base_name: str, links: Links | None = None) -> str:
     """Рішення про пару в будь-якому порядку: 'same', 'other' або '' (не вирішено)."""
-    hit = (links if links is not None else load_links()).get(name, base_name)
+    hit = (links if links is not None else load_links_safe()).get(name, base_name)
     return hit[3] if hit else ""
 
 
@@ -83,7 +104,7 @@ def hints(name: str, counts: dict[str, int], cache: dict | None = None,
     уже підтвердив його (same). counts — лише жіночі імена бази (ім'я -> матчів; у elo.n є й чоловіки), і не
     defaultdict: звернення до відсутнього ключа додало б його. cache — dict (напр. ctx), де живе індекс: він
     перебудовується, якщо counts — інший об'єкт або змінився його розмір."""
-    lk = links if links is not None else load_links()
+    lk = links if links is not None else load_links_safe()
     if same_as(name, lk):
         return []
     sig = (id(counts), len(counts))
@@ -142,6 +163,10 @@ def name_link_cmd(a: argparse.Namespace) -> None:
     if _key(a.name) == _key(base):
         sys.exit(f"«{a.name}» і «{base}» — те саме написання, рішення не потрібне. Нічого не записано.")
     dec = OTHER if a.other else SAME
+    own = low.get(a.name.strip().lower())
+    if own and dec == SAME:
+        print(f"Увага: «{own}» теж є в базі (матчів: {elo.n.get(own, 0)}). build зіллє її історію в «{base}» "
+              f"(матчів: {elo.n.get(base, 0)}); передумаєш — name-link \"{a.name}\" \"{base}\" --other.")
     try:
         append_link(a.name, base, dec)
     except OSError as e:

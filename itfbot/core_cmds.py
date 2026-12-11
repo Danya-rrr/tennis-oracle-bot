@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from .config import CORE_LINES, CORE_LOG, CORE_MIN_SCORE, CORE_RUNS, HERE, PRIO_DAYS, STALE_START_S
 from .core.match import (
     _conf_txt, _core_ctx_or_exit, _core_index, _db_warn, _is_sel, core_ctx, core_match,
-    core_print, core_resolve_any, core_resolve_fs, item_stage,
+    core_print, core_resolve_any, core_resolve_fs, item_stage, translit_hint,
 )
 from .core.scoring import _ftxt
 from .core.state import NoCore, _dstr, _me
@@ -390,29 +390,10 @@ def _scan_items(ctx: dict, items: list[dict], odds_rows: list[dict], op: dict | 
     return scan
 
 
-def _women_counts(ctx: dict) -> dict[str, int]:
-    """Жіночі імена бази -> матчів для name_links.hints: звичайний dict (elo.n — defaultdict і з чоловіками), один на
-    контекст, щоб індекс транслітерацій, який hints тримає в ctx, не перебудовувався."""
-    c = ctx.get("women_n")
-    if c is None:
-        elo, pt = ctx["elo"], ctx["pt"]
-        c = ctx["women_n"] = {k: n for k, n in elo.n.items() if pt.get(k) in (None, "W")}
-    return c
-
-
 def name_found(name: str, ctx: dict) -> list[tuple[str, str, int]]:
-    """Кандидати в іншій транслітерації для імені без бази (name_links.hints): [(ім'я бази, 'A'|'B', матчів)].
-    Рішення власника (name_links.csv) читаються раз на контекст. Підказка не обов'язкова: файл рішень не читається
-    (відкритий, зіпсований) — попередження й порожньо, оцінка йде як без підказки."""
-    if "name_links" not in ctx:
-        try:
-            ctx["name_links"] = _links.load_links()
-        except (OSError, UnicodeDecodeError, csv.Error) as e:
-            print(f"⚠ name_links.csv не прочитано, підказок про написання імен не буде: {redact(e)}", file=sys.stderr)
-            ctx["name_links"] = None
-    if ctx["name_links"] is None:
-        return []
-    return _links.hints(name, _women_counts(ctx), ctx, ctx["name_links"])
+    """Кандидати в іншій транслітерації для імені без бази: [(ім'я бази, 'A'|'B', матчів)] — core/match.translit_hint
+    (рішення власника й індекс кешуються в ctx; битий name_links.csv — попередження й рішень немає, оцінка як була)."""
+    return translit_hint(name, ctx)
 
 
 def name_hint(name: str, ctx: dict) -> str:

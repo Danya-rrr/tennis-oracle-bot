@@ -846,6 +846,23 @@ class OwnerNameLinks(ModelCase):
         os.remove(self.links)
         self.assertEqual(core_resolve_fs("Anna Blinkowa", ctx), ("Anna Blinkowa", "none"))  # файл прибрали — як раніше
 
+    def test_slug_of_another_person_overrides_the_decision(self):
+        ctx = self.ctx()
+        name_links.append_link("Blinkowa A.", FAV_A, name_links.SAME)
+        self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkova-anna"), (FAV_A, "ok"))      # slug — вона
+        self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkowa-anna"), (FAV_A, "ok"))      # транслітерація
+        self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkowa-agata")[1], "none")         # інша людина
+
+    def test_broken_links_file_does_not_stop_resolution(self):
+        with open(self.links, "wb") as f:
+            f.write("name,base_name,decision\nAnna Blinkowa,Anna Blinkova,same\nŁucja Kowalska,Ł,same\n".encode("cp1250"))
+        ctx = self.ctx()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(core_resolve_fs("Anna Blinkowa", ctx), ("Anna Blinkowa", "none"))
+            self.assertEqual([n for n, _t, _k in core_match_mod.translit_hint("Anna Blinkowa", ctx)], [FAV_A])
+        self.assertIn("UTF-8", err.getvalue())
+
     def test_other_or_unknown_base_name_changes_nothing(self):
         ctx = self.ctx()
         name_links.append_link("Anna Blinkowa", FAV_A, name_links.OTHER)
@@ -860,7 +877,9 @@ class OwnerNameLinks(ModelCase):
         self.assertEqual(core_match_mod.translit_hint("Anna Blinkowa", ctx), [(FAV_A, "A", n_a)])
         self.assertEqual(ctx["_translit_sig"][0], id(ctx["_w_counts"]))                     # кеш індексу живе в ctx
         self.assertEqual(core_match_mod.translit_hint(FAV_A, ctx), [])                    # уже в базі
-        self.assertEqual(core_match_mod.translit_hint("Blinkowa A.", ctx), [])           # скорочене — без кандидатів
+        # скорочене з розкладу: прізвище в іншій транслітерації + ініціал (11.12.2026, util.translit_short_match)
+        self.assertEqual([n for n, _t, _k in core_match_mod.translit_hint("Blinkowa A.", ctx)], [FAV_A])
+        self.assertEqual(core_match_mod.translit_hint("Blinkowa Z.", ctx), [])            # ініціал не той
         name_links.append_link("Anna Blinkowa", FAV_A, name_links.OTHER)
         self.assertEqual(core_match_mod.translit_hint("Anna Blinkowa", ctx), [])
         name_links.append_link("Anna Blinkowa", FAV_A, name_links.SAME)                 # пізніше рішення важить більше

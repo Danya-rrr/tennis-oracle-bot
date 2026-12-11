@@ -138,6 +138,23 @@ class Translit(unittest.TestCase):
             self.assertEqual(U.translit_word(w), U.translit_word(w.replace("y", "i")), w)
         self.assertEqual(U.translit_match("Yelena Ivanova", "Ielena Ivanova"), "A")
 
+    def test_short_name_candidates(self):
+        """Скорочене ім'я розкладу проти повного: прізвище в іншій транслітерації + ініціал (11.12.2026)."""
+        rnd = random.Random(26)
+        for _ in range(N):
+            first, last = person(rnd)
+            alt = last + "ia" + "na"
+            full, short = f"{first} {last}ya{'na'}", f"{alt.capitalize()} {first[0]}."
+            if len(last) + 4 < U.TRANSLIT_SHORT:
+                continue
+            self.assertEqual(U.translit_match(short, full), "A", (short, full))
+            self.assertEqual(U.translit_match(full, short), "A", (short, full))
+            near = {first[0].lower(), U.translit_word(first.lower())[0]}          # 'W.' і 'V.' — одна буква після згортки
+            other = rnd.choice([c for c in string.ascii_uppercase if U.translit_word(c.lower()) not in near])
+            self.assertEqual(U.translit_match(f"{alt.capitalize()} {other}.", full), "", (short, full, other))
+        for a, b in (("Volkova D.", "Darya Volkova"), ("Li M.", "Mei Li"), ("Kokotukha D.", "Kokotuha D.")):
+            self.assertEqual(U.translit_match(a, b), "", (a, b))
+
     def test_candidates_agree_with_match(self):
         rnd = random.Random(24)
         names = [" ".join(person(rnd)) for _ in range(300)]
