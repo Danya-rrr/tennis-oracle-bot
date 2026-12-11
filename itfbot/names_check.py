@@ -6,18 +6,22 @@
 матчів, роки першого й останнього матчу, країна (найчастіший winner_ioc/loser_ioc файлів Sackmann data/wta_matches*.csv;
 '?' — немає), чи грали між собою, матчі в один день (дата Sackmann — понеділок тижня: в одному турнірі одна в
 кваліфікації, а друга в основній сітці — не конфлікт, а ознака тієї самої гравчині, рахується окремо), рішення з
-name_links.csv."""
+name_links.csv.
+Пари — лише двох повних імен. Скорочений запис ('Yang Y.', крапка в імені, як data._abbrev_parts) з кандидатом-
+транслітерацією — переважно шум (згортка j/y -> i для піньїня й корейських імен хибна: 'Yang Y.' / 'Ya Jiang'), тож
+такі записи йдуть коротким розділом у кінці (до SHORT_MAX рядків; більше — лише кількість)."""
 import argparse, csv, glob, os, sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from . import name_links as _nl
 from .config import DATA_DIR
-from .data import load_matches
+from .data import load_matches, owner_links
 from .model import load_model
 from .util import translit_candidates, translit_index
 
 KIND = {"A": "транслітерація", "B": "транслітерація, 1 літера"}
+SHORT_MAX = 15                                   # більше скорочених записів з кандидатом — лише кількість
 
 
 @dataclass
@@ -133,14 +137,21 @@ def pair_line(p: Pair, recs: dict[str, Rec]) -> str:
             f"    {KIND[p.kind]}; " + "; ".join(flags) + f"; рішення власника: {dec}")
 
 
+def is_short(name: str) -> bool:
+    """Скорочений запис бази ('Yang Y.', 'Mediorreal A. V.'): крапка в імені, як data._abbrev_parts."""
+    return "." in name
+
+
 def report(matches: list[dict], names: list[str] | None = None, links: _nl.Links | None = None,
            data_dir: str = DATA_DIR) -> list[str]:
-    """Рядки звіту: пари всієї бази або кандидати для names."""
+    """Рядки звіту: пари всієї бази або кандидати для names. Пари зі скороченим записом — окремо (short_lines)."""
     counts = women_counts(matches)
-    raw = find_pairs(counts, names)
-    recs = histories(matches, {n for p in raw for n in p[:2]})
+    found = find_pairs(counts, names)
+    raw = [p for p in found if not is_short(p[0]) and not is_short(p[1])]
+    shorts = [p for p in found if is_short(p[0]) or is_short(p[1])]
+    recs = histories(matches, {n for p in found for n in p[:2]})
     countries(recs, data_dir)
-    pairs = evidence(raw, recs, links if links is not None else _nl.load_links())
+    pairs = evidence(raw, recs, links if links is not None else owner_links())
     by = Counter(p.kind for p in pairs)
     head = (f"Кандидати для {', '.join(f'«{n}»' for n in names)}" if names is not None
             else f"Пари жіночих повних імен бази (імен: {len(counts)})")
@@ -150,9 +161,30 @@ def report(matches: list[dict], names: list[str] | None = None, links: _nl.Links
         out.append(pair_line(p, recs))
         if not p.decision:
             out.append(f"    та сама: name-link \"{p.b}\" \"{p.a}\"; інша: name-link \"{p.b}\" \"{p.a}\" --other")
+    out += short_lines(shorts, recs, full_list=names is not None)
     if names is not None:
-        out += [f"«{n}»: кандидатів немає" for n in names if not any(n in (p.a, p.b) for p in pairs)]
+        out += [f"«{n}»: кандидатів немає" for n in names if not any(n in p[:2] for p in found)]
     return out
+
+
+def short_lines(shorts: list[tuple[str, str, str]], recs: dict[str, Rec], full_list: bool = False) -> list[str]:
+    """Розділ «скорочені записи з кандидатом»: рядок на скорочений запис; понад SHORT_MAX (і не для --names) —
+    лише кількість, щоб шум не заступив пари повних імен."""
+    by: dict[str, list[str]] = defaultdict(list)
+    for x, y, _kind in shorts:
+        short, other = (x, y) if is_short(x) else (y, x)
+        by[short].append(other)
+    if not by:
+        return []
+    head = (f"Скорочені записи з кандидатом іншого написання: {len(by)} (часто шум — піньїнь, корейські імена; "
+            "перевір вручну, у пари вище не входять)")
+    if len(by) > SHORT_MAX and not full_list:
+        return [head + ". Список не друкую: names-check --names \"Прізвище І.\" покаже кандидатів запису."]
+    lines = [head + ":"]
+    for short in sorted(by, key=lambda n: (-recs[n].n, n)):
+        alts = ", ".join(f"«{o}» {recs[o].n} м." for o in sorted(by[short], key=lambda o: (-recs[o].n, o))[:3])
+        lines.append(f"    «{short}» {recs[short].n} м. — {alts}")
+    return lines
 
 
 def names_check_cmd(a: argparse.Namespace) -> None:

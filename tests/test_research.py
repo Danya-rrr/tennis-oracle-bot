@@ -4,7 +4,7 @@ import argparse, contextlib, csv, datetime, glob, io, json, os, unittest
 from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, future_iso, run_cli
-from itfbot import core_cmds, junior, research
+from itfbot import auto, core_cmds, data, junior, research
 from itfbot import name_links as L
 from itfbot.integrations.flashscore import FS_HEADER
 from itfbot import research_names as nm
@@ -464,7 +464,7 @@ class ResearchAdd(ResearchBase):
     def test_match_under_abbreviated_record_is_not_doubled(self):
         """Імпорт записав «Roussou F.» з днем матчу; рядок сторінки ITF — понеділок тижня, повне ім'я з new."""
         self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1")])
-        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35)),
+        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1"),
                           row(winner="Fani Roussou", loser=FAV_B, new="winner", date=ago(35), score="6-3 6-3")])
         self.assertIn("рядок 2 пропущено: матч уже є в базі під іншим записом гравчині (Anna Blinkova — Roussou F.)",
                       out)
@@ -480,9 +480,62 @@ class ResearchAdd(ResearchBase):
         self.links_cleanup()
         self.write_data([(ago(30), "Daria Volkova", FAV_A, "6-1 6-1"), (ago(200), "Darya Volkova", FAV_B, "6-1 6-1")])
         L.append_link("Daria Volkova", "Darya Volkova", L.SAME)
-        out = self.added([row(winner="Darya Volkova", date=ago(35)), row(winner="Darya Volkova", date=ago(80))])
+        out = self.added([row(winner="Darya Volkova", date=ago(35), score="6-1 6-1"),
+                          row(winner="Darya Volkova", date=ago(80))])
         self.assertIn("рядок 2 пропущено: матч уже є в базі під іншим записом гравчині", out)
         self.assertEqual(len(self.manual_rows()), 1)                    # другий рядок — інший тиждень
+
+    def test_rematch_under_abbreviated_record_is_kept(self):
+        """Під іншим записом той самий матч — лише та сама переможниця й той самий рахунок: реванш у вікні −16…+10 днів
+        (інший рахунок чи інша переможниця) — інший матч, рядок не губиться."""
+        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1"), (ago(30), FAV_B, "Roussou F.", "6-2 6-2")])
+        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-3 6-4"),
+                          row(winner="Fani Roussou", loser=FAV_B, new="winner", date=ago(35), score="6-2 6-2")])
+        self.assertNotIn("під іншим записом", out)
+        self.assertEqual(sorted((r["winner_name"], r["loser_name"], r["score"]) for r in self.manual_rows()),
+                         [("Fani Roussou", FAV_A, "6-3 6-4"), ("Fani Roussou", FAV_B, "6-2 6-2")])
+
+    def test_abbreviation_that_build_would_not_merge_is_not_an_alias(self):
+        """Одне правило з build: «Anna Filipa Roussou» теж підходить до «Roussou F.» (ініціал від будь-якого слова), тож
+        build запис не зіллє — і research-add не вважає матч під ним матчем «Fani Roussou»."""
+        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1"),
+                         (ago(400), "Anna Filipa Roussou", FAV_B, "6-1 6-1")])
+        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")])
+        self.assertNotIn("під іншим записом", out)
+        self.assertEqual([r["winner_name"] for r in self.manual_rows()], ["Fani Roussou"])
+
+    def test_link_for_abbreviation_that_fits_two_full_names_is_not_applied(self):
+        """Рішення same для скороченого «Ivanova M.» не діє, якщо скороченню підходить ще одна повна тезка (як у build,
+        data._abbrev_others): помилка з поясненням, а не мовчазне злиття історій."""
+        self.links_cleanup()
+        L.append_link("Ivanova M.", "Maria Ivanova", L.SAME)
+        self.assertEqual(nm.linked("Ivanova M.", known("Maria Ivanova", FAV_A)), "Maria Ivanova")
+        base = known("Maria Ivanova", "Margarita Ivanova")
+        self.assertIsNone(nm.linked("Ivanova M.", base))
+        msg = str(self.raises(lambda: nm.resolve("Ivanova M.", base)))
+        self.assertIn("неоднозначно", msg)
+        self.assertIn("рішення name-link «Ivanova M.» -> «Maria Ivanova» не застосовано", msg)
+        self.assertIn("Margarita Ivanova", msg)
+        base = known("Maria Ivanova", "Anna Margarita Ivanova")          # ініціал не першого слова: build теж бачить
+        self.assertIsNone(nm.linked("Ivanova M.", base))
+        self.assertEqual(nm.resolve("Ivanova M.", base), ("Maria Ivanova", False))   # правило research-add — як було
+
+    def test_broken_name_links_file_does_not_stop_research_add_or_prepare(self):
+        """name_links.csv, збережений Excel у cp1250: research-add і список пар auto --prepare працюють без рішень,
+        попередження — одне."""
+        self.links_cleanup()
+        with open(self.path("name_links.csv"), "wb") as f:
+            f.write("name,base_name,decision,date\r\nŠárka Nováková,Sarka Novakova,same,2026-12-11\r\n"
+                    .encode("cp1250"))
+        with mock.patch.object(data, "_LINKS_WARNED", set()):
+            out = self.added([row(), row(winner=FAV_B, loser="Daria Volkova", date=ago(9))])
+        self.assertEqual(out.count("name_links.csv не прочитано"), 1, out)
+        self.assertEqual(len(self.manual_rows()), 2)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            res = research.prepare_list([item("Newgirl Z.", FAV_B), item("Daria Volkowa", FAV_A)],
+                                        min_share=0.0, min_score=0.0)
+        gaps = {p.name: p.gaps for rp in res.pairs for p in rp.players}
+        self.assertIn("Newgirl Z.", gaps)
 
     def test_two_new_marks_with_swapped_words_are_refused(self):
         self.refused([row(winner=NEW, new="winner"), row(winner="Newgirl Zed", new="winner", date=ago(40))], "рядок 3:")
@@ -652,6 +705,51 @@ class ResearchAddJunior(ResearchBase):
                      "Marina Ivanova")
         self.assertEqual(self.junior_files(), [])
 
+    def test_player_known_only_by_abbreviated_record(self):
+        """Гравчиня сторінки ITF, яка в базі лише «Roussou F.» (build зіллє запис з «Fani Roussou»): юніорський рядок —
+        під цим записом. Скороченню підходить ще одна повна тезка — запис не її: як і раніше, жодної гравчині з бази."""
+        self.write_data([(ago(300), "Roussou F.", FAV_A, "6-1 6-1")])
+        code, out, err = self.add([row(winner="Fani Roussou", loser=KID)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("«Fani Roussou» -> Roussou F. (база)", out)
+        self.assertEqual([(r["winner_name"], r["loser_name"]) for r in self.junior_rows()], [("Roussou F.", KID)])
+        self.write_data([(ago(300), "Roussou F.", FAV_A, "6-1 6-1"), (ago(200), "Fiona Roussou", FAV_B, "6-1 6-1")])
+        self.refused([row(winner="Fani Roussou", loser="Kid Other", date=ago(40))], "жодної гравчині з бази")
+
+    def write_adult(self, rows):
+        with open(self.path("research_add.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(research.ADD_COLS + research.ADD_OPTIONAL)
+            w.writerows(rows)
+
+    def test_forecast_import_when_adult_rows_of_the_page_player_were_skipped(self):
+        """Сценарій forecast: research-itf записав дорослі й юніорські рядки «Fani Roussou»; research-add пропустив усі
+        її дорослі рядки (той самий матч уже є під «Roussou F.»). research-add --junior не зупиняє запуск: рядок іде під
+        «Roussou F.» (запис не однозначний — test_junior_row_of_player_from_adult_file_waits)."""
+        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1")])
+        self.write_adult([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")])
+        with open(self.path("research_add_junior.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(research.ADD_COLS + research.JUNIOR_OPTIONAL)
+            w.writerow(row(winner="Fani Roussou", loser=KID, date=ago(400), tn="J60 Town")[:8] + [""])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(auto._forecast_import(argparse.Namespace()), 0)
+        self.assertIn("під іншим записом гравчині", out.getvalue())
+        self.assertEqual(self.manual_rows(), [])
+        self.assertEqual([r["winner_name"] for r in self.junior_rows()], ["Roussou F."])
+
+    def test_junior_row_of_player_from_adult_file_waits(self):
+        """Гравчиня з research_add.csv, якої ще немає в базі (її дорослі рядки не внесено) і запис якої не знайдено:
+        юніорський рядок пропускається з поясненням і лишається у файлі, запуск не зупиняється."""
+        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1"), (ago(200), "Fiona Roussou", FAV_B, "6-1 6-1")])
+        self.write_adult([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")])
+        code, out, err = self.add([row(winner="Fani Roussou", loser=KID, date=ago(400))])
+        self.assertEqual(code, 0, err)
+        self.assertIn("рядок 2 пропущено: «Fani Roussou» ще немає в базі", out)
+        self.assertNotIn("Зіставлено: «Fani Roussou»", out)
+        self.assertEqual(self.junior_rows(), [])
+        self.refused([row(winner="Kid One", loser=KID)], "жодної гравчині з бази")     # не з research_add.csv — помилка
+
     def test_junior_template(self):
         self.assertTrue(research.ensure_junior_template())
         with open(self.path("research_add_junior.csv"), encoding="utf-8") as f:
@@ -804,7 +902,7 @@ class NameGap(TmpCase):
 
     def ctx(self):
         n = {"Darya Volkova": 43, "Hind Heddar": 80, "Other P.": 3}
-        return {"elo": argparse.Namespace(n=n), "low": {k.lower(): k for k in n}}
+        return {"elo": argparse.Namespace(n=n), "low": {k.lower(): k for k in n}, "pt": {}}
 
     def player(self, name, ctx=None, status="none", weak=True):
         return research._player(ctx or self.ctx(), name, name, status, {"n": 0, "last": 0}, weak, self.DAY)

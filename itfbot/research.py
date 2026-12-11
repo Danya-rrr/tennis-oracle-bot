@@ -13,10 +13,11 @@ from . import junior as _junior
 from . import name_links as _nl
 from . import research_names as _nm
 from .config import CORE_MIN_SCORE, CORE_MIN_SHARE, DEFAULT_TAX, FAV_MIN_N, FILL_STALE_DAYS, HERE, JUNIOR_DIR, ROUND_ORDER
-from .core.match import _core_ctx_or_exit, _core_index, _db_gaps, _is_sel, core_ctx, core_resolve_any
+from .core.match import (_core_ctx_or_exit, _core_index, _db_gaps, _is_sel, core_ctx, core_resolve_any,
+                         translit_hint)
 from .core.scoring import _ftxt
 from .core.state import _dstr, _me
-from .data import load_matches, parse_score
+from .data import load_matches, parse_score, parse_sets
 from .dataquality import NOT_COLLECTED, QUAL_ROUNDS, SOURCE_GAP, _prev_ym
 from .integrations import apify
 from .integrations.flashscore import FS_HEADER, ITF_NAME, WTA_CODES, _fs_cands, _fs_parse_name, import_flashscore_cmd
@@ -191,7 +192,7 @@ def _player(ctx: dict, name: str, base: str, status: str, prof: dict, weak: bool
             txt = ", ".join(f"{k} (матчів: {n})" for k, n in found)
             return Player(name, base, weak, 0, 0, ("amb",), f"ім'я неоднозначне, тезки в базі: {txt}", found)
     n, last = prof["n"], prof["last"] if prof["n"] else 0
-    alts = _name_hints(ctx, name) if status == "none" and n == 0 else []
+    alts = translit_hint(name, ctx) if status == "none" and n == 0 else []
     if alts:
         return Player(name, base, weak, 0, 0, ("name?",), _nl.hint_text(name, alts), alts=tuple(alts))
     gaps, why, hole = [], [], ""
@@ -210,15 +211,6 @@ def _player(ctx: dict, name: str, base: str, status: str, prof: dict, weak: bool
             gaps.append("hole")
             why.append(f"у базі немає її матчів за {hole} (база за ці місяці неповна) — внеси сторінку ITF")
     return Player(name, base, weak, n, last, tuple(gaps), "; ".join(why), hole=hole)
-
-
-def _name_hints(ctx: dict, name: str) -> list[tuple[str, str, int]]:
-    """Кандидати іншого написання імені розкладу серед жіночих імен бази (name_links.hints), без пар, про які власник
-    уже вирішив. Індекс і рішення живуть у ctx (один раз на запуск)."""
-    if "_women_n" not in ctx:
-        ctx["_women_n"] = {k: ctx["elo"].n.get(k, 0) for k in ctx["low"].values()}
-        ctx["_name_links"] = _nl.load_links()
-    return _nl.hints(name, ctx["_women_n"], ctx, ctx["_name_links"])
 
 
 # ---------- місяці, де неповна сама база ----------
@@ -771,7 +763,9 @@ def _norm_level(text: str, tournament: str) -> str:
 def _resolve_junior(name: str, base: _nm.Names) -> tuple[str, bool]:
     """Ім'я з юніорського файлу -> (ім'я, чи є в базі). Однозначно знайдена в базі — написання бази; немає в базі або
     лише схожий запис — як уписано (юніорська суперниця). Тезки, одне слово, пара — ValueError, як у _nm.resolve.
-    Рішення власника same (name_links.csv) — ім'я бази."""
+    Рішення власника same (name_links.csv) — ім'я бази. Повне ім'я, під яким у базі лише скорочений запис, що його
+    build зіллє з цим ім'ям ('Fani Roussou' / 'Roussou F.', _short_record), — цей запис: її дорослі рядки research-add
+    міг пропустити як дублі під ним (_skip_aliased), і юніорські інакше лишились би без гравчині з бази."""
     _nm._shape(name)
     linked = _nm.linked(name, base)
     if linked:
@@ -784,7 +778,17 @@ def _resolve_junior(name: str, base: _nm.Names) -> tuple[str, bool]:
     found = _nm._for_short(base, sur, ini)[0] if ini else set(base.folded.get(_nm.fold(name), ()))
     if len(found) > 1:
         raise ValueError(f"«{name}»: неоднозначно, у базі {_nm.listing(base, found)}. Напиши повне ім'я, як у базі")
-    return (next(iter(found)), True) if found else (name, False)
+    if found:
+        return next(iter(found)), True
+    short = _short_record(name, base) if not ini else None
+    return (short, True) if short else (name, False)
+
+
+def _short_record(name: str, base: _nm.Names) -> str | None:
+    """Єдиний скорочений запис бази, який build зіллє з повним name (research_names.build_merges), або None."""
+    words = _nm.parse(name, dotted_lead=True)[0]
+    hits = [o for o in _nm._sharing(base, words[1:]) if base.parsed[o][1] and _nm.build_merges(o, name, base)]
+    return hits[0] if len(hits) == 1 else None
 
 
 @dataclass
@@ -832,8 +836,10 @@ def _declare(base: _nm.Names, rows: list[tuple[int, dict]], marked: set[str]) ->
     return fresh
 
 
-def _check_extra(v: dict[str, str], out: _Row, junior: bool) -> list[str]:
-    """Колонка new; для --junior — ще й умова «хоча б одна гравчиня з бази»."""
+def _check_extra(v: dict[str, str], out: _Row, junior: bool, coming: set[str] = frozenset()) -> list[str]:
+    """Колонка new; для --junior — ще й умова «хоча б одна гравчиня з бази». coming — згорнуті імена з
+    research_add.csv (_adult_file_names): гравчиня, чиїх дорослих рядків ще немає в базі (research-add пропустив їх як
+    дублі чи відсіяв), — рядок пропускається з поясненням і лишається у файлі, а не зупиняє запуск (forecast)."""
     if not junior:
         return [] if v["new"].lower() in NEW_SIDES else [f"new «{v['new']}»: очікується winner, loser, both або порожньо"]
     errors = []
@@ -841,14 +847,19 @@ def _check_extra(v: dict[str, str], out: _Row, junior: bool) -> list[str]:
         errors.append(f"new «{v['new']}»: у режимі --junior колонка new не потрібна (кого немає в базі, той і так "
                       "пишеться як юніорська суперниця)")
     if len(out.known) == 2 and not any(out.known.values()):
-        errors.append("жодної гравчині з бази: юніорські матчі потрібні лише для гравчинь бази")
+        wait = [out.typed[c] for c in ("winner", "loser") if _nm.fold(out.typed[c]) in coming]
+        if wait and not errors:
+            out.skip = (f"«{wait[0]}» ще немає в базі: її рядки з {os.path.basename(ADD_TEMPLATE)} не внесено (дублі "
+                        "під іншим записом чи відсів). Рядок лишається у файлі й допишеться, коли вона буде в базі")
+        else:
+            errors.append("жодної гравчині з бази: юніорські матчі потрібні лише для гравчинь бази")
     return errors
 
 
 def _check_row(line: int, row: dict, base: _nm.Names, marked: set[str], fresh: set[str],
-               junior: bool = False) -> tuple[_Row, list[str]]:
+               junior: bool = False, coming: set[str] = frozenset()) -> tuple[_Row, list[str]]:
     """Рядок файлу -> (_Row, помилки). marked — позначені в new, fresh — ті з них, кого ще немає в базі.
-    junior: ім'я без бази — не помилка (юніорська суперниця), level пишеться як є."""
+    junior: ім'я без бази — не помилка (юніорська суперниця), level пишеться як є; coming — див. _check_extra."""
     v = _values(row)
     out = _Row(line, {"status": "finished", "winner": "home", "tour": "ITF Women", "isDoubles": False}, {}, {}, {})
     item, errors = out.item, []
@@ -895,7 +906,7 @@ def _check_row(line: int, row: dict, base: _nm.Names, marked: set[str], fresh: s
     if v["winner"] and (_nm.parse(v["winner"]) == _nm.parse(v["loser"])
                         or len(out.names) == 2 and out.names["winner"] == out.names["loser"]):
         errors.append("переможниця і суперниця — та сама гравчиня")
-    errors += _check_extra(v, out, junior)
+    errors += _check_extra(v, out, junior, coming)
     if not v["tournament"]:
         errors.append("порожня назва турніру")
     item["tournament"] = v["tournament"]
@@ -988,50 +999,67 @@ def _name_notes(checked: list[_Row]) -> list[str]:
     return out
 
 
-def _pair_days(matches: list[dict]) -> dict[frozenset, list[int]]:
-    """Жіноча частина бази: згорнута пара -> дні (ordinal) її матчів."""
-    out: dict[frozenset, list[int]] = defaultdict(list)
+_Seen = tuple[int, str, object]          # (день ordinal, згорнута переможниця, рахунок _score_sig)
+
+
+def _score_sig(sets: list | None, status: str) -> object:
+    """Рахунок для порівняння матчу рядка й бази: сети з боку переможниці (матч-тай-брейк — (1, 0), як data.parse_sets),
+    'RET' (сети недограного матчу не порівнюються: у базі їх обнулено) або 'W/O'."""
+    if status in ("retired", "walkover"):
+        return "RET" if status == "retired" else "W/O"
+    return tuple(sets) if sets else None
+
+
+def _pair_days(matches: list[dict]) -> dict[frozenset, list[_Seen]]:
+    """Жіноча частина бази: згорнута пара -> [(день ordinal, згорнута переможниця, рахунок)] її матчів."""
+    out: dict[frozenset, list[_Seen]] = defaultdict(list)
     for m in matches:
         if m["tour"] == "W":
             d = m["date"]
             day = datetime.date(d // 10000, d // 100 % 100, d % 100).toordinal()
-            out[frozenset((_nm.fold(m["w"]), _nm.fold(m["l"])))].append(day)
+            sig = _score_sig(m["sets"], "retired" if m["ret"] else "")
+            out[frozenset((_nm.fold(m["w"]), _nm.fold(m["l"])))].append((day, _nm.fold(m["w"]), sig))
     return out
 
 
-def _seen_in_base(r: _Row, in_base: dict[frozenset, list[int]], base: _nm.Names | None = None) -> bool:
+def _seen_in_base(r: _Row, in_base: dict[frozenset, list[_Seen]], base: _nm.Names | None = None) -> bool:
     """Та сама пара в базі в межах ±10 днів (як дублі імпорту). Дата бази Sackmann — понеділок турніру, тож для
     дати рядка береться вікно −16…+10 днів. base — ще й під іншим записом тієї самої гравчині (_aliases)."""
     return _base_twin(r, in_base, base, exact=True) is not None
 
 
-def _base_twin(r: _Row, in_base: dict[frozenset, list[int]], base: _nm.Names | None = None,
+def _base_twin(r: _Row, in_base: dict[frozenset, list[_Seen]], base: _nm.Names | None = None,
                exact: bool = False) -> frozenset | None:
     """Пара бази (згорнута), під якою цей матч уже є, у вікні −16…+10 днів від дати рядка, або None. base=None — лише
-    та сама пара; інакше й записи _aliases обох сторін. exact=False — сама пара не рахується (її відсіває імпорт)."""
+    та сама пара; інакше й записи _aliases обох сторін. exact=False — сама пара не рахується (її відсіває імпорт).
+    Під іншим записом — лише з тією самою переможницею й тим самим рахунком: реванш тієї ж пари через тиждень (інший
+    турнір у вікні) — інший матч, і рядок не губиться."""
     if len(r.names) < 2 or "date" not in r.item:
         return None
     day = datetime.date.fromisoformat(r.item["date"]).toordinal()
     own = frozenset((_nm.fold(r.names["winner"]), _nm.fold(r.names["loser"])))
-    if base is None:
-        pairs = [own]
-    else:
-        pairs = [frozenset((w, l)) for w in _aliases(r.names["winner"], base)
-                 for l in _aliases(r.names["loser"], base) if w != l]
-    return next((p for p in pairs if (exact or p != own) and any(-16 <= d - day <= 10 for d in in_base.get(p, ()))),
-                None)
+    sides = ([_nm.fold(r.names["winner"])], [_nm.fold(r.names["loser"])]) if base is None else \
+        (_aliases(r.names["winner"], base), _aliases(r.names["loser"], base))
+    sig = _score_sig(parse_sets(r.item.get("score", ""), True), r.item.get("statusDetail", ""))
+    for w in sorted(sides[0]):
+        for l in sorted(sides[1]):
+            p = frozenset((w, l))
+            if w == l or p == own and not exact:
+                continue
+            if any(-16 <= d - day <= 10 and (p == own or (bw, bs) == (w, sig)) for d, bw, bs in in_base.get(p, ())):
+                return p
+    return None
 
 
 def _aliases(name: str, base: _nm.Names) -> set[str]:
-    """Записи бази (згорнуті), під якими може стояти ця гравчиня: саме ім'я; «Прізвище І.», що є скороченням повного
-    name (research_names.short_of, як у research-itf) і не підходить жодному іншому повному імені бази
-    (research_names._for_short); імена, пов'язані з нею рішенням власника same (name_links.csv)."""
+    """Записи бази (згорнуті), під якими може стояти ця гравчиня: саме ім'я; «Прізвище І.», який build зіллє з повним
+    name (research_names.build_merges — те саме правило, що в research-itf і build); імена, пов'язані з нею рішенням
+    власника same (name_links.csv)."""
     out = {_nm.fold(name)}
     words, own = _nm.parse(name, dotted_lead=True)
     if not own:
         for other in _nm._sharing(base, words[1:]):           # скорочення — від прізвища, не від імені
-            sur, ini = base.parsed[other]
-            if ini and _nm.short_of(other, name) and not _nm._for_short(base, sur, ini)[0] - {other, name}:
+            if base.parsed[other][1] and _nm.build_merges(other, name, base):
                 out.add(_nm.fold(other))
     links = _nm.links_of(base)
     for _i, a, b, dec in links.pairs.values():
@@ -1040,10 +1068,11 @@ def _aliases(name: str, base: _nm.Names) -> set[str]:
     return out
 
 
-def _skip_aliased(checked: list[_Row], base: _nm.Names, in_base: dict[frozenset, list[int]]) -> None:
+def _skip_aliased(checked: list[_Row], base: _nm.Names, in_base: dict[frozenset, list[_Seen]]) -> None:
     """Рядок, чий матч уже є в базі під іншим записом гравчині (скорочений «Roussou F.» з імпорту чи ім'я, пов'язане
     рішенням same), пропускається: інакше рядок з понеділком тижня (research-itf) і той самий матч з імпорту (день
-    матчу) дали б подвійний матч, а build потім злив би записи. Та сама пара — як раніше, відсіває імпорт (±10 днів)."""
+    матчу) дали б подвійний матч, а build потім злив би записи. Під іншим записом — лише та сама переможниця й той
+    самий рахунок (_base_twin). Та сама пара — як раніше, відсіває імпорт (±10 днів)."""
     spelled = {_nm.fold(n): n for n in base.count}
     for r in checked:
         if r.skip:
@@ -1061,13 +1090,14 @@ def _check_file(rows: list[tuple[int, dict]], walkovers: list[tuple], junior: bo
     base = _base_names(matches, walkovers)
     marked = set() if junior else _declared(rows)
     fresh = set() if junior else _declare(base, rows, marked)
+    coming = _adult_file_names() if junior else set()
     in_base = None
     checked, errors = [], []
     for ln, row in rows:
         if None in row:
             errors.append(f"рядок {ln}: зайві колонки (кому всередині значення візьми в лапки)")
             continue
-        r, errs = _check_row(ln, row, base, marked, fresh, junior)
+        r, errs = _check_row(ln, row, base, marked, fresh, junior, coming)
         if r.level_err:
             in_base = _pair_days(matches) if in_base is None else in_base
             if errs or not _seen_in_base(r, in_base):
@@ -1087,6 +1117,16 @@ def _check_file(rows: list[tuple[int, dict]], walkovers: list[tuple], junior: bo
 
 
 # ---------- юніорські матчі (research-add --junior) ----------
+def _adult_file_names() -> set[str]:
+    """Згорнуті імена з research_add.csv: forecast вносить його раніше за юніорський файл. Немає чи не читається —
+    порожньо (помилку файлу покаже його власний research-add)."""
+    try:
+        rows = _read_add_file(ADD_TEMPLATE) if os.path.exists(ADD_TEMPLATE) else []
+    except SystemExit:
+        return set()
+    return {_nm.fold(_values(r)[c]) for _ln, r in rows for c in ("winner", "loser")} - {""}
+
+
 def ensure_junior_template() -> bool:
     """Створює порожній research_add_junior.csv (лише шапка, без колонки new: у --junior вона помилка), якщо його ще
     немає. -> True, якщо створено."""
@@ -1137,6 +1177,8 @@ def _junior_notes(checked: list[_Row]) -> list[str]:
     """У що зіставлено кожне ім'я файлу."""
     out, done = [], set()
     for r in checked:
+        if r.skip:
+            continue
         for col in ("winner", "loser"):
             typed, name = r.typed[col], r.names[col]
             if typed in done:

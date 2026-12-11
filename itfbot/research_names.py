@@ -3,13 +3,17 @@
 Правило: або однозначно та сама гравчиня, або помилка, або справді нова. «Найімовірнішу з тезок» тут не вибирають,
 а схожий запис без явної позначки нової гравчині не дає завести другу. Нечіткого util.same_player тут немає.
 Схожий запис — і інша транслітерація того самого повного імені (util.translit_candidates: 'Daria'/'Darya'); рішення
-власника з name_links.csv (name-link) знімає схожість: same — ім'я бази, other — нова гравчиня (11.12.2026)."""
+власника з name_links.csv (name-link) знімає схожість: same — ім'я бази, other — нова гравчиня (11.12.2026).
+Зіпсований name_links.csv не зупиняє ручне введення: рішень тоді немає, попередження одне (data.owner_links).
+Скорочений запис бази й повне ім'я — одне правило з build (build_merges): data.abbrev_fits_name і жодної іншої повної
+тезки (data._abbrev_others)."""
 import re
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 from . import name_links as _nl
+from .data import _abbrev_others, _full_index, _index_full, abbrev_fits_name, owner_links
 from .util import _LATIN, _ascii, translit_candidates, translit_index
 
 _INITIAL = re.compile(r"[^\W\d_]\.?")
@@ -64,6 +68,7 @@ class Names:
     word: dict[str, set[str]]                                    # слово (не ініціал) -> імена
     links: _nl.Links | None = None                               # рішення власника; None — прочитати name_links.csv
     tidx: dict | None = None                                     # util.translit_index; будується при першій потребі
+    fidx: dict | None = None                                     # data._full_index; будується при першій потребі
 
 
 def index(count: dict[str, int], links: _nl.Links | None = None) -> Names:
@@ -75,8 +80,9 @@ def index(count: dict[str, int], links: _nl.Links | None = None) -> Names:
 
 
 def links_of(base: Names) -> _nl.Links:
+    """Рішення власника; зіпсований name_links.csv — порожні рішення й одне попередження (data.owner_links)."""
     if base.links is None:
-        base.links = _nl.load_links()
+        base.links = owner_links()
     return base.links
 
 
@@ -96,6 +102,8 @@ def add(base: Names, name: str, matches: int = 0) -> None:
     if base.tidx is not None:
         for k, v in translit_index([name]).items():
             base.tidx[k] |= v
+    if base.fidx is not None:
+        _index_full(base.fidx, name)
 
 
 def listing(base: Names, names: Iterable[str]) -> str:
@@ -138,6 +146,30 @@ def short_of(short: str, full: str) -> bool:
     return words[-len(sur):] == sur or len(sur) > 1 and set(sur) <= set(words[1:])
 
 
+def spellings(full: str, base: Names) -> set[str]:
+    """Написання самої full у базі: вона, те саме без регістру й діакритики, ті самі слова в іншому порядку."""
+    return ({full} | base.folded.get(fold(full), set())
+            | base.bag.get(tuple(sorted(fold(full).split())), set()))
+
+
+def abbrev_rivals(short: str, full: str, base: Names) -> list[str]:
+    """Повні імена бази, крім написань full, яким теж підходить скорочений short (правило build data._abbrev_others:
+    прізвище + ініціал першою літерою будь-якого іншого слова). Не порожньо — скорочений запис може бути сумішшю
+    різних гравчинь, і build його ні з ким не зливає. short без крапки ('Ivanova M') — як 'Ivanova M.'."""
+    if base.fidx is None:
+        base.fidx = _full_index(base.count)
+    return sorted(_abbrev_others(tidy(short), spellings(full, base), base.fidx))
+
+
+def build_merges(short: str, full: str, base: Names) -> bool:
+    """Чи зіллє build скорочений запис бази short з повним full (data._rename_abbrev, коли full з'явиться в базі з
+    більшою кількістю матчів; статистику _NameStats.safe тут не видно): short підходить до full (data.abbrev_fits_name)
+    і жодному іншому повному імені бази (abbrev_rivals). Одне правило для research-itf (itf_page.abbrev_only), відсіву
+    дублів (research._aliases) і юніорських рядків (research._resolve_junior)."""
+    return bool(parse(short, dotted_lead=True)[1]) and abbrev_fits_name(short, full) \
+        and not abbrev_rivals(short, full, base)
+
+
 def _near_full(base: Names, name: str, sur: tuple[str, ...]) -> set[str]:
     """Записи, під якими нова гравчиня з повним іменем уже може бути в базі."""
     out = set(base.bag.get(tuple(sorted(fold(name).split())), set()))
@@ -162,14 +194,35 @@ def _shape(name: str) -> None:
 
 
 def linked(name: str, base: Names) -> str | None:
-    """Ім'я бази, яким власник підтвердив name (name-link, рішення same), якщо воно є в базі; інакше None."""
+    """Ім'я бази, яким власник підтвердив name (name-link, рішення same), якщо воно є в базі; інакше None.
+    Скорочене name, якому підходить ще хтось із повних імен бази, — None, як у build (linked_why)."""
+    return linked_why(name, base)[0]
+
+
+def linked_why(name: str, base: Names) -> tuple[str | None, str]:
+    """-> (ім'я бази за рішенням same або None, чому рішення не застосовано; '' — рішення немає чи воно діє)."""
     target = _nl.same_as(name, links_of(base))
     if not target:
-        return None
-    if target in base.count:
-        return target
-    same = base.folded.get(fold(target), set())
-    return next(iter(same)) if len(same) == 1 else None
+        return None, ""
+    if target not in base.count:
+        same = base.folded.get(fold(target), set())
+        if len(same) != 1:
+            return None, ""
+        target = next(iter(same))
+    why = link_refusal(name, target, base)
+    return (None, why) if why else (target, "")
+
+
+def link_refusal(name: str, target: str, base: Names) -> str:
+    """Рішення same для скороченого name ('Ivanova M.' -> 'Maria Ivanova') не діє, якщо скороченню підходить ще хтось
+    із повних імен бази (abbrev_rivals; так само його не застосовує build, data._abbrev_others): -> пояснення або ''."""
+    if not parse(name, dotted_lead=True)[1] or parse(target, dotted_lead=True)[1]:
+        return ""
+    others = abbrev_rivals(name, target, base)
+    if not others:
+        return ""
+    return (f"рішення name-link «{name}» -> «{target}» не застосовано: скороченню підходить і {listing(base, others)}, "
+            "тож запис може змішати різних гравчинь (build його теж не склеює); напиши повне ім'я")
 
 
 @dataclass
@@ -230,11 +283,21 @@ def similar_text(name: str, base: Names, sim: Similar) -> str:
 
 def resolve(name: str, base: Names, links: bool = True, translit: bool = True) -> tuple[str, bool]:
     """Ім'я з ручного файлу -> (ім'я для бази, чи нова гравчиня). Неоднозначне або лише схоже — ValueError.
-    links — рішення власника (name_links.csv): same -> ім'я бази, other -> схожий запис не заважає.
+    links — рішення власника (name_links.csv): same -> ім'я бази, other -> схожий запис не заважає. Рішення same для
+    скороченого імені, якому підходить ще хтось із повних імен бази, не діє (link_refusal): пояснення — в помилці.
     translit — інша транслітерація того самого повного імені теж схожий запис."""
-    target = linked(name, base) if links else None
+    target, why = linked_why(name, base) if links else (None, "")
     if target:
         return target, False
+    try:
+        return _resolve_plain(name, base, links, translit)
+    except ValueError as e:
+        if why:
+            raise ValueError(f"{e} ({why})") from None
+        raise
+
+
+def _resolve_plain(name: str, base: Names, links: bool, translit: bool) -> tuple[str, bool]:
     found, sim = similar(name, base, translit)
     if len(found) > 1:
         raise ValueError(f"«{name}»: неоднозначно, у базі {listing(base, found)}. Напиши повне ім'я, як у базі; "
@@ -243,8 +306,11 @@ def resolve(name: str, base: Names, links: bool = True, translit: bool = True) -
         return next(iter(found)), False
     if links and sim.names():
         target, sim = decide(name, sim, links_of(base))
-        if target:
+        why = link_refusal(name, target, base) if target else ""
+        if target and not why:
             return target, False
+        if why:
+            raise ValueError(f"«{name}»: {why}")
     if sim.names():
         raise ValueError(similar_text(name, base, sim))
     return tidy(name), True
