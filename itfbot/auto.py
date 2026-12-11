@@ -504,6 +504,7 @@ def _forecast_import(a: argparse.Namespace) -> int:
     Помилка у файлі — SystemExit від research_add_cmd: нічого з цього файлу не записано, запуск зупиняється.
     -> скільки матчів додано в базу (юніорські не рахуються: build їм не потрібен)."""
     added = 0
+    adult = getattr(a, "add", None) or _research.ADD_TEMPLATE     # юніорські рядки чекають гравчинь саме цього файлу
     for given, default, junior in ((getattr(a, "add", None), _research.ADD_TEMPLATE, False),
                                    (getattr(a, "junior_add", None), _research.ADD_JUNIOR_TEMPLATE, True)):
         path = given or default
@@ -513,7 +514,8 @@ def _forecast_import(a: argparse.Namespace) -> int:
             print(f"{os.path.basename(path)}: немає, пропускаю.")
             continue
         print(f"Ручні матчі{' (юніорські)' if junior else ''}: {os.path.basename(path)}...")
-        n = _research.research_add_cmd(argparse.Namespace(file=path, junior=junior, auto_build=True)) or 0
+        n = _research.research_add_cmd(argparse.Namespace(file=path, junior=junior, auto_build=True,
+                                                          adult_file=adult)) or 0
         if not junior:
             added += n
     return added

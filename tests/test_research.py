@@ -470,9 +470,11 @@ class ResearchAdd(ResearchBase):
                       out)
         self.assertEqual([(r["winner_name"], r["loser_name"]) for r in self.manual_rows()], [("Fani Roussou", FAV_B)])
 
-    def test_abbreviation_of_two_full_names_is_not_the_same_match(self):
-        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1"), (ago(400), "Fiona Roussou", FAV_B, "6-1 6-1")])
-        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35))])
+    def test_abbreviation_with_other_initial_is_not_the_same_match(self):
+        """Той самий рахунок, але скорочення іншої людини ('Roussou M.' не підходить до 'Fani Roussou') — не дубль:
+        м'яке правило відсіву — прізвище + ініціал, а не будь-яка 'Roussou X.' (11.12.2026)."""
+        self.write_data([(ago(30), "Roussou M.", FAV_A, "6-1 6-1"), (ago(400), "Fiona Roussou", FAV_B, "6-1 6-1")])
+        out = self.added([row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1")])
         self.assertNotIn("під іншим записом", out)
         self.assertEqual([r["winner_name"] for r in self.manual_rows()], ["Fani Roussou"])
 
@@ -771,6 +773,25 @@ class ResearchAddJunior(ResearchBase):
             self.assertEqual(auto._forecast_import(argparse.Namespace()), 0)
         self.assertIn("під іншим записом гравчині", out.getvalue())
         self.assertEqual(self.manual_rows(), [])
+        self.assertEqual([r["winner_name"] for r in self.junior_rows()], ["Roussou F."])
+
+    def test_forecast_add_passes_its_adult_file_to_junior_rows(self):
+        """forecast --add my.csv --junior-add …: юніорські рядки чекають гравчинь саме з my.csv, а не з research_add.csv
+        (якого тут немає): «Fani Roussou» з my.csv знаходиться під однозначним «Roussou F.», запуск не зупиняється."""
+        self.write_data([(ago(30), "Roussou F.", FAV_A, "6-1 6-1")])
+        adult, junior = self.path("my_add.csv"), self.path("my_junior.csv")
+        self.addCleanup(lambda: [os.remove(p) for p in (adult, junior) if os.path.exists(p)])
+        with open(adult, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(research.ADD_COLS + research.ADD_OPTIONAL)
+            w.writerow(row(winner="Fani Roussou", new="winner", date=ago(35), score="6-1 6-1"))
+        with open(junior, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(research.ADD_COLS + research.JUNIOR_OPTIONAL)
+            w.writerow(row(winner="Fani Roussou", loser=KID, date=ago(400), tn="J60 Town")[:8] + [""])
+        self.assertFalse(os.path.exists(self.path("research_add.csv")))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(auto._forecast_import(argparse.Namespace(add=adult, junior_add=junior)), 0)
         self.assertEqual([r["winner_name"] for r in self.junior_rows()], ["Roussou F."])
 
     def test_junior_row_of_player_from_adult_file_waits(self):
