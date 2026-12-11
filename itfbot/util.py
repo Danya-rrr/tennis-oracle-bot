@@ -419,8 +419,8 @@ def _short_parts(name: str) -> tuple[list[str], list[str]] | None:
 def translit_short_match(short: str, full: str) -> str:
     """Сокращённое имя расписания и полное имя базы: слова фамилии сокращённого попарно совпадают со словами полного
     после translit_word ('A'; одно длинное слово с опечаткой — 'B'), а каждый инициал — первая буква (до или после
-    свёртки) другого, ещё не занятого слова полного. Совпадение фамилии без транслитерации — '' (это обычное сопоставление
-    core_resolve_fs, а не другая транслитерация)."""
+    свёртки, у обоих) другого, ещё не занятого слова полного: 'J.' и 'Yulia', 'P.' и 'Philippa'. Фамилия буквально та
+    же — '' (это обычное сопоставление core_resolve_fs; свёртка одного инициала дала бы 'Ivanova Y.' всех Irina)."""
     parts, wf = _short_parts(short), _translit_words(full)
     if not parts or not wf or len(wf) <= len(parts[0]):
         return ""
@@ -436,7 +436,7 @@ def translit_short_match(short: str, full: str) -> str:
             return ""
         left.remove(hit)
     for c in ini:
-        y = next((y for y in left if c in (y[:1], translit_word(y)[:1])), None)   # 'P.' — і 'Philippa' ('fil…')
+        y = next((y for y in left if {c, translit_word(c)} & {y[:1], translit_word(y)[:1]}), None)
         if y is None:
             return ""
         left.remove(y)
@@ -445,7 +445,8 @@ def translit_short_match(short: str, full: str) -> str:
 
 def translit_index(names: Iterable[str]) -> dict[tuple, set[str]]:
     """Индекс для translit_candidates: ключ полного имени, ключи без одного слова, а для сокращённых имён — каждое
-    слово и его первые три буквы после свёртки -> полные имена."""
+    слово, его первые и последние три буквы после свёртки -> полные имена (одна опечатка не задевает обе тройки
+    слова от TRANSLIT_TYPO букв)."""
     idx: dict[tuple, set[str]] = defaultdict(set)
     for n in names:
         w = _translit_words(n)
@@ -457,6 +458,7 @@ def translit_index(names: Iterable[str]) -> dict[tuple, set[str]]:
             for t in k:
                 idx[("W", t)].add(n)
                 idx[("P", t[:3])].add(n)
+                idx[("S", t[-3:])].add(n)          # опечатка в начале слова: 'Kocotukha' ищется по концу
     return idx
 
 
@@ -476,7 +478,7 @@ def translit_candidates(name: str, idx: dict[tuple, set[str]]) -> list[tuple[str
         pool = set()
         for t in parts[0]:
             tw = translit_word(t)
-            pool |= idx.get(("W", tw), set()) | idx.get(("P", tw[:3]), set())
+            pool |= idx.get(("W", tw), set()) | idx.get(("P", tw[:3]), set()) | idx.get(("S", tw[-3:]), set())
     out = [(n, t) for n in pool if n != name for t in [translit_match(name, n)] if t]
     return sorted(out, key=lambda x: (x[1], x[0]))
 

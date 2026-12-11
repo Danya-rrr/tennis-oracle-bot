@@ -143,17 +143,32 @@ class Translit(unittest.TestCase):
         rnd = random.Random(26)
         for _ in range(N):
             first, last = person(rnd)
-            alt = last + "ia" + "na"
-            full, short = f"{first} {last}ya{'na'}", f"{alt.capitalize()} {first[0]}."
-            if len(last) + 4 < U.TRANSLIT_SHORT:
-                continue
+            alt = last + "iana"
+            full, short = f"{first} {last}yana", f"{alt.capitalize()} {first[0]}."
             self.assertEqual(U.translit_match(short, full), "A", (short, full))
             self.assertEqual(U.translit_match(full, short), "A", (short, full))
-            near = {first[0].lower(), U.translit_word(first.lower())[0]}          # 'W.' і 'V.' — одна буква після згортки
+            near = {first[0].lower(), U.translit_word(first.lower())[0]}   # 'W.' і 'V.' — одна буква після згортки
             other = rnd.choice([c for c in string.ascii_uppercase if U.translit_word(c.lower()) not in near])
             self.assertEqual(U.translit_match(f"{alt.capitalize()} {other}.", full), "", (short, full, other))
-        for a, b in (("Volkova D.", "Darya Volkova"), ("Li M.", "Mei Li"), ("Kokotukha D.", "Kokotuha D.")):
+        for a, b in (("Volkova D.", "Darya Volkova"), ("Li M.", "Mei Li"), ("Kokotukha D.", "Kokotuha D."),
+                     ("Ivanova Y.", "Iuliia Ivanova")):
             self.assertEqual(U.translit_match(a, b), "", (a, b))
+        for a, b in (("Iwanowa J.", "Yulia Ivanova"), ("Kowalska W.", "Viktoria Kovalska")):   # згортка й ініціала
+            self.assertEqual(U.translit_match(a, b), "A", (a, b))
+            self.assertEqual(U.translit_match(b, a), "A", (a, b))
+
+    def test_short_candidates_agree_with_match(self):
+        """Кандидати для скороченого імені — ті самі, що translit_match, і з опечаткою на початку прізвища."""
+        rnd = random.Random(27)
+        names = [" ".join(person(rnd)) for _ in range(300)]
+        idx = U.translit_index(names)
+        for n in names[:120]:
+            first, last = n.split(" ", 1)
+            sur = rnd.choice([last.replace("a", "ya", 1), last[:1] + "q" + last[2:], last + "h"])
+            q = f"{sur.capitalize()} {first[0]}."
+            got = {m for m, _t in U.translit_candidates(q, idx)}
+            want = {m for m in names if U.translit_match(q, m)}
+            self.assertEqual(got, want, q)
 
     def test_candidates_agree_with_match(self):
         rnd = random.Random(24)

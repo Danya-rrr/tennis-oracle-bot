@@ -13,7 +13,7 @@ from .distributions import (
 from . import markets as _markets
 from .scoring import _ftxt, core_score, core_total
 from .state import Core, NoCore, NoPrior, P_LAST, P_N, _dstr, _me, _side_full, core_x
-from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, slug_pick, swap_order
+from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, _name_words, slug_pick, swap_order
 from ..model import load_model
 from ..players import load_aliases
 from ..util import _truthy, level_group, translit_match
@@ -550,14 +550,18 @@ def _owner_same(name: str, ctx: dict) -> str | None:
     return ctx["low"].get(base.strip().lower()) if base else None
 
 
-def _slug_allows(own: str, slug: str | None) -> bool:
-    """Рішення власника для імені розкладу не діє, якщо slug Apify явно про іншу людину: не підходить ні словами
-    (slug_pick), ні іншою транслітерацією ('kokotukha-dominika' і 'Dominika Kokotuha' — та сама). Рішення, записане для
-    'Ivanova M.', не має віддати історію Maria гравчині зі slug 'ivanova-margarita'. Немає slug — рішення діє."""
-    sp = slug_pick([own], slug)
-    if sp is None or sp[0]:
+def _slug_allows(nm: str, own: str, slug: str | None) -> bool:
+    """Чи діє рішення власника для скороченого імені розкладу ('Ivanova M.' same 'Maria Ivanova') при slug Apify: ні,
+    якщо slug явно про іншу людину ('ivanova-margarita') — не підходить ні словами (slug_pick), ні іншою
+    транслітерацією ('iushchenko-valeriia-2' і 'Valeriya Yushchenko' — та сама). Повне ім'я розкладу slug лише
+    повторює, а власник зв'язав саме його (зокрема при зміні прізвища): там рішення діє завжди, як і без slug."""
+    if not _fs_parse_name(nm)[1]:
         return True
-    return bool(translit_match(str(slug).replace("-", " "), own))
+    sp = slug_pick([own], slug)
+    if sp is None or sp[0] or translit_match(" ".join(_name_words(str(slug).replace("-", " "))), own):
+        return True
+    print(f"⚠ name-link «{nm}» -> «{own}» не застосовано: slug «{slug}» — інша людина", file=sys.stderr)
+    return False
 
 
 def translit_hint(name: str, ctx: dict) -> list[tuple[str, str, int]]:
@@ -580,11 +584,12 @@ def core_resolve_fs(name: str, ctx: dict, slug: str | None = None) -> tuple[str,
     вкладенням слів, 'Ji Lee' при 'lee-ji-eun' — heur); жодна — скорочений запис бази ('Sharma A.', heur: туди імпорт писав
     нерозпізнаних), а без нього none (іншої людини в базі немає); кілька — далі звичайний вибір серед них. Одна повна тезка
     зі скороченим записом: slug, що впевнено їй підходить, дає ok, інакше — звичайний вибір; одну тезку slug не відкидає.
-    Рішення власника (name-link, same; 11.12.2026) важливіше за все це: його ім'я бази — ok, і для скорочених імен."""
+    Рішення власника (name-link, same; 11.12.2026) важливіше за все це: його ім'я бази — ok, і для скорочених імен,
+    якщо slug не про іншу людину (_slug_allows)."""
     idx, low, prof = ctx["idx"], ctx["low"], ctx["C"].prof
     nm = name.strip()
     own = _owner_same(nm, ctx)
-    if own and _slug_allows(own, slug):
+    if own and _slug_allows(nm, own, slug):
         return own, "ok"
     alt = swap_order(nm, low, ctx["elo"].n)          # 'Mushika Mio' -> 'Mio Mushika': інший порядок слів, основна історія
     if alt:

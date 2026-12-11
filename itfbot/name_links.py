@@ -171,5 +171,7 @@ def name_link_cmd(a: argparse.Namespace) -> None:
         append_link(a.name, base, dec)
     except OSError as e:
         sys.exit(f"Не вдалося записати {os.path.basename(_path(None))} (відкритий в Excel?): {e}")
+    except (UnicodeDecodeError, csv.Error, ValueError) as e:
+        sys.exit(f"{os.path.basename(_path(None))} не прочитано ({type(e).__name__}): збережи його як CSV UTF-8")
     what = "та сама гравчиня, що" if dec == SAME else "ІНША гравчиня, ніж"
     print(f"Записано: «{a.name}» — {what} «{base}» (матчів у базі: {elo.n.get(base, 0)}).")

@@ -851,11 +851,18 @@ class OwnerNameLinks(ModelCase):
         name_links.append_link("Blinkowa A.", FAV_A, name_links.SAME)
         self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkova-anna"), (FAV_A, "ok"))      # slug — вона
         self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkowa-anna"), (FAV_A, "ok"))      # транслітерація
-        self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkowa-agata")[1], "none")         # інша людина
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkowa-agata")[1], "none")     # інша людина
+        self.assertIn("не застосовано", err.getvalue())
+        allows = core_match_mod._slug_allows                       # інша перша літера (i/y) і число в slug
+        self.assertTrue(allows("Iushchenko V.", "Valeriya Yushchenko", "iushchenko-valeriia-2"))
+        name_links.append_link("Anna Jones", FAV_A, name_links.SAME)                            # зміна прізвища:
+        self.assertEqual(core_resolve_fs("Anna Jones", ctx, "jones-anna"), (FAV_A, "ok"))        # повне ім'я — діє
 
     def test_broken_links_file_does_not_stop_resolution(self):
         with open(self.links, "wb") as f:
-            f.write("name,base_name,decision\nAnna Blinkowa,Anna Blinkova,same\nŁucja Kowalska,Ł,same\n".encode("cp1250"))
+            f.write("name,base_name,decision\nAnna Blinkowa,Anna Blinkova,same\nŁucja,Ł,same\n".encode("cp1250"))
         ctx = self.ctx()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
