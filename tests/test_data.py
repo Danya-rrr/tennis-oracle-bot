@@ -1,9 +1,11 @@
 """data.py: розбір рахунку (сума геймів, тайбрейки, матч-тайбрейк) і читання бази Sackmann."""
-import csv, os, random, unittest
+import contextlib, csv, io, os, random, unittest
+from unittest import mock
 
 from helpers import TmpCase, run_cli
-from itfbot.data import (_is_mtb, _num, base_problems, load_matches, load_training, merge_copies, parse_games,
-                         parse_score, parse_sets, result_index, unfinished)
+from itfbot import data
+from itfbot.data import (_is_mtb, _num, base_problems, load_matches, load_training, merge_copies, merge_map,
+                         parse_games, parse_score, parse_sets, result_index, unfinished)
 
 
 class ParseScore(unittest.TestCase):
@@ -434,7 +436,8 @@ class LoadMatches(TmpCase):
     def test_merge_copies_without_import_rows(self):
         self.write("wta_s.csv", [_row(), _row(winner_name="C C")])
         ms = load_matches()
-        self.assertEqual(merge_copies(ms), {"renamed": [], "abbrev": [], "fs_copies": 0})
+        self.assertEqual(merge_copies(ms), {"renamed": [], "abbrev": [], "fs_copies": 0, "linked": [],
+                                            "linked_skipped": [], "linked_same_day": []})
         self.assertEqual(len(ms), 2)
 
     def test_report_and_base_problems(self):
@@ -509,6 +512,131 @@ class LoadMatches(TmpCase):
         with open(self.path("data", "wta_bad.csv"), "w", newline="", encoding="utf-8") as f:
             f.write("foo,bar\n1,2\n")
         self.assertEqual(load_matches(), [])
+
+
+def _big(name, k, n=5, year=2026):
+    return [_row(tourney_date=f"{year}{m:02d}01", winner_name=name, loser_name=f"Q{k}{m} Q") for m in range(1, n + 1)]
+
+
+class NameLinksMerge(TmpCase):
+    """Рішення власника 11.12.2026: build склеює лише пари, підтверджені командою name-link (name_links.csv, same)."""
+    write = LoadMatches.write
+
+    def links(self, *rows):
+        with open(self.path("name_links.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["name", "base_name", "decision", "date"])
+            w.writerows([*r, "2026-12-11"] for r in rows)
+
+    def test_abbreviated_spelling_with_other_surname_goes_under_base_name(self):
+        """'Kokotuha D.' (імпорт) -> 'Dominika Kokotukha': матчі й W/O під Y, копія Sackmann/імпорту під двома
+        написаннями відсіюється, карта злиття (merge_map, result_index) бачить X. Без рішення — нічого."""
+        self.write("wta_s.csv", _big("Dominika Kokotukha", 1)
+                   + [_row(tourney_date="20260608", winner_name="Dominika Kokotukha", loser_name="Lena Tor")])
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date="20260610", winner_name="Kokotuha D.", loser_name="Lena Tor"),            # копія
+            _row(tourney_date="20261110", winner_name="Kokotuha D.", loser_name="Z1 Z"),
+            _row(tourney_date="20261111", winner_name="Y Y", loser_name="Kokotuha D.", score="W/O")])
+        wo = []
+        ms = load_matches(wo_out=wo)
+        st = merge_copies(ms, wo)
+        self.assertEqual((st["linked"], st["fs_copies"]), ([], 0))
+        self.assertIn("Kokotuha D.", {m["w"] for m in ms})
+        self.links(("kokotuha d.", "Dominika Kokotukha", "same"))             # регістр і крапка не важать
+        wo = []
+        ms = load_matches(wo_out=wo)
+        st = merge_copies(ms, wo)
+        self.assertEqual(st["linked"], [("Kokotuha D.", "Dominika Kokotukha")])
+        self.assertEqual((st["fs_copies"], st["linked_skipped"], st["linked_same_day"]), (1, [], []))
+        self.assertNotIn("Kokotuha D.", {m["w"] for m in ms} | {m["l"] for m in ms})
+        self.assertEqual(sum(m["w"] == "Dominika Kokotukha" for m in ms), 7)
+        self.assertEqual(wo, [(20261111, "Y Y", "Dominika Kokotukha", "W")])
+        raw = load_matches()
+        self.assertEqual(merge_map(raw)["Kokotuha D."], "Dominika Kokotukha")
+        merged, = result_index(raw, 20261101)[frozenset(("Dominika Kokotukha", "Z1 Z"))]
+        self.assertEqual(merged["w"], "Dominika Kokotukha")
+        self.assertEqual(len(load_training()), 7)
+
+    def test_full_names_guards_and_report(self):
+        """Обидва повні записи бази: склеюються в бік рішення (кількість матчів не важить), матч в один день — лише в
+        перелік. Не склеюються: грали між собою; пізніше рішення other; X немає в базі."""
+        self.write("wta_s.csv", _big("Nadiia Kolb", 1) + _big("Daria Volkova", 2) + _big("Darya Volkova", 3, 2, 2025)
+                   + _big("Anna Petrova", 4) + _big("Mia Rossi", 5) + _big("Mia Rosi", 6)
+                   + [_row(tourney_date="20260101", winner_name="Nadiya Kolb", loser_name="R1 R"),      # той самий день
+                      _row(tourney_date="20260715", winner_name="Anna Petrowa", loser_name="Anna Petrova")])
+        self.links(("Nadiya Kolb", "Nadiia Kolb", "same"), ("Daria Volkova", "Darya Volkova", "same"),
+                   ("Anna Petrowa", "Anna Petrova", "same"), ("Mia Rosi", "Mia Rossi", "same"),
+                   ("Mia Rossi", "Mia Rosi", "other"), ("Zara Nobody", "Nadiia Kolb", "same"))
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["linked"], [("Daria Volkova", "Darya Volkova"), ("Nadiya Kolb", "Nadiia Kolb")])
+        self.assertEqual(st["linked_same_day"], [("Nadiya Kolb", "Nadiia Kolb", [20260101])])
+        why = {(x, y): r for x, y, r in st["linked_skipped"]}
+        self.assertEqual(set(why), {("Anna Petrowa", "Anna Petrova"), ("Zara Nobody", "Nadiia Kolb")})
+        self.assertEqual(why[("Anna Petrowa", "Anna Petrova")], "грали між собою")
+        self.assertIn("немає в жіночій частині бази", why[("Zara Nobody", "Nadiia Kolb")])
+        names = {m["w"] for m in ms} | {m["l"] for m in ms}
+        self.assertFalse({"Nadiya Kolb", "Daria Volkova"} & names)
+        self.assertLessEqual({"Anna Petrowa", "Anna Petrova", "Mia Rossi", "Mia Rosi"}, names)
+        self.assertEqual(sum(m["w"] == "Darya Volkova" for m in ms), 7)
+
+    def test_chains_cycles_and_conflicts(self):
+        """X -> Y -> Z: обидва під Z; цикл — ні; кінці ланцюга власник назвав різними — X ні, Y так; два написання,
+        підтверджені як одна гравчиня, що грали між собою, — жодне."""
+        self.write("wta_s.csv", _big("Yuliia Starodub", 1) + _big("Yulia Starodub", 2, 2) + _big("Julia Starodub", 3, 1)
+                   + _big("Pa Pa", 4) + _big("Qa Qa", 5) + _big("Ra Ra", 6)
+                   + _big("Sa One", 7) + _big("Sa Two", 8) + _big("Sa Three", 9)
+                   + _big("Tina Base", 10)
+                   + [_row(tourney_date="20260801", winner_name="Tina Ba", loser_name="Tina Bas")])
+        self.links(("Julia Starodub", "Yulia Starodub", "same"), ("Yulia Starodub", "Yuliia Starodub", "same"),
+                   ("Pa Pa", "Qa Qa", "same"), ("Qa Qa", "Ra Ra", "same"), ("Ra Ra", "Pa Pa", "same"),
+                   ("Sa One", "Sa Two", "same"), ("Sa Two", "Sa Three", "same"), ("Sa One", "Sa Three", "other"),
+                   ("Tina Ba", "Tina Base", "same"), ("Tina Bas", "Tina Base", "same"))
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["linked"], [("Julia Starodub", "Yuliia Starodub"), ("Sa Two", "Sa Three"),
+                                        ("Yulia Starodub", "Yuliia Starodub")])
+        why = {x: r for x, _y, r in st["linked_skipped"]}
+        self.assertEqual(set(why), {"Pa Pa", "Qa Qa", "Ra Ra", "Sa One", "Tina Ba", "Tina Bas"})
+        self.assertEqual({why[x] for x in ("Pa Pa", "Qa Qa", "Ra Ra")}, {"цикл рішень same"})
+        self.assertIn("other", why["Sa One"])
+        self.assertEqual(sum(m["w"] == "Yuliia Starodub" for m in ms), 8)
+        self.assertLessEqual({"Pa Pa", "Qa Qa", "Ra Ra", "Sa One", "Tina Ba", "Tina Bas"}, {m["w"] for m in ms}
+                             | {m["l"] for m in ms})
+
+    def test_linked_map_points_to_final_name(self):
+        """Y, яку далі злив етап скорочених записів, — у карті linked кінцеве ім'я (core_resolve_fs дивиться
+        один раз)."""
+        self.write("wta_s.csv", _big("Marina Bassols Ribera", 1))
+        self.write("wta_matches_fs_1.csv", [
+            _row(tourney_date="20261110", winner_name="Bassols M.", loser_name="Z1 Z"),
+            _row(tourney_date="20261117", winner_name="Bassols M.", loser_name="Z2 Z"),
+            _row(tourney_date="20261124", winner_name="Basols M.", loser_name="Z3 Z")])
+        self.links(("Basols M.", "Bassols M.", "same"))
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["abbrev"], [("Bassols M.", "Marina Bassols Ribera")])
+        self.assertEqual(st["linked"], [("Basols M.", "Marina Bassols Ribera")])
+        self.assertEqual(sum(m["w"] == "Marina Bassols Ribera" for m in ms), 8)
+
+    def test_damaged_links_file_does_not_break_build(self):
+        """name_links.csv у cp1250 (Excel): попередження один раз, без склеєнь за рішеннями; build і load_training
+        працюють."""
+        self.write("wta_s.csv", _big("Nadiia Kolb", 1) + [_row(tourney_date="20260601", winner_name="Nadiya Kolb")])
+        with open(self.path("name_links.csv"), "wb") as f:
+            f.write("name,base_name,decision,date\nNadiya Kolb,Nadiia Kolb,same,2026-12-11\nŠárka X,Šárka Y,same,\n"
+                    .encode("cp1250"))
+        out = io.StringIO()
+        with mock.patch.object(data, "_LINKS_WARNED", set()), contextlib.redirect_stdout(out):
+            self.assertEqual(merge_copies(load_matches())["linked"], [])
+            self.assertEqual(len(load_training()), 6)
+            self.assertNotIn("Nadiya Kolb", merge_map(load_matches()))
+        self.assertEqual(out.getvalue().count("name_links.csv не прочитано"), 1, out.getvalue())
+        with mock.patch.object(data, "_LINKS_WARNED", set()):
+            code, out, err = run_cli("build")
+        self.assertEqual(code, 0, err)
+        self.assertIn("name_links.csv не прочитано", out)
+        self.assertTrue(os.path.exists(self.path("model.json")))
 
 
 if __name__ == "__main__":

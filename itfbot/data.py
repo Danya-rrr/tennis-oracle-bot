@@ -3,8 +3,10 @@ import csv, datetime, glob, itertools, os, re, urllib.request, urllib.error, url
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
+from . import config as _config, name_links
 from .config import DATA_DIR, ROUND_ORDER, SOURCES, SURFACES
-from .util import _PARTICLES, _days, _name_parts, _toks, atomic_new_csv, atomic_write, name_rotations, same_player
+from .util import (_PARTICLES, _days, _name_parts, _toks, atomic_new_csv, atomic_write, fold_words, name_rotations,
+                   redact, same_player)
 
 
 def write_history_csv(name: str, header: list[str], rows: list[list]) -> str:
@@ -353,6 +355,83 @@ def _apply_renames(matches: list[dict], wo: list | None, ren: dict) -> None:
         wo[:] = [(d, ren.get(w, w), ren.get(l_, l_), t) if t == "W" else (d, w, l_, t) for d, w, l_, t in wo]
 
 
+_LINKS_WARNED: set[str] = set()
+
+
+def _links_or_none() -> name_links.Links | None:
+    """Рішення власника з name_links.csv; зіпсований файл -> попередження (одне на процес) і None: build не падає."""
+    try:
+        return name_links.load_links()
+    except (OSError, UnicodeDecodeError, csv.Error, ValueError) as e:
+        msg = (f"⚠ {os.path.basename(_config.NAME_LINKS_FILE)} не прочитано ({type(e).__name__}: {redact(e)}): "
+               "рішення власника про написання імен не застосовано")
+        if msg not in _LINKS_WARNED:
+            _LINKS_WARNED.add(msg)
+            print(msg)
+        return None
+
+
+def _link_key(name: str) -> str:
+    return " ".join(fold_words(name))           # як name_links: регістр, діакритика й знаки не розрізняються
+
+
+def _link_chains(links: name_links.Links) -> tuple[dict[str, tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """Рішення same як ланцюги ключів: -> ({ключ X: (ключ кінцевого Y, написання Y з рішення, написання X)},
+    пропущені). X -> Y -> Z веде до Z; кілька same для одного X — найпізніше (як name_links.same_as); цикл — пропуск."""
+    nxt: dict[str, tuple[str, str, str]] = {}
+    for _i, name, base, dec in sorted(links.pairs.values()):
+        if dec == name_links.SAME:
+            nxt[_link_key(name)] = (_link_key(base), base, name)
+    out, skipped = {}, []
+    for k, (_bk, base, name) in nxt.items():
+        seen, cur, spell, cycle = {k}, k, base, False
+        while cur in nxt:
+            cur, spell = nxt[cur][0], nxt[cur][1]
+            if cur in seen:
+                cycle = True
+                break
+            seen.add(cur)
+        if cycle:
+            skipped.append((name, base, "цикл рішень same"))
+        else:
+            out[k] = (cur, spell, name)
+    return out, skipped
+
+
+def _rename_linked(st: _NameStats, links: name_links.Links) -> tuple[dict, list, list]:
+    """Рішення власника 11.12.2026 (name-link): кожне написання X у жіночій частині бази (за ключем _link_key) -> Y.
+    Без перевірок _NameStats.safe (тотожність підтвердив власник), але не склеюються: X чи Y немає в базі; X і Y
+    грали між собою; кінцеву пару ланцюга власник назвав різними (other); кілька X на одну Y, що грали між собою.
+    Матчі в один день не заборона (квал. і основна сітка одного тижня Sackmann) — лише в перелік.
+    -> ({X: Y}, [(X, Y, причина)], [(X, Y, спільні дати)])."""
+    by_key = defaultdict(list)
+    for x in sorted(st.n):
+        by_key[_link_key(x)].append(x)
+    chains, skipped = _link_chains(links)
+    ren = {}
+    for k, (tk, spell, name) in sorted(chains.items()):
+        srcs = by_key.get(k, [])
+        tgt = spell if spell in st.n else max(by_key.get(tk, []), key=lambda a: (st.n[a], a), default=None)
+        why = (f"«{name}» немає в жіночій частині бази" if not srcs
+               else f"«{spell}» немає в жіночій частині бази" if tgt is None
+               else "власник назвав їх різними (other)" if name_links.decided(name, spell, links) == name_links.OTHER
+               else "грали між собою" if any(frozenset((x, tgt)) in st.met for x in srcs) else "")
+        if why:
+            skipped.append((name, spell, why))
+            continue
+        ren.update((x, tgt) for x in srcs)
+    by_tgt = defaultdict(list)
+    for x, t in ren.items():
+        by_tgt[t].append(x)
+    for t, xs in by_tgt.items():
+        bad = {x for a, b in itertools.combinations(xs, 2) if frozenset((a, b)) in st.met for x in (a, b)}
+        for x in sorted(bad):
+            del ren[x]
+            skipped.append((x, t, "різні написання, підтверджені як одна гравчиня, грали між собою"))
+    same_day = [(x, t, sorted(st.days[x] & st.days[t])) for x, t in sorted(ren.items()) if st.days[x] & st.days[t]]
+    return ren, sorted(skipped), same_day
+
+
 def _same_name(a: str, b: str) -> bool:
     return a == b or same_player(a, b)
 
@@ -438,8 +517,12 @@ def _drop_fs_copies(matches: list[dict]) -> list[dict]:
     return [m for i, m in enumerate(matches) if i not in drop]
 
 
-def merge_copies(matches: list[dict], wo: list | None = None) -> dict:
+def merge_copies(matches: list[dict], wo: list | None = None, links: name_links.Links | None = None) -> dict:
     """Рішення власника 09.12.2026, для build (після відсічки until, тож рахунки й пари — лише з того, що лишилось).
+    0) _rename_linked (рішення власника 11.12.2026): написання, яке власник підтвердив командою name-link
+    (name_links.csv, same), стає написанням бази: 'Kokotuha D.' -> 'Dominika Kokotukha', і в W/O. Першим: інакше копія
+    Sackmann і імпорту під двома написаннями не відсіялась би (same_player їх не пов'язує). links — рішення (None: із
+    файлу; зіпсований файл — попередження і без цих склеєнь).
     1) _rename_rotations: 'Mushika Mio' 4 -> 'Mio Mushika' 214 (10 пар на базі 09.12.2026), і в W/O.
     2) _drop_fs_copies: рядок імпорту (_fs_), що повторює матч бази Sackmann, відкидається (≈ 74: сезонний файл з'явився
     після імпорту тих самих матчів). RET і недограні (sets обнулено) — лише однозначні, без рахунку (_ret_copies; 3 на
@@ -447,7 +530,12 @@ def merge_copies(matches: list[dict], wo: list | None = None) -> dict:
     W/O копії не відсіюються (на базі 09.12.2026 їх 0; список wo — без позначки _fs_).
     3) _rename_abbrev (після 1 і 2, на вже злитих іменах без копій): 'Mediorreal A. V.' 4 -> 'Valentina Mediorreal
     Arias' 55, і в W/O.
-    Змінює matches і wo на місці. -> {"renamed": [(старе, нове)], "abbrev": [(старе, нове)], "fs_copies": відкинуто}."""
+    Змінює matches і wo на місці. -> {"renamed": [(старе, нове)], "abbrev": [(старе, нове)], "fs_copies": відкинуто,
+    "linked": [(X, кінцеве ім'я після всіх етапів)], "linked_skipped": [(X, Y, причина)],
+    "linked_same_day": [(X, Y, спільні дати)]}."""
+    lk = _links_or_none() if links is None else links
+    ln, ln_skip, ln_day = _rename_linked(_name_stats(matches), lk) if lk is not None and lk.pairs else ({}, [], [])
+    _apply_renames(matches, wo, ln)
     ren = _rename_rotations(_name_stats(matches))
     _apply_renames(matches, wo, ren)
     keep = _drop_fs_copies(matches)
@@ -455,15 +543,16 @@ def merge_copies(matches: list[dict], wo: list | None = None) -> dict:
     matches[:] = keep
     ab = _rename_abbrev(_name_stats(matches))
     _apply_renames(matches, wo, ab)
-    st = {"renamed": sorted(ren.items()), "abbrev": sorted(ab.items()), "fs_copies": n_copies}
-    return st
+    fin = {x: ab.get(ren.get(t, t), ren.get(t, t)) for x, t in ln.items()}     # Y могла злитись і на етапах 1–3
+    return {"renamed": sorted(ren.items()), "abbrev": sorted(ab.items()), "fs_copies": n_copies,
+            "linked": sorted(fin.items()), "linked_skipped": ln_skip, "linked_same_day": ln_day}
 
 
 def merge_map(matches: list[dict]) -> dict[str, str]:
     """{старе ім'я: нове} злиття merge_copies на копіях жіночих рядків (matches не змінюються) — те саме, що build
     пише в model.json core.merged, якщо база відтоді не змінилась."""
     st = merge_copies([dict(m) for m in matches if m["tour"] == "W"])
-    return dict(st["renamed"] + st["abbrev"])
+    return dict(st["renamed"] + st["abbrev"] + st["linked"])
 
 
 def result_index(matches: list[dict], since: int, known: dict | None = None) -> dict[frozenset, list[dict]]:
