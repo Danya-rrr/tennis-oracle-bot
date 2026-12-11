@@ -855,6 +855,11 @@ class OwnerNameLinks(ModelCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkowa-agata")[1], "none")     # інша людина
         self.assertIn("не застосовано", err.getvalue())
+        ctx["merged"] = {"blinkowa a.": FAV_A}                  # build склеїв це рішення: злиття не обходить slug
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(core_resolve_fs("Blinkowa A.", ctx, "blinkowa-agata")[1], "none")
+        self.assertEqual(core_resolve_fs("Blinkowa A.", ctx), (FAV_A, "ok"))
+        del ctx["merged"]
         allows = core_match_mod._slug_allows                       # інша перша літера (i/y) і число в slug
         self.assertTrue(allows("Iushchenko V.", "Valeriya Yushchenko", "iushchenko-valeriia-2"))
         name_links.append_link("Anna Jones", FAV_A, name_links.SAME)                            # зміна прізвища:

@@ -19,6 +19,7 @@ __pycache__/
 /dq.json
 /schedule.json
 /aliases.csv
+/name_links.csv
 /bets.csv
 /core_log.csv
 /core_runs.csv

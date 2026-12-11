@@ -571,6 +571,20 @@ class NameLinksMerge(TmpCase):
         self.assertIn("Margarita Ivanova", why)
         self.assertIn("Ivanova M.", {m["w"] for m in ms})
 
+    def test_abbreviated_spelling_ignores_other_spellings_of_the_same_player(self):
+        """Інші написання самої Y (поворот, ще одне рішення same у Y) склеюванню скороченого не заважають; повторене
+        слово прізвища не роняє build."""
+        self.write("wta_s.csv", _big("Maria Ivanova", 1) + _big("Ivanova Maria", 2, 2) + _big("Mariia Ivanova", 3, 2)
+                   + _big("Li Li Yan", 4, 2)
+                   + [_row(tourney_date="20261110", winner_name="Ivanova M.", loser_name="Z1 Z"),
+                      _row(tourney_date="20261111", winner_name="Li Li Y.", loser_name="Z2 Z")])
+        self.links(("Ivanova M.", "Maria Ivanova", "same"), ("Mariia Ivanova", "Maria Ivanova", "same"),
+                   ("Li Li Y.", "Li Li Yan", "same"))
+        st = merge_copies(load_matches())
+        self.assertIn(("Ivanova M.", "Maria Ivanova"), st["linked"])
+        self.assertIn(("Li Li Y.", "Li Li Yan"), st["linked"])
+        self.assertEqual([s for s in st["linked_skipped"] if s[0] in ("Ivanova M.", "Li Li Y.")], [])
+
     def test_full_names_guards_and_report(self):
         """Обидва повні записи бази: склеюються в бік рішення (кількість матчів не важить), матч в один день — лише в
         перелік. Не склеюються: грали між собою; пізніше рішення other; X немає в базі."""

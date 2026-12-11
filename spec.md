@@ -48,14 +48,14 @@ Cito и списку матчей OddsPapi — в консоль; нет `bookma
 ### Слои (зависимости идут вниз)
 ```
 itf_bot.py -> itfbot/cli.py
-  команды:     auto, research, research_names, itf_page, core_cmds, analysis, backtests, backtest_core, tails, basic_cmds, preflight
+  команды:     auto, research, research_names, itf_page, names_check, core_cmds, analysis, backtests, backtest_core, tails, basic_cmds, preflight
   журналы:     journals/{core_log, positions, predictions}
   интеграции:  integrations/{apify, cito, flashscore, oddspapi, telegram}
   движок:      core/{state, scoring, distributions, markets, match}
   модель:      model, ratings, glicko, dominance, dataquality, data, cutoff, junior, reliability
   показ:       pick, calibration -> market_ref, books, multis
   матчи:       matchgate -> matchid -> ledger, scope
-  основа:      config, util, betting, players
+  основа:      config, util, betting, players, name_links
 ```
 `core` и `model`, а также `core` и `integrations/flashscore` зависят друг от друга на уровне пакетов; циклов между модулями нет
 (проверяет `test_cli`).
@@ -70,6 +70,8 @@ itf_bot.py -> itfbot/cli.py
 | `betting` | эффективный кэф после налога, де-виг |
 | `data` | `download`, разбор счёта, `load_matches` |
 | `players` | `alias` и `aliases.csv`, поиск игрока по имени |
+| `name_links` | `name-link` и `name_links.csv`: решения владельца «та же / другая гравчиня» для написаний имён; подсказки-кандидаты в другой транслитерации (11.12.2026) |
+| `names_check` | `names-check`: пары транслитераций среди женских имён базы с доказательствами — только печать |
 | `basic_cmds` | `find` |
 | `ratings` | Elo (общий и по покрытию), `Totals`, хронологический проход `walk` |
 | `core/state` | PSR, профили игроков, признаки матча |
@@ -118,6 +120,19 @@ itf_bot.py -> itfbot/cli.py
   Одну тезку slug не отвергает (расхождение на расписаниях 11–12.2026 означало другое написание или смену фамилии), но при
   сокращённой записи рядом уверенное совпадение даёт `ok`. Замер на 646 именах сохранённых ответов: 17 неоднозначных и 49
   угаданных стали `ok`, 2 неверно угаданных — `none`.
+- Транслитерация (решения владельца 11.12.2026). Одна теннисистка пишется по-разному на ITF, в базе и у контор («Daria» /
+  «Darya Volkova», «Iushchenko» / «Yushchenko», «Kokotukha D.» / «Dominika Kokotuha»). `util.translit_word` сворачивает
+  варианты латиницы (`ks→x kh→h sh→s ch→c zh→z th→t ph→f ck→k ou→u`, `y/j→i`, `w→v`, `ie→i`, двойные буквы — одна);
+  `util.translit_match` даёт `A` (все слова совпадают по ключу), `B` (одно слово от 6 букв — ещё с одной опечаткой) или ''.
+  Сокращённое имя расписания против полного (`translit_short_match`): фамилия по ключу, инициал — первая буква другого слова
+  (до или после свёртки); буквально та же фамилия — '' (это обычный `core_resolve_fs`). Совпадение не доказывает тождества
+  («Camila Romero» / «Rodero» — `B`, разные): **бот кандидата сам не подставляет**. Имя без базы с кандидатом показывается
+  владельцу до прогноза — блок «Імена під питанням» в `core`/`forecast`, строка в `card`/`analyze`, строка в сводке Telegram,
+  пробел `name?` в `auto --prepare`/`research` — с готовыми командами `name-link "X" "Y"` / `--other`.
+  Решение `same` из `name_links.csv` применяется первым в `core_resolve_fs` и `core_resolve_any` (статус `ok`; для
+  сокращённого имени — если slug Apify не о другой гравчине), в ручном вводе (`research_names.resolve`, `research-itf`) и в
+  `build` (склейка, «Сборка модели»); `other` снимает подсказку и «похожий запись». Испорченный файл (не UTF-8 после Excel) —
+  предупреждение, решений нет, запуск не падает (`name_links.load_links_safe`).
 - Полное имя из 2–3 слов, у которого в базе есть вариант с другим порядком слов и с большим числом матчей («Mushika Mio», 4 →
   «Mio Mushika», 214), берётся в этом варианте: в расписании (`core_resolve_fs`), в ручном вводе (`core_resolve_any`: `card`,
   `analyze`, `pos`) и при импорте (`flashscore.swap_order`, 09.12.2026; если поворот сделал бы соперниц одной — не делается).
@@ -289,6 +304,14 @@ itf_bot.py -> itfbot/cli.py
   памяти: 250 и выше или 125 — неизвестно); колясочный `WIC` отбрасывается. Затронуто 363 строки (ITF среди импортов 5115 → 4752),
   в том числе будущие строки sports-odds-lab тех же категорий. Правильные копии из сезонного файла, отсеянные как дубли, не
   возвращались. Cito с 09.12.2026 пишет `I`, `D`, `F` (`flashscore.CITO_WTA`), если их подтверждает категория турнира.
+- Первый этап `data.merge_copies` (решение владельца 11.12.2026) — склейка **только** подтверждённых владельцем пар
+  (`name_links.csv`, `same`): матчи и W/O написания X переходят под имя базы Y (в памяти, файлы не меняются), цепочка X→Y→Z
+  ведёт к Z, направление — как решил владелец (число матчей не важно). Не склеивается (причина в выводе `build`): X или Y нет
+  в женской части базы (это обычное дело для написаний из расписания — выводится только числом), X и Y играли друг с другом,
+  `other` на концах цепочки, цикл, несколько X на одну Y, игравших между собой, сокращённое X, которому подходит ещё кто-то из
+  полных имён базы («Ivanova M.» при Maria и Margarita). Матчи в один день не запрет — список «перевір» в выводе. Карта идёт в
+  `core.merged` и `merge_map`; `predictions.fill_results` ищет результат и под именами `core.merged` (журнал пишет Y,
+  результат приходит под X). Без `name_links.csv` результат `merge_copies` прежний (замер на копии базы 11.12.2026).
 - `build` после отсечки `until` вызывает `data.merge_copies` (решение владельца 09.12.2026): имя с другим порядком слов и
   меньшей историей становится именем с большей (10 из 12 пар; поровну — не трогается); строка импорта (`_fs_`), повторяющая
   матч базы Sackmann (тот же счёт по сетам, день от −3 до +9 от даты турнира, обе стороны — то же имя или `same_player`),
@@ -487,7 +510,7 @@ eFortuna из решений исключена.
 |---|---|
 | ежедневные | `auto [--prepare]`, `forecast`, `core`, `card`, `analyze`, `recheck`, `research` |
 | журналы | `pred-review`, `core-review`, `pos`, `pos-result`, `pos-review` |
-| база и модель | `download`, `build`, `import-flashscore`, `research-add [--junior]`, `research-itf`, `cito`, `fill`, `find`, `alias`, `data-quality` |
+| база и модель | `download`, `build`, `import-flashscore`, `research-add [--junior]`, `research-itf`, `cito`, `fill`, `find`, `alias`, `name-link`, `names-check`, `data-quality` |
 | проверки | `backtest-core`, `backtest-tails`, `backtest`, `backtest-totals`, `simulate`, `tune`, `preflight`, `odds-test`, `tg-test` |
 
 `research [расписание.json]` (по умолчанию `schedule.json`; `--min-share`, `--min-score`; `--usd` и `--fresh-days` — только для
@@ -495,8 +518,12 @@ eFortuna из решений исключена.
 `research_add.csv`. `research-add файл.csv` дописывает матчи в базу; колонки
 `date,tournament,surface,winner,loser,score,round[,qual,new,level]`, UTF-8 (с BOM или без), разделитель `,` или `;`.
 `research-add --junior файл.csv` — юниорские матчи в `data/junior/` (колонки те же, без `new`).
-`research-itf файл.txt [--dry]` — текст страниц гравчинь с сайта ITF → строки обоих файлов (раздел 3, «Добор данных»); `--dry`
-только печатает.
+`research-itf <файлы.txt|папка>… [--dry]` — текст страниц гравчинь с сайта ITF → строки обоих файлов (раздел 3, «Добор данных»;
+из папки — все `*.txt` по алфавиту); `--dry` только печатает.
+`name-link "Имя" "Имя в базе" [--other]` — решение владельца: то же лицо (`same`) или другое (`--other`); имя базы должно быть
+женским именем из `model.json`; более поздняя строка перекрывает раннюю (раздел 3, «Сопоставление имён»). `names-check
+[--names …]` — пары транслитераций в базе с доказательствами (матчи, годы, страна Sackmann, играли ли друг с другом, матчи в
+один день) и решения владельца; только печать.
 
 `download [--from-year 2010] [--to-year <текущий год>]` — только женские файлы архива Sackmann с зеркала (раздел 2); имеющиеся
 файлы заменяются. `pos-result <id>` по уже рассчитанной позиции без `--force` отказывает и показывает итог (решение владельца
@@ -544,6 +571,7 @@ eFortuna из решений исключена.
 | `odds_oddspapi.csv`, `oddspapi_*.json`, `oddspapi_usage.lock` | OddsPapi | наблюдения кэфов, кэши, учёт квоты |
 | `match_xref.jsonl`, `match_xref.jsonl.lock` | `matchid` | соответствия матчей, только дописывание, цепочка SHA-256; `ledger.append_record` и `matchid.register`/`resolve` идут под `journal_lock`, иначе два процесса форкают цепочку |
 | `aliases.csv` | `alias` | написание конторы → имя в базе |
+| `name_links.csv` | `name-link` (единственный записыватель, `atomic_write`; Excel-разделитель `;`, BOM и концы строк сохраняются) | `name, base_name, decision (same/other), date`; читают `core_resolve_*`, подсказки, `research-add`/`research-itf`, `build` (`merge_copies`) |
 | `betclic_odds.csv` | владелец (вручную, с 07.12.2026) | линии Betclic у матчей бота для сравнения с рынком; код не читает |
 
 **Инварианты.** Прогноз фиксируется в момент записи; после результата строка не меняется. Матч, впервые попавший в журнал после

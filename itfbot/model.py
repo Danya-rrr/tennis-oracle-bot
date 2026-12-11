@@ -155,11 +155,11 @@ def _print_links(cp: dict) -> None:
     if links:
         print(f"Рішення власника (name-link): склеєно {len(links)}: " + ", ".join(f"{a} -> {b}" for a, b in links[:12])
               + (" …" if len(links) > 12 else ""))
-    absent = [s for s in skipped if "немає в жіночій частині бази" in s[2]]
+    absent = [s for s in skipped if s[2] == f"«{s[0]}» немає в жіночій частині бази"]
     for x, y, why in (s for s in skipped if s not in absent):
         print(f"⚠ name-link не склеєно «{x}» -> «{y}»: {why}")
     if absent:
-        print(f"name-link: {len(absent)} рішень про написання, яких у базі немає (діють для розкладу)")
+        print(f"name-link: {len(absent)} рішень про написання, яких у базі немає (діють для розкладу й ручного вводу)")
     for x, y, days in day:
         print(f"⚠ name-link «{x}» / «{y}»: матчі в один день ({len(days)}: {', '.join(map(str, days[:3]))}) — перевір")
 

@@ -237,18 +237,33 @@ def record(evs, now=None):
 
 def _token_index(matches: list[dict], since: int) -> dict[str, list[dict]]:
     """Слово фамилии -> женские матчи от since: в базе и в журнале имя может быть написано по-разному. Матч слитой
-    гравчини (build: merge_copies, в т.ч. решение владельца name-link 'Kokotuha D.' -> 'Dominika Kokotukha') лежит и
-    под слитым именем: журнал пишет имя, как его нашло сопоставление, а сырая база остаётся сырой. Карта — из
-    model.json (core.merged): по ней же писались журналы; новая склейка действует после build (auto делает его сам)."""
+    теннисистки (build: merge_copies, в т.ч. решение владельца name-link 'Kokotuha D.' -> 'Dominika Kokotukha') — один
+    объект со слитыми именами и сырыми в '_raw', найти его можно по словам обоих: журнал пишет имя, как его нашло
+    сопоставление, а сырая база остаётся сырой. Один объект на матч — иначе resmatch.assign отдал бы оригинал и копию
+    двум строкам (T-013). Карта — из model.json (core.merged): по ней же писались журналы; новая склейка действует после
+    build (auto делает его сам)."""
     ren = merged_names()
     res: dict[str, list[dict]] = defaultdict(list)
     for m in matches:
         if m["tour"] == "W" and m["date"] >= since:
             w, l_ = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
-            for mm in (m,) if (w, l_) == (m["w"], m["l"]) else (m, dict(m, w=w, l=l_)):
-                for t in _toks(mm["w"])[0] | _toks(mm["l"])[0]:
-                    res[t].append(mm)
+            mm = m if (w, l_) == (m["w"], m["l"]) else dict(m, w=w, l=l_, _raw=(m["w"], m["l"]))
+            for t in _toks(m["w"])[0] | _toks(m["l"])[0] | _toks(w)[0] | _toks(l_)[0]:
+                res[t].append(mm)
     return res
+
+
+def _names_of(m: dict) -> list[tuple[str, str]]:
+    """Написания пары матча для сверки со строкой журнала: слитые и, если есть, сырые."""
+    return [(m["w"], m["l"]), *([m["_raw"]] if "_raw" in m else [])]
+
+
+def _as_row_names(m: dict, r: dict) -> dict:
+    """Матч в тех написаниях, что подходят строке r (для _fav_won): слитые, иначе сырые."""
+    for w, l_ in _names_of(m):
+        if _same_pair(r, w, l_):
+            return m if (w, l_) == (m["w"], m["l"]) else dict(m, w=w, l=l_)
+    return m
 
 
 @journal_locked("PRED_LOG")
@@ -270,8 +285,7 @@ def fill_results(rows=None, today=None):
     # дважды и дважды попал бы в разбор (T-013).
     def cands(r):
         found = {id(m): m for t in _toks(r["p1"])[0] | _toks(r["p2"])[0] for m in res.get(t, ())}.values()
-        return [m for m in found if (same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"]))
-                or (same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"]))]
+        return [m for m in found if any(_same_pair(r, w, l_) for w, l_ in _names_of(m))]
     filled = 0
     settled = _resmatch.settled_near(rows, need, lambda r: bool((r.get("total_games") or "").strip()))
     for i, m in _resmatch.assign(need, cands, today, settled=settled).items():
@@ -281,7 +295,7 @@ def fill_results(rows=None, today=None):
         else:
             # кто выиграл, нужно лишь для текста разбора; тотал от направления не зависит и пишется всегда.
             # Направление неясно (две однофамилицы) -> fav_won пустой, счёт со стороны победительницы
-            fav_w = _fav_won(m, r)
+            fav_w = _fav_won(_as_row_names(m, r), r)
             fav_first = fav_w is not False
             r.update(total_games=str(m["total"]), fav_won="" if fav_w is None else str(int(fav_w)),
                      result=" ".join(f"{x}-{y}" if fav_first else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")

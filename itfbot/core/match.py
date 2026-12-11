@@ -595,7 +595,7 @@ def core_resolve_fs(name: str, ctx: dict, slug: str | None = None) -> tuple[str,
     if alt:
         return alt, "ok"
     to = (ctx.get("merged") or {}).get(nm.lower())  # злите в build (data.merge_copies): 'Mediorreal A. V.' -> повне ім'я
-    if to and to.lower() in low:
+    if to and to.lower() in low and low[to.lower()] != own:   # own тут — рішення, яке slug відхилив: не через злиття
         return low[to.lower()], "ok"
     exact = low.get(nm.lower())
     sur, ini = _fs_parse_name(nm)

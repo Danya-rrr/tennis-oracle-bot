@@ -371,24 +371,43 @@ def _links_or_none() -> name_links.Links | None:
     return None
 
 
-def _abbrev_others(x: str, tgt: str, names: Iterable[str]) -> list[str]:
-    """Повні імена бази, крім tgt, яким підходить скорочене x ('Ivanova M.': прізвище + ініціал): тоді скорочений запис
-    може бути сумішшю різних людей, і рішення власника для нього build не застосовує. Повне x -> []."""
-    w = fold_words(x)
+def _abbrev_parts(name: str) -> tuple[list[str], list[str]] | None:
+    """Скорочене ім'я -> (слова прізвища, ініціали) за _name_parts ('Garcia Cid Ma.' -> ініціал m); повне — None.
+    Скорочене — з крапкою: 'Margarita S Ivanova' (середній ініціал без крапки) — повне."""
+    if "." not in name:
+        return None
+    w = _name_parts(name)
     sur, ini = [t for t in w if len(t) > 1], [t for t in w if len(t) == 1]
-    if not ini or not sur:
-        return []
-    out = []
+    return (sur, ini) if sur and ini else None
+
+
+def _full_index(names: Iterable[str]) -> dict[str, list[tuple[str, list[str]]]]:
+    """Слово -> [(повне ім'я бази, його слова)]: для _abbrev_others без проходу по всій базі на кожне рішення."""
+    idx: dict[str, list[tuple[str, list[str]]]] = defaultdict(list)
     for n in names:
-        if n == tgt or n == x:
+        if "." not in n:
+            w = _name_parts(n)
+            for t in set(w):
+                idx[t].append((n, w))
+    return idx
+
+
+def _abbrev_others(x: str, same: set[str], idx: dict[str, list[tuple[str, list[str]]]]) -> list[str]:
+    """Повні імена бази, крім same (написання самої Y: та сама Y з діакритикою, поворот, інші зв'язані з нею), яким
+    підходить скорочене x ('Ivanova M.': прізвище з повторами + ініціал першою літерою іншого слова, не частки): тоді
+    скорочений запис може бути сумішшю різних людей, і рішення власника для нього build не застосовує. Повне x -> []."""
+    parts = _abbrev_parts(x)
+    if not parts:
+        return []
+    sur, ini = parts
+    need = Counter(sur)
+    out = []
+    for n, nw in idx.get(sur[0], ()):
+        have = Counter(nw)
+        if n in same or any(have[t] < k for t, k in need.items()):
             continue
-        nw = fold_words(n)
-        if any(len(t) == 1 for t in nw) or not all(t in nw for t in sur):
-            continue
-        rest = list(nw)
-        for t in sur:
-            rest.remove(t)
-        if all(any(r[:1] == c for r in rest) for c in ini):
+        rest = list((have - need).elements())
+        if all(any(r[:1] == c and r not in _PARTICLES for r in rest) for c in ini):
             out.append(n)
     return out
 
@@ -420,13 +439,22 @@ def _link_chains(links: name_links.Links) -> tuple[dict[str, tuple[str, str, str
     return out, skipped
 
 
-def _abbrev_why(srcs: list[str], tgt: str, names: Iterable[str]) -> str:
+def _abbrev_why(srcs: list[str], same: set[str], idx: dict[str, list[tuple[str, list[str]]]]) -> str:
     """Причина не склеювати скорочений запис: йому підходять і інші повні імена бази ('' — можна)."""
     for x in srcs:
-        others = _abbrev_others(x, tgt, names)
+        others = _abbrev_others(x, same, idx)
         if others:
             return f"скороченому «{x}» підходять і інші: {', '.join(sorted(others)[:3])}"
     return ""
+
+
+def _spellings_of(tgt: str, tk: str, chains: dict, by_key: dict) -> set[str]:
+    """Написання самої Y у базі: ключ Y (діакритика, регістр), її повороти й ті, що рішення ведуть у Y."""
+    out = {tgt, *by_key.get(tk, ()), *name_rotations(tgt)}
+    for k, (t, _sp, _nm) in chains.items():
+        if t == tk:
+            out.update(by_key.get(k, ()))
+    return out
 
 
 def _rename_linked(st: _NameStats, links: name_links.Links) -> tuple[dict, list, list]:
@@ -440,6 +468,7 @@ def _rename_linked(st: _NameStats, links: name_links.Links) -> tuple[dict, list,
     for x in sorted(st.n):
         by_key[_link_key(x)].append(x)
     chains, skipped = _link_chains(links)
+    full = _full_index(st.n) if any(_abbrev_parts(x) for k in chains for x in by_key.get(k, ())) else {}
     ren = {}
     for k, (tk, spell, name) in sorted(chains.items()):
         srcs = by_key.get(k, [])
@@ -448,7 +477,7 @@ def _rename_linked(st: _NameStats, links: name_links.Links) -> tuple[dict, list,
                else f"«{spell}» немає в жіночій частині бази" if tgt is None
                else "власник назвав їх різними (other)" if name_links.decided(name, spell, links) == name_links.OTHER
                else "грали між собою" if any(frozenset((x, tgt)) in st.met for x in srcs)
-               else _abbrev_why(srcs, tgt, st.n))
+               else _abbrev_why(srcs, _spellings_of(tgt, tk, chains, by_key), full))
         if why:
             skipped.append((name, spell, why))
             continue

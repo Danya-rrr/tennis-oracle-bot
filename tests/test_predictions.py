@@ -447,6 +447,23 @@ class NamesAndMarketTests(helpers.TmpCase):
         r, = P.read()
         self.assertEqual((r["total_games"], r["fav_won"]), ("14", "1"))
 
+    def test_fill_results_merged_name_match_goes_to_one_row_only(self):
+        """Матч слитой записи ('Mediorreal A. V.' -> полное имя, core.merged) — один кандидат, хотя same_player узнаёт оба
+        написания: перенесённый матч (строки D и D+1) получает одна строка, как без слияния (T-013)."""
+        from unittest import mock
+        dby = YDAY - datetime.timedelta(days=1)
+        P.record([fake_ev(dby, 0.75, None, n1="Valentina Mediorreal Arias", n2="Yu Li")])
+        P.record([fake_ev(YDAY, 0.75, None, n1="Valentina Mediorreal Arias", n2="Yu Li")])
+        self.assertEqual(len(P.read()), 2)
+        base = [{"tour": "W", "date": int(YDAY.strftime("%Y%m%d")), "w": "Li Y.", "l": "Mediorreal A. V.", "total": 14,
+                 "ret": False, "sets": [(6, 2), (6, 4)], "gw": 12, "gl": 6}]
+        with mock.patch.object(P, "load_matches", lambda: base), \
+                mock.patch.object(P, "merged_names", lambda: {"Mediorreal A. V.": "Valentina Mediorreal Arias"}):
+            self.assertEqual(P.fill_results()[1:], (1, 1))
+            self.assertEqual(P.fill_results()[1:], (0, 1))                      # і наступний запуск не віддає його D
+        done = {r["match_day"]: r["total_games"] for r in P.read()}
+        self.assertEqual(done, {YDAY.isoformat(): "14", dby.isoformat(): ""})
+
     def test_duplicate_names_merge_into_one_row_and_result_is_found(self):
         from unittest import mock
         P.record([fake_ev(YDAY, 0.75, None, n1="Elina Nepliy", n2="Felitsata Dorofeeva-Rybas")], now=datetime.datetime(2026, 1, 1, 0, 12))
