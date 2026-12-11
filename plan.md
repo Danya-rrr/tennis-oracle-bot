@@ -15,8 +15,12 @@
 - [ ] Push: у репозитория нет удалённого (`git remote` пуст). Владелец даёт адрес → `git remote add origin …` → push `master`.
 
 ## Ждёт решения владельца
-- [ ] Пары-расколы в базе по транслитерации (`names-check`, 11.12.2026): владелец отмечает «та же / другая» → `name-link`;
-      `build` склеит только подтверждённые.
+- [ ] Пары-расколы в базе (`names-check`): 11.12.2026 записано 27 «та же» и 11 «разные» (`name_links.csv`; склеятся при
+      следующем `build`). Ждут проверки владельца 17 пар: Zakharova/Zaharova, Lachinova/Lacinova A., Iakovleva/Jakovleva,
+      Melnikova, Smirnova, Zang/Zhang J., Yang Y. (×3), Kyra/Kira Nagy, Hermann/Herrmann, Caroline/Carolina Garcia,
+      Yasmine/Yasmin Mansouri, Werner C./Caroline Vernet, Novikova/Novikava, Michaela/Michala Kucharova, Pedretti/Peretti.
+- [ ] Дубль матча BJK Cup 22.11.2026 Bandecchi — Chanta: TML (уровень D, 7-5 6-3) и Cito (уровень S, 6-3 7-5) —
+      `merge_copies` не ловит (порядок сетов, импорт против импорта; spec.md §9).
 - [ ] `docs/EPICS.md`, решения 2–10 (перекалибровка хвоста, признак опыта, LCB, риск снятия, ставки на открытии, CLV,
       юниорские данные, лайв, Pinnacle).
 - [ ] spec.md §9: строки базы с угаданной тезкой (до T-023), копии матчей, которые `merge_copies` не ловит, старые строки WTA
