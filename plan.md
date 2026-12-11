@@ -15,10 +15,11 @@
 - [ ] Push: у репозитория нет удалённого (`git remote` пуст). Владелец даёт адрес → `git remote add origin …` → push `master`.
 
 ## Ждёт решения владельца
-- [ ] Пары-расколы в базе (`names-check`): 11.12.2026 записано 27 «та же» и 11 «разные» (`name_links.csv`; склеятся при
-      следующем `build`). Ждут проверки владельца 17 пар: Zakharova/Zaharova, Lachinova/Lacinova A., Iakovleva/Jakovleva,
-      Melnikova, Smirnova, Zang/Zhang J., Yang Y. (×3), Kyra/Kira Nagy, Hermann/Herrmann, Caroline/Carolina Garcia,
-      Yasmine/Yasmin Mansouri, Werner C./Caroline Vernet, Novikova/Novikava, Michaela/Michala Kucharova, Pedretti/Peretti.
+- [ ] Имена (11.12.2026, решения владельца записаны в `name_links.csv`: 76 строк). Без решения остались:
+      база — «скорее одна» Iakovleva/Jakovleva, Novikova/Novikava, Pedretti/Peretti; «проверить» Lachinova/Lacinova A.
+      (4 матча в один день), Melnikova, Kyra/Kira Nagy, Hermann/Herrmann, Yasmine/Yasmin Mansouri, Michaela/Michala
+      Kucharova; ITF — Adelina Lacinova, Maria Clara Souza, Anna Caroline Goncalves, Sara Soares Almeida Afonso Ferreira
+      (6 строк ждут), Zi Xuan Yang и Yi Jie Janelle Chen (2 строки не примет research-add); контора — Kate Birchoff.
 - [ ] Дубль матча BJK Cup 22.11.2026 Bandecchi — Chanta: TML (уровень D, 7-5 6-3) и Cito (уровень S, 6-3 7-5) —
       `merge_copies` не ловит (порядок сетов, импорт против импорта; spec.md §9).
 - [ ] `docs/EPICS.md`, решения 2–10 (перекалибровка хвоста, признак опыта, LCB, риск снятия, ставки на открытии, CLV,
