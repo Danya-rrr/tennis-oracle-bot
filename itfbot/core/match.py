@@ -1,7 +1,7 @@
 """Core Engine: оцінка одного матчу, друк картки, зіставлення імен."""
-import datetime, json, math, re, sys
+import datetime, json, math, os, re, sys
 
-from .. import calibration as _cal, config as _config, model
+from .. import calibration as _cal, config as _config, model, name_links as _nl
 from ..config import (
     CAT_NAMES, CAT_W, CF_NAMES, CORE_HCP, CORE_LINES, CORE_MIN_EDGE, CORE_MIN_SCORE, CORE_MIN_SHARE, DAY_UA,
     DEFAULT_TAX, FAV_MIN_N, FULL_SHIFT, MAX_STAKE_PCT, ODDS_HI, ODDS_LO, PRIO_DAYS, PUSH_REFUND_FULL, STALE_DAYS, SURFACES, WIN_TAX_FROM,
@@ -527,15 +527,52 @@ def _core_index(ctx):
     ctx["low"] = low
 
 
+def _ctx_links(ctx: dict) -> _nl.Links:
+    """Рішення власника (name_links.csv) з кешем у ctx: файл перечитується, лише коли змінився (шлях, mtime, розмір),
+    тож name-link, записаний після побудови ctx, діє одразу."""
+    p = _config.NAME_LINKS_FILE
+    try:
+        st = os.stat(p)
+        sig = (p, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (p, None, None)
+    if "_links" not in ctx or ctx.get("_links_sig") != sig:
+        ctx["_links"] = _nl.load_links(p) if sig[1] is not None else _nl.Links()
+        ctx["_links_sig"] = sig
+    return ctx["_links"]
+
+
+def _owner_same(name: str, ctx: dict) -> str | None:
+    """Ім'я бази, яким власник підтвердив name (name-link, рішення same), якщо воно є в базі; інакше None."""
+    base = _nl.same_as(name, _ctx_links(ctx))
+    return ctx["low"].get(base.strip().lower()) if base else None
+
+
+def translit_hint(name: str, ctx: dict) -> list[tuple[str, str, int]]:
+    """Кандидати з бази для імені в іншій транслітерації ('Daria Volkova' -> 'Darya Volkova'): [(ім'я, 'A'|'B',
+    матчів)] — лише показати власнику, рішення він записує через name-link. Лише повні імена. Ім'я з бази або вже
+    підтверджене (same) — без кандидатів, відхилені пари (other) — без них. Жіночі імена з лічильниками живуть у ctx
+    одним dict: на ньому тримається кеш індексу name_links.hints."""
+    counts = ctx.get("_w_counts")
+    if counts is None:
+        elo, pt = ctx["elo"], ctx["pt"]
+        counts = ctx["_w_counts"] = {k: n for k, n in elo.n.items() if pt.get(k) in (None, "W")}
+    return _nl.hints(name, counts, cache=ctx, links=_ctx_links(ctx))
+
+
 def core_resolve_fs(name: str, ctx: dict, slug: str | None = None) -> tuple[str, str]:
     """Ім'я з розкладу Flashscore -> (ім'я в базі, статус). ok = збіг однозначний; heur = найімовірніша з кількох тезок;
     none = у базі немає; amb = кілька тезок, вибрати неможливо.
     slug (Apify homePlayerSlug, 'sharma-anandita') вибирає серед кількох повних тезок (T-023): підходить одна — ok (лише
     вкладенням слів, 'Ji Lee' при 'lee-ji-eun' — heur); жодна — скорочений запис бази ('Sharma A.', heur: туди імпорт писав
     нерозпізнаних), а без нього none (іншої людини в базі немає); кілька — далі звичайний вибір серед них. Одна повна тезка
-    зі скороченим записом: slug, що впевнено їй підходить, дає ok, інакше — звичайний вибір; одну тезку slug не відкидає."""
+    зі скороченим записом: slug, що впевнено їй підходить, дає ok, інакше — звичайний вибір; одну тезку slug не відкидає.
+    Рішення власника (name-link, same; 11.12.2026) важливіше за все це: його ім'я бази — ok, і для скорочених імен."""
     idx, low, prof = ctx["idx"], ctx["low"], ctx["C"].prof
     nm = name.strip()
+    own = _owner_same(nm, ctx)
+    if own:
+        return own, "ok"
     alt = swap_order(nm, low, ctx["elo"].n)          # 'Mushika Mio' -> 'Mio Mushika': інший порядок слів, основна історія
     if alt:
         return alt, "ok"
@@ -590,6 +627,9 @@ def core_resolve_any(q, ctx):
     """Ім'я, введене руками ('Blinkova', 'Anna Blinkova', 'Blinkova A.') -> (ім'я, статус, кандидати)."""
     low = ctx["low"]
     q = q.strip()
+    own = _owner_same(q, ctx)                        # рішення власника (name-link, same) — раніше за евристики
+    if own:
+        return own, "ok", []
     alt = swap_order(q, low, ctx["elo"].n)           # як у розкладі: 'Mushika Mio' -> 'Mio Mushika', а не 4 матчі
     if alt:
         return alt, "ok", []
