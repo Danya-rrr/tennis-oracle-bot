@@ -448,8 +448,8 @@ class NamesAndMarketTests(helpers.TmpCase):
         self.assertEqual((r["total_games"], r["fav_won"]), ("14", "1"))
 
     def test_fill_results_merged_name_match_goes_to_one_row_only(self):
-        """Матч слитой записи ('Mediorreal A. V.' -> полное имя, core.merged) — один кандидат, хотя same_player узнаёт оба
-        написания: перенесённый матч (строки D и D+1) получает одна строка, как без слияния (T-013)."""
+        """Матч слитой записи ('Mediorreal A. V.' -> полное имя, core.merged) — один кандидат, хотя same_player узнаёт
+        оба написания: перенесённый матч (строки D и D+1) получает одна строка, как без слияния (T-013)."""
         from unittest import mock
         dby = YDAY - datetime.timedelta(days=1)
         P.record([fake_ev(dby, 0.75, None, n1="Valentina Mediorreal Arias", n2="Yu Li")])

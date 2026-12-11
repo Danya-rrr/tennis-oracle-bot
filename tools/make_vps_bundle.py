@@ -17,7 +17,8 @@ import argparse, glob, hashlib, os, sys, tarfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CODE = ["itf_bot.py", "itfbot", "tools", "tests", "docs", "CLAUDE.md", "spec.md", ".gitignore", "pytest.ini"]
 STATE_FILES = ["model.json", "dq.json", "odds_history.csv", "predictions.csv", "core_log.csv", "core_runs.csv", "positions.csv",
-               "aliases.csv", "name_links.csv", "oddspapi_markets.json", "oddspapi_usage.json", "match_xref.jsonl", "schedule.json"]
+               "aliases.csv", "name_links.csv",
+               "oddspapi_markets.json", "oddspapi_usage.json", "match_xref.jsonl", "schedule.json"]
 SECRETS = {".apify_token", ".telegram_token", ".telegram_chat", ".oddspapi_key", ".cito_key", ".env"}
 
 
