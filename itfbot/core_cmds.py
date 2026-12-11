@@ -1,7 +1,7 @@
 """Команди Core Engine: card, core (відбір по розкладу)."""
 import argparse, csv, datetime, os, re, sys, time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .config import CORE_LINES, CORE_LOG, CORE_MIN_SCORE, CORE_RUNS, HERE, PRIO_DAYS, STALE_START_S
 from .core.match import (
@@ -17,6 +17,7 @@ from . import matchgate as _gate
 from .integrations.telegram import _tg_messages, full_short, tg_send_many
 from . import junior as _junior
 from . import multis as _multis
+from . import name_links as _links
 from . import pick as _pick
 from .journals.core_log import core_log
 from .journals import predictions as _pred
@@ -107,6 +108,9 @@ def card_cmd(a):
             print(f"Додано вручну для {nm}, матчів: {k}")
         elif st == "none":
             print(f"⚠ '{q}' немає в базі. Модель вважатиме її дебютанткою. Якщо на Flashscore в неї є матчі, додай: --results{len(got) + 1} \"1-6 2-6 / 0-6 3-6\"")
+            hint = name_hint(q, ctx)
+            if hint:
+                print("   " + hint)
         elif st == "heur":
             print(f"⚠ '{q}': узято {nm} як найімовірнішу з кількох тезок. Перевір.")
         got.append((nm, st))
@@ -208,6 +212,7 @@ class Scan:
     stats: dict[str, int]
     evs: list[dict]
     watch: list
+    unknown: list[str] = field(default_factory=list)                # імена розкладу зі статусом none (оцінені матчі)
 
 
 def core_scan_cmd(a: argparse.Namespace) -> None:
@@ -223,6 +228,8 @@ def core_scan_cmd(a: argparse.Namespace) -> None:
     scan = _scan_items(ctx, items, odds_rows, op, a)
     today = datetime.date.today().toordinal()
     _print_scan_head(scan, op)
+    named = name_hints(ctx, scan.unknown)
+    _print_name_hints(named)
     if scan.watch:
         _op_watch_save(scan.watch)
     _db_warn(ctx, today, scan=True)
@@ -236,7 +243,7 @@ def core_scan_cmd(a: argparse.Namespace) -> None:
     print("Оцінка 0–100 показує відповідність гіпотезі, а не ймовірність. "
           "Ставка має сенс, лише коли кеф контори після податку вищий за чесний.")
     if getattr(a, "telegram", False):
-        msgs = _tg_messages(scan.stats, top, len(weak), len(excluded), ctx, a.tax, today)
+        msgs = _tg_messages(scan.stats, top, len(weak), len(excluded), ctx, a.tax, today, names=named)
         if warns:                                     # в первое сообщение, а не отдельным: чат не засоряется
             msgs[0] += ("\n⚠ Журналы не записаны: " + "; ".join(warns) + ". Закрой файл и повтори запуск до начала матчей, "
                         "чтобы прогноз попал в журнал.")
@@ -374,12 +381,64 @@ def _scan_items(ctx: dict, items: list[dict], odds_rows: list[dict], op: dict | 
             prices = _api_prices(ctx, p, prices, op, a)
         meta = {"when": p.when, "t": str(it.get("tournament", "")), "src": prices.src, "ts": ts}
         ev = _evaluate(ctx, p, prices, a, meta)
+        scan.unknown += [nm for nm, st in ((p.h, p.s1), (p.w, p.s2)) if st == "none"]
         if prices.api and _is_sel(ev["verdict"]):
             scan.watch.append(_op_watch_item(prices.api, it, p.h, p.w, p.n1, p.n2, p.s1, p.s2, p.qual,
                                              p.day, p.when, ev))
         scan.evs.append(ev)
         scan.stats[ev["verdict"]] += 1
     return scan
+
+
+def _women_counts(ctx: dict) -> dict[str, int]:
+    """Жіночі імена бази -> матчів для name_links.hints: звичайний dict (elo.n — defaultdict і з чоловіками), один на
+    контекст, щоб індекс транслітерацій, який hints тримає в ctx, не перебудовувався."""
+    c = ctx.get("women_n")
+    if c is None:
+        elo, pt = ctx["elo"], ctx["pt"]
+        c = ctx["women_n"] = {k: n for k, n in elo.n.items() if pt.get(k) in (None, "W")}
+    return c
+
+
+def name_found(name: str, ctx: dict) -> list[tuple[str, str, int]]:
+    """Кандидати в іншій транслітерації для імені без бази (name_links.hints): [(ім'я бази, 'A'|'B', матчів)].
+    Рішення власника (name_links.csv) читаються раз на контекст. Підказка не обов'язкова: файл рішень не читається
+    (відкритий, зіпсований) — попередження й порожньо, оцінка йде як без підказки."""
+    if "name_links" not in ctx:
+        try:
+            ctx["name_links"] = _links.load_links()
+        except (OSError, UnicodeDecodeError, csv.Error) as e:
+            print(f"⚠ name_links.csv не прочитано, підказок про написання імен не буде: {redact(e)}", file=sys.stderr)
+            ctx["name_links"] = None
+    if ctx["name_links"] is None:
+        return []
+    return _links.hints(name, _women_counts(ctx), ctx, ctx["name_links"])
+
+
+def name_hint(name: str, ctx: dict) -> str:
+    """Рядок для власника з командою name-link або '' (кандидатів немає)."""
+    return _links.hint_text(name, name_found(name, ctx))
+
+
+def name_hints(ctx: dict, names: list[str]) -> dict[str, list[tuple[str, str, int]]]:
+    """Імена розкладу без бази, у яких є кандидат в іншій транслітерації: ім'я -> кандидати; кожне раз за запуск."""
+    out: dict[str, list[tuple[str, str, int]]] = {}
+    for nm in dict.fromkeys(names):
+        found = name_found(nm, ctx)
+        if found:
+            out[nm] = found
+    return out
+
+
+def _print_name_hints(named: dict[str, list[tuple[str, str, int]]]) -> None:
+    """Блок «Імена під питанням» до таблиць прогнозів: бот кандидата не підставляє, рішення — за власником."""
+    if not named:
+        return
+    print(f"\n=== ІМЕНА ПІД ПИТАННЯМ: {len(named)} (немає в базі, є схоже написання; модель рахує їх дебютантками) ===")
+    for nm, found in named.items():
+        print("  " + _links.hint_text(nm, found))
+    print(f"  Перевір і запиши рішення ({_me()} name-link …). Прогноз цих матчів нижче — з дебютанткою; "
+          "наступного разу вирішуй після auto --prepare, до forecast.")
 
 
 def _split_verdicts(evs: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:

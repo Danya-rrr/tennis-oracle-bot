@@ -219,6 +219,83 @@ class CoreScanTests(CoreBase):
 
 
 
+class NameHintTests(CoreBase):
+    """Ім'я без бази, схоже на гравчиню бази в іншій транслітерації (рішення власника 11.12.2026): бот показує кандидата
+    і команду name-link до прогнозу, сам нічого не підставляє; після рішення other рядка немає."""
+    ALT = "Anna Blinkowa"                                                 # FAV_A у базі — «Anna Blinkova»
+    CMD = f'name-link "{ALT}" "{FAV_A}"'
+
+    def setUp(self):
+        super().setUp()
+        if os.path.exists(self.path("name_links.csv")):
+            os.remove(self.path("name_links.csv"))
+
+    def reject(self):
+        from itfbot import name_links
+        name_links.append_link(self.ALT, FAV_A, "other")
+        self.assertTrue(os.path.exists(self.path("name_links.csv")))      # пише в tmp-папку тесту, не в базу власника
+
+    def card(self, a):
+        code, out, err = run_cli("card", a, FAV_B, "--surface", "Hard", "--date", "2026-11-14", "--no-log")
+        self.assertEqual(code, 0, err)
+        return out
+
+    def test_card_shows_candidate_and_command(self):
+        out = self.card(self.ALT)
+        self.assertIn(f"'{self.ALT}' немає в базі", out)
+        self.assertIn(self.CMD, out)
+        self.assertIn(self.CMD + " --other", out)
+        self.assertIn("ПРОГНОЗ З ПОПРАВКОЮ", out)                          # оцінка йде як і раніше
+        self.assertNotIn("name-link", self.card(FAV_A))
+        self.reject()
+        out = self.card(self.ALT)
+        self.assertIn(f"'{self.ALT}' немає в базі", out)
+        self.assertNotIn("name-link", out)
+
+    def test_analyze_shows_candidate(self):
+        code, out, err = run_cli("analyze", self.ALT, FAV_B, "--surface", "Hard")
+        self.assertEqual(code, 0, err)
+        self.assertIn(self.CMD, out)
+        code, out, err = run_cli("analyze", self.ALT, FAV_B, "--surface", "Hard", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertIn(self.CMD, json.loads(out)["name_hints"][0])
+        code, out, err = run_cli("analyze", FAV_A, FAV_B, "--surface", "Hard")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("name-link", out)
+
+    def scan(self, items, *extra):
+        code, out, err = run_cli("core", self.write_schedule(items), "--min-share", "0.5", "--min-score", "0", *extra)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def test_core_block_once_per_name_before_predictions(self):
+        items = [sched_item(self.ALT, "Hind Heddar"),
+                 sched_item("Surname10 P.", self.ALT, startTime=future_iso(hour=11))]
+        out = self.scan(items, "--no-log")
+        self.assertIn("ІМЕНА ПІД ПИТАННЯМ: 1", out)
+        self.assertEqual(out.count(self.CMD + ";"), 1)                     # одне ім'я — один рядок за запуск
+        self.assertLess(out.index("ІМЕНА ПІД ПИТАННЯМ"), out.index("=== ПРОГНОЗИ"))
+        self.assertNotIn("ІМЕНА ПІД ПИТАННЯМ", self.scan([sched_item("Blinkova A.", "Heddar H.")], "--no-log"))
+        self.reject()
+        out = self.scan(items, "--no-log")
+        self.assertNotIn("ІМЕНА ПІД ПИТАННЯМ", out)
+        self.assertNotIn("name-link", out)
+
+    def test_core_telegram_summary_has_russian_hint(self):
+        from urllib.parse import parse_qs
+        open(self.path(".telegram_token"), "w").write("1:T")
+        open(self.path(".telegram_chat"), "w").write("5")
+        for items, want in (([sched_item(self.ALT, "Hind Heddar")], True),
+                            ([sched_item("Blinkova A.", "Heddar H.")], False)):
+            with FakeNet(lambda *a: {"ok": True}) as net:
+                self.scan(items, "--no-log", "--telegram")
+            head = parse_qs(net.calls[0][1].decode())["text"][0]
+            self.assertEqual("Имена под вопросом: 1" in head, want)
+            self.assertEqual(self.CMD in head, want)
+            for msg in [parse_qs(c[1].decode())["text"][0] for c in net.calls[1:]]:
+                self.assertNotIn("name-link", msg)                         # лише в зведенні, не в кожному матчі
+
+
 class ScanOutputTests(unittest.TestCase):
     """Друк відбору без моделі: денна стеля і підказка команди card."""
 
