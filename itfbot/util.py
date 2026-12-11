@@ -348,9 +348,11 @@ def same_player(a, b):
     ra, rb = wa - wb - _PARTICLES, wb - wa - _PARTICLES   # имена, кроме общей фамилии: Giorgia/Georgia — да, Mirra/Erika (сёстры) — нет
     if ra and rb and not any(x[0] == y[0] for x in ra for y in rb):
         return False
-    if ra and rb and not ia and not ib and all(len(x) == 2 for x in common):
+    # повне ім'я: без ініціалів або без крапки — 'Maria S Smith' (середній ініціал) не скорочене ім'я, T-017 діє (11.12.2026)
+    fa, fb = not ia or "." not in str(a), not ib or "." not in str(b)
+    if ra and rb and fa and fb and all(len(x) == 2 for x in common):
         return False                               # два полных имени, общее лишь короткое слово: 'Yu Li' и 'Yu Liu' — разные
-    if not ia and not ib and wa - wb and wb - wa and not (_words_pair_up(wa - wb, wb - wa) or _words_pair_up(wb - wa, wa - wb)
+    if fa and fb and wa - wb and wb - wa and not (_words_pair_up(wa - wb, wb - wa) or _words_pair_up(wb - wa, wa - wb)
                                                           or _joined_same(wa - wb, wb - wa)):
         return False                               # частицы тут считаются: 'Diana La' и 'Diana Tkachenko' — разные
     for ini, words, inis in ((ia, wb, ib), (ib, wa, ia)):

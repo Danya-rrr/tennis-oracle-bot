@@ -275,6 +275,18 @@ class NamesAndMarketTests(helpers.TmpCase):
         self.assertTrue(s("Smith A.", "Anna Smith"))                               # скорочені імена — як раніше
         self.assertTrue(s("Sharma A.", "Astra Sharma"))
 
+    def test_same_player_middle_initial_keeps_full_name_rule(self):
+        """Однолітерне слово всередині повного імені без крапки ('Maria S Smith') — не скорочене ім'я: правило T-017 діє
+        (11.12.2026: 'Ana M Becerra' і 'Ana Bianca Mihaila', 'Snehadevi S Reddy' і 'Sri Vaishnavi Peddi Reddy' збігались)."""
+        s = P.same_player
+        self.assertFalse(s("Maria S Smith", "Maria Santilli"))
+        self.assertFalse(s("Ana M Becerra", "Ana Bianca Mihaila"))
+        self.assertFalse(s("Snehadevi S Reddy", "Sri Vaishnavi Peddi Reddy"))
+        self.assertTrue(s("Maria S Smith", "Maria Smith"))                        # слова одного входять в інше
+        self.assertTrue(s("Laura D Arciniegas", "Laura Daniela Arciniegas Patino"))
+        self.assertFalse(s("Laura D Arciniegas", "Laura Maria Arciniegas"))        # ініціал і далі перевіряється
+        self.assertTrue(s("Smith M.", "Maria S Smith"))                            # скорочене ім'я з крапкою — як раніше
+
     def test_same_player_particles_alone_do_not_match(self):
         """Спільна лише частка (de, el, van) — це не спільне прізвище."""
         s = P.same_player
