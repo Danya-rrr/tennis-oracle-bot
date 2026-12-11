@@ -1,0 +1,18 @@
+# Що Claude Code копирует в worktree субагента (синтаксис .gitignore; копируются только файлы, которые ещё и в .gitignore).
+# Копия — снимок на момент создания: живая база и журналы владельца остаются в основной папке и из worktree не меняются.
+# Ключи (.apify_token, .telegram_*, .oddspapi_key, .cito_key, .env) сюда не входят и не копируются.
+/data/
+/model.json
+/dq.json
+/schedule.json
+/aliases.csv
+/predictions.csv
+/core_log.csv
+/core_runs.csv
+/positions.csv
+/research.csv
+/research_add*.csv
+/odds_history.csv
+/odds_oddspapi.csv
+/oddspapi_*.json
+/match_xref.jsonl

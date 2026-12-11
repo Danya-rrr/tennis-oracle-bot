@@ -67,3 +67,9 @@ __pycache__/
 /models/
 /apify_probe_out/
 /oddspapi_probe_out/
+
+# worktree субагентів (Claude Code) і локальні файли інструментів
+/.claude/worktrees/
+/.playwright-mcp/
+# лінії Betclic, які власник збирає вручну
+/betclic_odds.csv

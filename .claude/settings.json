@@ -22,5 +22,8 @@
     "brightdata-plugin@synced": false,
     "productivity@synced": false,
     "cowork-plugin-management@synced": false
+  },
+  "worktree": {
+    "baseRef": "head"
   }
 }
