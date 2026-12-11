@@ -4,7 +4,7 @@ from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, TmpCase, future_iso, make_rows, run_cli, write_db
 from test_leakage import spoil_from, weekly_rows
-from itfbot import calibration as cal, model
+from itfbot import calibration as cal, model, name_links
 from itfbot.core import distributions as dist_mod
 from itfbot.analysis import analyze_match
 from itfbot.config import CF_NAMES, CORE_LINES, CORE_MIN_EDGE, DEFAULT_TAX, MAX_STAKE_PCT, WIN_TAX_FROM
@@ -12,7 +12,9 @@ from itfbot.core_cmds import _scan_items
 from itfbot.integrations import oddspapi
 from itfbot.integrations.oddspapi import _op_watch_item
 from itfbot.core import match as core_match_mod
-from itfbot.core.match import _core_index, _db_gaps, _is_sel, core_ctx, core_match, core_print, core_resolve_any
+from itfbot.core.match import (
+    _core_index, _db_gaps, _is_sel, core_ctx, core_match, core_print, core_resolve_any, core_resolve_fs,
+)
 from itfbot.core.state import NoCore, NoPrior, _dord
 from itfbot.model import _deb_band, build, load_model
 
@@ -812,6 +814,58 @@ class Resolve(ModelCase):
         _core_index(ctx)
         nm, st, _ = core_resolve_any("Blinkova", ctx)
         self.assertEqual(nm, FAV_A)
+
+
+class OwnerNameLinks(ModelCase):
+    """Рішення власника name-link (11.12.2026): same веде ім'я з розкладу/ручного вводу на ім'я бази (ok), без рішення —
+    як раніше; translit_hint лише показує кандидата."""
+
+    def setUp(self):
+        self.addCleanup(lambda: os.path.exists(self.links) and os.remove(self.links))
+
+    @property
+    def links(self):
+        return self.path("name_links.csv")
+
+    def ctx(self):
+        ctx = core_ctx()
+        _core_index(ctx)
+        return ctx
+
+    def test_same_maps_to_base_name_even_after_ctx_is_built(self):
+        ctx = self.ctx()
+        self.assertEqual(core_resolve_fs("Anna Blinkowa", ctx), ("Anna Blinkowa", "none"))   # без рішення — як раніше
+        self.assertEqual(core_resolve_any("Anna Blinkowa", ctx), ("Anna Blinkowa", "none", []))
+        self.assertEqual(core_resolve_fs("Blinkowa A.", ctx), ("Blinkowa A.", "none"))
+        name_links.append_link("Anna Blinkowa", FAV_A, name_links.SAME)                    # файл з'явився після ctx
+        name_links.append_link("Blinkowa A.", FAV_A, name_links.SAME)                      # скорочене ім'я розкладу
+        self.assertEqual(core_resolve_fs(" anna blinkowa ", ctx), (FAV_A, "ok"))
+        self.assertEqual(core_resolve_any("Anna Blinkowa", ctx), (FAV_A, "ok", []))
+        self.assertEqual(core_resolve_fs("Blinkowa A.", ctx), (FAV_A, "ok"))
+        self.assertEqual(core_resolve_any(FAV_B, ctx), (FAV_B, "ok", []))                  # інші імена не зачеплено
+        os.remove(self.links)
+        self.assertEqual(core_resolve_fs("Anna Blinkowa", ctx), ("Anna Blinkowa", "none"))  # файл прибрали — як раніше
+
+    def test_other_or_unknown_base_name_changes_nothing(self):
+        ctx = self.ctx()
+        name_links.append_link("Anna Blinkowa", FAV_A, name_links.OTHER)
+        name_links.append_link("Hind Hedar", "Nobody In Base", name_links.SAME)            # імені бази немає в ctx
+        self.assertEqual(core_resolve_any("Anna Blinkowa", ctx), ("Anna Blinkowa", "none", []))
+        self.assertEqual(core_resolve_fs("Hind Hedar", ctx), ("Hind Hedar", "none"))
+
+    def test_translit_hint(self):
+        ctx = self.ctx()
+        n_a = ctx["elo"].n[FAV_A]
+        self.assertGreater(n_a, 0)
+        self.assertEqual(core_match_mod.translit_hint("Anna Blinkowa", ctx), [(FAV_A, "A", n_a)])
+        self.assertEqual(ctx["_translit_sig"][0], id(ctx["_w_counts"]))                     # кеш індексу живе в ctx
+        self.assertEqual(core_match_mod.translit_hint(FAV_A, ctx), [])                    # уже в базі
+        self.assertEqual(core_match_mod.translit_hint("Blinkowa A.", ctx), [])           # скорочене — без кандидатів
+        name_links.append_link("Anna Blinkowa", FAV_A, name_links.OTHER)
+        self.assertEqual(core_match_mod.translit_hint("Anna Blinkowa", ctx), [])
+        name_links.append_link("Anna Blinkowa", FAV_A, name_links.SAME)                 # пізніше рішення важить більше
+        self.assertEqual(core_match_mod.translit_hint("Anna Blinkowa", ctx), [])
+        self.assertEqual(core_resolve_any("Anna Blinkowa", ctx), (FAV_A, "ok", []))
 
 
 class DbGaps(unittest.TestCase):
