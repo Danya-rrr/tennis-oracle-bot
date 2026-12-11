@@ -310,6 +310,20 @@ def _abbrev_fits(wx: set, ix: list, wf: set) -> bool:
     return any(all(w[0] == c for w, c in zip(ws, ix)) for ws in itertools.permutations(rest, len(ix)))
 
 
+def abbrev_fits_name(short: str, full: str) -> bool:
+    """Скорочений запис short підходить до повного full за правилом _rename_abbrev (крапка, слово від 3 літер, не
+    «Lee J. E.», _abbrev_fits) — без статистики (_NameStats.safe) і без пошуку інших тезок. Для research-itf: чи
+    зіллє build 'Roussou F.' з 'Fani Roussou', коли повне ім'я з'явиться в базі з більшою кількістю матчів."""
+    parts = _name_parts(short)
+    wx, ix = {t for t in parts if len(t) > 1}, [t for t in parts if len(t) == 1]
+    if "." not in short or not ix or not any(len(t) > 2 and t not in _PARTICLES for t in wx):
+        return False
+    if len(ix) > 1 and all(len(t) <= 3 for t in wx):
+        return False
+    wf, ini = _toks(full)
+    return not ini and bool(wf) and _abbrev_fits(wx, ix, wf)
+
+
 def _rename_abbrev(st: _NameStats) -> dict:
     """Рішення власника 09.12.2026: скорочений запис з імпорту ('Bassols M.' 25) -> єдина повна тезка ('Marina Bassols
     Ribera' 566), якщо _NameStats.safe (у повної більше матчів). Кілька повних тезок — не чіпаємо; серед слів

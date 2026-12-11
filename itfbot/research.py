@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from . import core_cmds
 from . import junior as _junior
+from . import name_links as _nl
 from . import research_names as _nm
 from .config import CORE_MIN_SCORE, CORE_MIN_SHARE, DEFAULT_TAX, FAV_MIN_N, FILL_STALE_DAYS, HERE, JUNIOR_DIR, ROUND_ORDER
 from .core.match import _core_ctx_or_exit, _core_index, _db_gaps, _is_sel, core_ctx, core_resolve_any
@@ -42,7 +43,10 @@ NEW_SIDES = {"": (), "winner": ("winner",), "loser": ("loser",), "both": ("winne
 FRESH_DAYS = 21                    # не тягнути вдруге платно: підтягнута за стільки днів (як apify._fill_pick)
 WHY_CANDIDATE, WHY_MEDIAN, WHY_AMB = "кандидат", "оцінка вища за медіану дня", "неоднозначне ім'я"
 WHY_SHARE = "частка геймів сильної не нижча за поріг"          # auto --prepare
-SEVERITY = {"amb": 5, "none": 4, "few": 3, "stale": 2, "hole": 1}  # що вищий, то серйозніший пробіл
+# що вищий, то серйозніший пробіл. name? (11.12.2026): імені розкладу немає в базі, але є кандидат іншого написання
+# (name_links.hints) — власник вирішує name-link до прогнозу; платно не добирається, як amb
+SEVERITY = {"amb": 6, "name?": 5, "none": 4, "few": 3, "stale": 2, "hole": 1}
+UNPAID = {"hole", "name?"}        # пробіли, які платний добір не закриває
 ROLE_STRONG, ROLE_WEAK = "сильная", "слабая"                   # колонка role у research.csv (як у Telegram)
 # Пробіл hole (рішення власника 10.12.2026): між сусідніми матчами гравчині (або останнім і днем матчу) понад HOLE_DAYS
 # днів, і цей проміжок зачіпає місяці, де неповна сама база. 45 днів — понад місяць без матчу: звичайна пауза ITF
@@ -67,6 +71,7 @@ class Player:
     junior_hint: bool = False                    # --prepare: можливо, недавно з юніорів (junior.recent_pro)
     junior_n: int = 0                            # --prepare: скільки її юніорських матчів уже внесено (junior.load)
     hole: str = ""                               # пробіл hole: місяці без її матчів, «06.2026–10.2026»
+    alts: tuple[tuple[str, str, int], ...] = ()  # пробіл name?: (ім'я бази, 'A'|'B', матчів) — name_links.hints
 
     @property
     def severity(self) -> int:
@@ -186,6 +191,9 @@ def _player(ctx: dict, name: str, base: str, status: str, prof: dict, weak: bool
             txt = ", ".join(f"{k} (матчів: {n})" for k, n in found)
             return Player(name, base, weak, 0, 0, ("amb",), f"ім'я неоднозначне, тезки в базі: {txt}", found)
     n, last = prof["n"], prof["last"] if prof["n"] else 0
+    alts = _name_hints(ctx, name) if status == "none" and n == 0 else []
+    if alts:
+        return Player(name, base, weak, 0, 0, ("name?",), _nl.hint_text(name, alts), alts=tuple(alts))
     gaps, why, hole = [], [], ""
     if n == 0:
         gaps.append("none")
@@ -202,6 +210,15 @@ def _player(ctx: dict, name: str, base: str, status: str, prof: dict, weak: bool
             gaps.append("hole")
             why.append(f"у базі немає її матчів за {hole} (база за ці місяці неповна) — внеси сторінку ITF")
     return Player(name, base, weak, n, last, tuple(gaps), "; ".join(why), hole=hole)
+
+
+def _name_hints(ctx: dict, name: str) -> list[tuple[str, str, int]]:
+    """Кандидати іншого написання імені розкладу серед жіночих імен бази (name_links.hints), без пар, про які власник
+    уже вирішив. Індекс і рішення живуть у ctx (один раз на запуск)."""
+    if "_women_n" not in ctx:
+        ctx["_women_n"] = {k: ctx["elo"].n.get(k, 0) for k in ctx["low"].values()}
+        ctx["_name_links"] = _nl.load_links()
+    return _nl.hints(name, ctx["_women_n"], ctx, ctx["_name_links"])
 
 
 # ---------- місяці, де неповна сама база ----------
@@ -406,7 +423,7 @@ def _match_line(rp: ResearchPair) -> str:
 
 def _player_line(p: Player) -> str:
     head = f"{'слабка' if p.weak else 'сильна'} {p.name}"
-    if "amb" in p.gaps:
+    if "amb" in p.gaps or "name?" in p.gaps:
         return f"{head}: {p.why}"
     if p.n:
         head += (f"{' -> ' + p.base if p.base != p.name else ''}: матчів {p.n}, останній "
@@ -451,9 +468,19 @@ def entry_lines(res: Research) -> list[str]:
 
 def _why_ru(p: Player, day: int) -> str:
     """Пробелы игрока по-русски (Telegram); day — день матча."""
-    txt = {"amb": "тезки в базе", "none": "нет в базе", "few": f"{p.n} м. в базе (< {FAV_MIN_N})",
+    txt = {"amb": "тезки в базе", "name?": _alts_ru(p), "none": "нет в базе", "few": f"{p.n} м. в базе (< {FAV_MIN_N})",
            "stale": f"посл. матч за {day - p.last} дн. до матча", "hole": f"нет её матчей за {p.hole} (база неполная)"}
     return "; ".join(txt[g] for g in p.gaps)
+
+
+def _alts_ru(p: Player) -> str:
+    """Пробел name? по-русски: кандидат и команда для решения до прогноза."""
+    if not p.alts:
+        return ""
+    first = p.alts[0][0]
+    alts = ", ".join(f"{n} ({k} м.)" for n, _t, k in p.alts[:3])
+    return (f"нет в базе, похоже на {alts} — та же? {_me()} name-link \"{p.name}\" \"{first}\" "
+            "(другая — с --other)")
 
 
 def _tg_entries(res: Research) -> list[str]:
@@ -477,7 +504,7 @@ def _tg_entries(res: Research) -> list[str]:
 def paid_gaps_left(res: Research) -> int:
     """Скільки гравчинь із пробілом, який закриває платний добір (усе, крім hole: його закриває сторінка ITF).
     Для рядка Telegram після auto --research: інакше він ішов би майже щодня через провал бази 06–10.2026."""
-    return len({p.name for rp in res.pairs for p in rp.players if set(p.gaps) - {"hole"}})
+    return len({p.name for rp in res.pairs for p in rp.players if set(p.gaps) - UNPAID})
 
 
 def _ddmm(day: int, today: int) -> str:
@@ -489,6 +516,8 @@ def _tg_player(p: Player, today: int) -> str:
     """Рядок гравчині для Telegram (по-русски)."""
     if "amb" in p.gaps:
         return f"{p.name} — тезки в базе: " + ", ".join(f"{k} ({n})" for k, n in p.namesakes[:3])
+    if "name?" in p.gaps:
+        return f"{p.name} — нет в базе, похоже на " + ", ".join(f"{n} ({k} м.)" for n, _t, k in p.alts[:3])
     if not p.n:
         txt = f"{p.name} — нет в базе"
     else:
@@ -514,8 +543,8 @@ def prepare_text(res: Research, today: int) -> str:
         out.append(f"{when} {str(ev['meta'].get('t') or '')[:30]}{' · квал' if ev['qual'] else ''}")
         out += ["  " + _tg_player(p, today) for p in rp.players]
     out += _tg_entries(res)
-    out += ["", f"Скопируй страницы игроков с сайта ITF в файл и запусти: {_me()} research-itf файл.txt "
-                "(проверка: --dry).",
+    out += ["", f"Скопируй страницы игроков с сайта ITF в файлы (по файлу на игрока, в одну папку) и запусти: "
+                f"{_me()} research-itf папка (проверка: --dry).",
             f"Впиши матчи в {os.path.basename(ADD_TEMPLATE)} (WTA — с колонкой level), юниорские — в "
             f"{os.path.basename(ADD_JUNIOR_TEMPLATE)}.",
             f"Потом: {_me()} forecast --oddspapi --telegram"]
@@ -533,7 +562,8 @@ def fill_list(res: Research, budget_usd: float, fresh_days: int = FRESH_DAYS) ->
     """Імена (як у розкладі) для apify.sol_fill у межах бюджету і кошторис, $. Порядок: пари з res.pairs, у парі спершу
     серйозніший пробіл. Без пробілів не беремо. Пари з неоднозначним ім'ям платно не добираємо: за скороченим ім'ям
     можна оплатити матчі не тієї тезки, а пара без уточнення лишиться виключеною. Пробіл hole сам по собі платно не
-    добирається: витрати лишаються такими, як до нього (його закривають сторінкою ITF, research-itf)."""
+    добирається: витрати лишаються такими, як до нього (його закривають сторінкою ITF, research-itf). Пробіл name?
+    теж: спершу власник вирішує, чи це інше написання гравчині бази (name-link), інакше оплатили б її матчі вдруге."""
     recent = _recent(fresh_days)
     price = apify.SOL_PER_PLAYER * apify.SOL_PRICE
     out, seen, est = [], set(), 0.0
@@ -541,7 +571,7 @@ def fill_list(res: Research, budget_usd: float, fresh_days: int = FRESH_DAYS) ->
         if rp.ambiguous:
             continue
         for p in sorted(rp.players, key=lambda s: (-s.severity, not s.weak)):     # --prepare кладе сильну першою
-            if not set(p.gaps) - {"hole"} or {p.name, p.base} & (recent | seen):
+            if not set(p.gaps) - UNPAID or {p.name, p.base} & (recent | seen):
                 continue
             if est + price > budget_usd + 1e-9:
                 return out, est
@@ -634,7 +664,8 @@ def research_cmd(a: argparse.Namespace) -> None:
     except OSError as e:
         sys.exit(f"Не вдалося записати {os.path.basename(RESEARCH_FILE)} (відкритий в Excel?): {e}")
     print(f"\nРучний лист: {RESEARCH_FILE} (гравчинь: {n}; колонка priority — кого вносити першою)")
-    print(f"Сторінки гравчинь із сайту ITF скопіюй у файл і запусти: {_me()} research-itf файл.txt (перевірка: --dry)")
+    print(f"Сторінки гравчинь із сайту ITF скопіюй у файли (можна в одну папку) і запусти: {_me()} research-itf "
+          "файл.txt або папка (перевірка: --dry)")
     print(f"Знайдені матчі впиши в {ADD_TEMPLATE}{' (створено шаблон)' if created else ''} і запусти: "
           f"{_me()} research-add {os.path.basename(ADD_TEMPLATE)}")
     print(f"Юніорські матчі — в {ADD_JUNIOR_TEMPLATE}{' (створено шаблон)' if created_jr else ''}: "
@@ -739,8 +770,12 @@ def _norm_level(text: str, tournament: str) -> str:
 
 def _resolve_junior(name: str, base: _nm.Names) -> tuple[str, bool]:
     """Ім'я з юніорського файлу -> (ім'я, чи є в базі). Однозначно знайдена в базі — написання бази; немає в базі або
-    лише схожий запис — як уписано (юніорська суперниця). Тезки, одне слово, пара — ValueError, як у _nm.resolve."""
+    лише схожий запис — як уписано (юніорська суперниця). Тезки, одне слово, пара — ValueError, як у _nm.resolve.
+    Рішення власника same (name_links.csv) — ім'я бази."""
     _nm._shape(name)
+    linked = _nm.linked(name, base)
+    if linked:
+        return linked, True
     sur, ini = _nm.parse(name)
     if not sur:
         raise ValueError(f"«{name}»: немає прізвища")
@@ -964,14 +999,59 @@ def _pair_days(matches: list[dict]) -> dict[frozenset, list[int]]:
     return out
 
 
-def _seen_in_base(r: _Row, in_base: dict[frozenset, list[int]]) -> bool:
+def _seen_in_base(r: _Row, in_base: dict[frozenset, list[int]], base: _nm.Names | None = None) -> bool:
     """Та сама пара в базі в межах ±10 днів (як дублі імпорту). Дата бази Sackmann — понеділок турніру, тож для
-    дати рядка береться вікно −16…+10 днів."""
+    дати рядка береться вікно −16…+10 днів. base — ще й під іншим записом тієї самої гравчині (_aliases)."""
+    return _base_twin(r, in_base, base, exact=True) is not None
+
+
+def _base_twin(r: _Row, in_base: dict[frozenset, list[int]], base: _nm.Names | None = None,
+               exact: bool = False) -> frozenset | None:
+    """Пара бази (згорнута), під якою цей матч уже є, у вікні −16…+10 днів від дати рядка, або None. base=None — лише
+    та сама пара; інакше й записи _aliases обох сторін. exact=False — сама пара не рахується (її відсіває імпорт)."""
     if len(r.names) < 2 or "date" not in r.item:
-        return False
+        return None
     day = datetime.date.fromisoformat(r.item["date"]).toordinal()
-    pair = frozenset((_nm.fold(r.names["winner"]), _nm.fold(r.names["loser"])))
-    return any(-16 <= d - day <= 10 for d in in_base.get(pair, ()))
+    own = frozenset((_nm.fold(r.names["winner"]), _nm.fold(r.names["loser"])))
+    if base is None:
+        pairs = [own]
+    else:
+        pairs = [frozenset((w, l)) for w in _aliases(r.names["winner"], base)
+                 for l in _aliases(r.names["loser"], base) if w != l]
+    return next((p for p in pairs if (exact or p != own) and any(-16 <= d - day <= 10 for d in in_base.get(p, ()))),
+                None)
+
+
+def _aliases(name: str, base: _nm.Names) -> set[str]:
+    """Записи бази (згорнуті), під якими може стояти ця гравчиня: саме ім'я; «Прізвище І.», що є скороченням повного
+    name (research_names.short_of, як у research-itf) і не підходить жодному іншому повному імені бази
+    (research_names._for_short); імена, пов'язані з нею рішенням власника same (name_links.csv)."""
+    out = {_nm.fold(name)}
+    words, own = _nm.parse(name, dotted_lead=True)
+    if not own:
+        for other in _nm._sharing(base, words[1:]):           # скорочення — від прізвища, не від імені
+            sur, ini = base.parsed[other]
+            if ini and _nm.short_of(other, name) and not _nm._for_short(base, sur, ini)[0] - {other, name}:
+                out.add(_nm.fold(other))
+    links = _nm.links_of(base)
+    for _i, a, b, dec in links.pairs.values():
+        if dec == _nl.SAME and _nm.fold(name) in (_nm.fold(a), _nm.fold(b)):
+            out |= {_nm.fold(a), _nm.fold(b)}
+    return out
+
+
+def _skip_aliased(checked: list[_Row], base: _nm.Names, in_base: dict[frozenset, list[int]]) -> None:
+    """Рядок, чий матч уже є в базі під іншим записом гравчині (скорочений «Roussou F.» з імпорту чи ім'я, пов'язане
+    рішенням same), пропускається: інакше рядок з понеділком тижня (research-itf) і той самий матч з імпорту (день
+    матчу) дали б подвійний матч, а build потім злив би записи. Та сама пара — як раніше, відсіває імпорт (±10 днів)."""
+    spelled = {_nm.fold(n): n for n in base.count}
+    for r in checked:
+        if r.skip:
+            continue
+        twin = _base_twin(r, in_base, base)
+        if twin is not None:
+            pair = " — ".join(sorted(spelled.get(x, x) for x in twin))
+            r.skip = f"матч уже є в базі під іншим записом гравчині ({pair})"
 
 
 def _check_file(rows: list[tuple[int, dict]], walkovers: list[tuple], junior: bool = False,
@@ -998,7 +1078,12 @@ def _check_file(rows: list[tuple[int, dict]], walkovers: list[tuple], junior: bo
         checked.append(r)
     if errors:
         return checked, errors
-    return checked, _finish_junior(checked, spelled or {}) if junior else _finish_names(checked)
+    if junior:
+        return checked, _finish_junior(checked, spelled or {})
+    errors = _finish_names(checked)
+    if not errors:
+        _skip_aliased(checked, base, _pair_days(matches) if in_base is None else in_base)
+    return checked, errors
 
 
 # ---------- юніорські матчі (research-add --junior) ----------
