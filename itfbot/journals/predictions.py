@@ -20,6 +20,7 @@ from ..config import CORE_LINES, DEFAULT_TAX, FULL_SHIFT_ID, HERE, MODEL_FILE
 from ..core.match import _is_sel
 from ..core.state import _date_shift
 from ..data import load_matches
+from ..model import merged_names
 from . import resmatch as _resmatch
 from ..util import _toks, atomic_write, journal_lock, journal_locked, same_player   # noqa: F401 (_toks, same_player — для старих викликів P.*)
 
@@ -234,6 +235,22 @@ def record(evs, now=None):
     return new, upd
 
 
+def _token_index(matches: list[dict], since: int) -> dict[str, list[dict]]:
+    """Слово фамилии -> женские матчи от since: в базе и в журнале имя может быть написано по-разному. Матч слитой
+    гравчини (build: merge_copies, в т.ч. решение владельца name-link 'Kokotuha D.' -> 'Dominika Kokotukha') лежит и
+    под слитым именем: журнал пишет имя, как его нашло сопоставление, а сырая база остаётся сырой. Карта — из
+    model.json (core.merged): по ней же писались журналы; новая склейка действует после build (auto делает его сам)."""
+    ren = merged_names()
+    res: dict[str, list[dict]] = defaultdict(list)
+    for m in matches:
+        if m["tour"] == "W" and m["date"] >= since:
+            w, l_ = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
+            for mm in (m,) if (w, l_) == (m["w"], m["l"]) else (m, dict(m, w=w, l=l_)):
+                for t in _toks(mm["w"])[0] | _toks(mm["l"])[0]:
+                    res[t].append(mm)
+    return res
+
+
 @journal_locked("PRED_LOG")
 def fill_results(rows=None, today=None):
     """Дописывает факт из базы для матчей, которые уже должны были пройти. -> (строки, сколько дописано, сколько ещё ждут)."""
@@ -246,11 +263,7 @@ def fill_results(rows=None, today=None):
             _save(rows)
         return rows, 0, 0
     dmin = int(min(r["match_day"] for r in need).replace("-", ""))
-    res = defaultdict(list)                  # слово фамилии -> матчи: в базе и в журнале имя может быть написано по-разному
-    for m in load_matches():
-        if m["tour"] == "W" and m["date"] >= _date_shift(dmin, -4 * _resmatch.WINDOW_DAYS):   # і для рядків settled_near
-            for t in _toks(m["w"])[0] | _toks(m["l"])[0]:
-                res[t].append(m)
+    res = _token_index(load_matches(), _date_shift(dmin, -4 * _resmatch.WINDOW_DAYS))   # і для рядків settled_near
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     # Сопоставление — общее с pos-result --auto и core-review (resmatch.assign): ближайший по дате матч в пределах 3 дней,
     # матч базы достаётся одной строке: перенесённый матч (строка D и строка D+1 той же пары) иначе получил бы один результат

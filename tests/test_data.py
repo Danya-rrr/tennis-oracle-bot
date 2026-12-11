@@ -1,5 +1,5 @@
 """data.py: розбір рахунку (сума геймів, тайбрейки, матч-тайбрейк) і читання бази Sackmann."""
-import contextlib, csv, io, os, random, unittest
+import contextlib, csv, io, json, os, random, unittest
 from unittest import mock
 
 from helpers import TmpCase, run_cli
@@ -557,6 +557,20 @@ class NameLinksMerge(TmpCase):
         self.assertEqual(merged["w"], "Dominika Kokotukha")
         self.assertEqual(len(load_training()), 7)
 
+    def test_abbreviated_spelling_with_several_full_matches_is_not_merged(self):
+        """'Ivanova M.' same 'Maria Ivanova', а в базі є й 'Margarita Ivanova': у скороченому записі можуть бути матчі
+        обох — build не склеює, причина в звіті (розклад рішення все одно знаходить, core_resolve_fs)."""
+        self.write("wta_s.csv", _big("Maria Ivanova", 1) + _big("Margarita Ivanova", 2)
+                   + [_row(tourney_date="20261110", winner_name="Ivanova M.", loser_name="Z1 Z")])
+        self.links(("Ivanova M.", "Maria Ivanova", "same"))
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["linked"], [])
+        (x, y, why), = st["linked_skipped"]
+        self.assertEqual((x, y), ("Ivanova M.", "Maria Ivanova"))
+        self.assertIn("Margarita Ivanova", why)
+        self.assertIn("Ivanova M.", {m["w"] for m in ms})
+
     def test_full_names_guards_and_report(self):
         """Обидва повні записи бази: склеюються в бік рішення (кількість матчів не важить), матч в один день — лише в
         перелік. Не склеюються: грали між собою; пізніше рішення other; X немає в базі."""
@@ -618,6 +632,18 @@ class NameLinksMerge(TmpCase):
         self.assertEqual(st["abbrev"], [("Bassols M.", "Marina Bassols Ribera")])
         self.assertEqual(st["linked"], [("Basols M.", "Marina Bassols Ribera")])
         self.assertEqual(sum(m["w"] == "Marina Bassols Ribera" for m in ms), 8)
+
+    def test_build_reports_links_and_stores_them_in_core_merged(self):
+        """build друкує склеєні пари й відмови (написання не з бази — лише числом) і кладе склеєні в core.merged: за ним
+        core_resolve_fs знаходить написання з розкладу, а журнали — результати."""
+        self.write("wta_s.csv", _big("Nadiia Kolb", 1) + [_row(tourney_date="20260601", winner_name="Nadiya Kolb")])
+        self.links(("Nadiya Kolb", "Nadiia Kolb", "same"), ("Kolb N.", "Nadiia Kolb", "same"))
+        code, out, err = run_cli("build")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Рішення власника (name-link): склеєно 1: Nadiya Kolb -> Nadiia Kolb", out)
+        self.assertIn("name-link: 1 рішень про написання, яких у базі немає", out)
+        with open(self.path("model.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["core"]["merged"].get("Nadiya Kolb"), "Nadiia Kolb")
 
     def test_damaged_links_file_does_not_break_build(self):
         """name_links.csv у cp1250 (Excel): попередження один раз, без склеєнь за рішеннями; build і load_training

@@ -44,6 +44,7 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
         print(f"База: копій матчів з імпорту відкинуто {cp['fs_copies']}; імена з іншим порядком слів об'єднано "
               f"{len(cp['renamed'])}{pairs(cp['renamed'])}; скорочені записи з повною тезкою {len(cp['abbrev'])}"
               f"{pairs(cp['abbrev'])}")
+    _print_links(cp)
     if not matches:
         sys.exit("Немає даних. Спочатку: python3 itf_bot.py download")
     gs = defaultdict(lambda: [0, 0.0])
@@ -87,7 +88,7 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
         print("Модель домінування навчена на", dc.n, "матчах: " + ", ".join(f"{DOM_NAMES[i]}={wd[i]:+.3f}" for i in range(dc.K)))
     core = core_finish(cc)
     if core:
-        core["merged"] = dict(cp["renamed"] + cp["abbrev"])   # розклад пише «Mediorreal A. V.»: core_resolve_fs шукає тут
+        core["merged"] = dict(cp["renamed"] + cp["abbrev"] + cp["linked"])   # розклад пише «Mediorreal A. V.»
         s_ = core["state"]
         print(f"Core Engine: навчено на {core['n']} жіночих матчах{' рівня ITF' if core['itf_only'] else ''} | профілів {len(s_['prof'])}, "
               f"активних гравчинь {s_['n_active']} | база до {_dstr(s_['day']) if s_['day'] else '— (жіночих матчів немає)'}"
@@ -145,6 +146,22 @@ def read_model(model_path):
     with open(model_path) as f:
         d = json.load(f)
     return Elo.load(d["elo"]), Totals.load(d["totals"]), d.get("pt", {}), d
+
+
+def _print_links(cp: dict) -> None:
+    """Звіт build про рішення власника name-link: склеєні пари, відмови з причиною (написання, яких у базі немає, —
+    лише числом: name-link зазвичай пише ім'я з розкладу) і пари з матчами в один день."""
+    links, skipped, day = cp.get("linked") or [], cp.get("linked_skipped") or [], cp.get("linked_same_day") or []
+    if links:
+        print(f"Рішення власника (name-link): склеєно {len(links)}: " + ", ".join(f"{a} -> {b}" for a, b in links[:12])
+              + (" …" if len(links) > 12 else ""))
+    absent = [s for s in skipped if "немає в жіночій частині бази" in s[2]]
+    for x, y, why in (s for s in skipped if s not in absent):
+        print(f"⚠ name-link не склеєно «{x}» -> «{y}»: {why}")
+    if absent:
+        print(f"name-link: {len(absent)} рішень про написання, яких у базі немає (діють для розкладу)")
+    for x, y, days in day:
+        print(f"⚠ name-link «{x}» / «{y}»: матчі в один день ({len(days)}: {', '.join(map(str, days[:3]))}) — перевір")
 
 
 def merged_names() -> dict[str, str]:

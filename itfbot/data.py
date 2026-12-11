@@ -1,9 +1,10 @@
 """База Sackmann: завантаження, розбір рахунку, читання матчів."""
 import csv, datetime, glob, itertools, os, re, urllib.request, urllib.error, urllib.parse
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 
-from . import config as _config, name_links
+from . import name_links
 from .config import DATA_DIR, ROUND_ORDER, SOURCES, SURFACES
 from .util import (_PARTICLES, _days, _name_parts, _toks, atomic_new_csv, atomic_write, fold_words, name_rotations,
                    redact, same_player)
@@ -360,15 +361,36 @@ _LINKS_WARNED: set[str] = set()
 
 def _links_or_none() -> name_links.Links | None:
     """Рішення власника з name_links.csv; зіпсований файл -> попередження (одне на процес) і None: build не падає."""
-    try:
-        return name_links.load_links()
-    except (OSError, UnicodeDecodeError, csv.Error, ValueError) as e:
-        msg = (f"⚠ {os.path.basename(_config.NAME_LINKS_FILE)} не прочитано ({type(e).__name__}: {redact(e)}): "
-               "рішення власника про написання імен не застосовано")
-        if msg not in _LINKS_WARNED:
-            _LINKS_WARNED.add(msg)
-            print(msg)
-        return None
+    lk = name_links.load_links_safe()
+    if not lk.error:
+        return lk
+    msg = f"⚠ {redact(lk.error)}"
+    if msg not in _LINKS_WARNED:
+        _LINKS_WARNED.add(msg)
+        print(msg)
+    return None
+
+
+def _abbrev_others(x: str, tgt: str, names: Iterable[str]) -> list[str]:
+    """Повні імена бази, крім tgt, яким підходить скорочене x ('Ivanova M.': прізвище + ініціал): тоді скорочений запис
+    може бути сумішшю різних людей, і рішення власника для нього build не застосовує. Повне x -> []."""
+    w = fold_words(x)
+    sur, ini = [t for t in w if len(t) > 1], [t for t in w if len(t) == 1]
+    if not ini or not sur:
+        return []
+    out = []
+    for n in names:
+        if n == tgt or n == x:
+            continue
+        nw = fold_words(n)
+        if any(len(t) == 1 for t in nw) or not all(t in nw for t in sur):
+            continue
+        rest = list(nw)
+        for t in sur:
+            rest.remove(t)
+        if all(any(r[:1] == c for r in rest) for c in ini):
+            out.append(n)
+    return out
 
 
 def _link_key(name: str) -> str:
@@ -398,10 +420,20 @@ def _link_chains(links: name_links.Links) -> tuple[dict[str, tuple[str, str, str
     return out, skipped
 
 
+def _abbrev_why(srcs: list[str], tgt: str, names: Iterable[str]) -> str:
+    """Причина не склеювати скорочений запис: йому підходять і інші повні імена бази ('' — можна)."""
+    for x in srcs:
+        others = _abbrev_others(x, tgt, names)
+        if others:
+            return f"скороченому «{x}» підходять і інші: {', '.join(sorted(others)[:3])}"
+    return ""
+
+
 def _rename_linked(st: _NameStats, links: name_links.Links) -> tuple[dict, list, list]:
     """Рішення власника 11.12.2026 (name-link): кожне написання X у жіночій частині бази (за ключем _link_key) -> Y.
     Без перевірок _NameStats.safe (тотожність підтвердив власник), але не склеюються: X чи Y немає в базі; X і Y
-    грали між собою; кінцеву пару ланцюга власник назвав різними (other); кілька X на одну Y, що грали між собою.
+    грали між собою; кінцеву пару ланцюга власник назвав різними (other); кілька X на одну Y, що грали між собою;
+    скорочений X ('Ivanova M.'), якому підходить ще хтось із повних імен бази (там можуть бути матчі різних людей).
     Матчі в один день не заборона (квал. і основна сітка одного тижня Sackmann) — лише в перелік.
     -> ({X: Y}, [(X, Y, причина)], [(X, Y, спільні дати)])."""
     by_key = defaultdict(list)
@@ -415,7 +447,8 @@ def _rename_linked(st: _NameStats, links: name_links.Links) -> tuple[dict, list,
         why = (f"«{name}» немає в жіночій частині бази" if not srcs
                else f"«{spell}» немає в жіночій частині бази" if tgt is None
                else "власник назвав їх різними (other)" if name_links.decided(name, spell, links) == name_links.OTHER
-               else "грали між собою" if any(frozenset((x, tgt)) in st.met for x in srcs) else "")
+               else "грали між собою" if any(frozenset((x, tgt)) in st.met for x in srcs)
+               else _abbrev_why(srcs, tgt, st.n))
         if why:
             skipped.append((name, spell, why))
             continue
@@ -550,7 +583,7 @@ def merge_copies(matches: list[dict], wo: list | None = None, links: name_links.
 
 def merge_map(matches: list[dict]) -> dict[str, str]:
     """{старе ім'я: нове} злиття merge_copies на копіях жіночих рядків (matches не змінюються) — те саме, що build
-    пише в model.json core.merged, якщо база відтоді не змінилась."""
+    пише в model.json core.merged, якщо база й name_links.csv відтоді не змінились."""
     st = merge_copies([dict(m) for m in matches if m["tour"] == "W"])
     return dict(st["renamed"] + st["abbrev"] + st["linked"])
 

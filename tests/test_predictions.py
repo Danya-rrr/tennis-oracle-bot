@@ -432,6 +432,21 @@ class NamesAndMarketTests(helpers.TmpCase):
         r, = P.read()
         self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("14", "1", "6-2 6-4"))
 
+    def test_fill_results_finds_result_under_owner_linked_spelling(self):
+        """name-link 'Kokotuha D.' -> 'Dominika Kokotukha' (11.12.2026): журнал пише ім'я бази, результат приходить під
+        написанням розкладу — спільних слів немає, знаходить карта злиття з model.json (core.merged)."""
+        from unittest import mock
+        P.record([fake_ev(YDAY, 0.75, None, n1="Dominika Kokotukha", n2="Yu Li")])
+        base = [{"tour": "W", "date": int(YDAY.strftime("%Y%m%d")), "w": "Li Y.", "l": "Kokotuha D.", "total": 14,
+                 "ret": False, "sets": [(6, 2), (6, 4)], "gw": 12, "gl": 6}]
+        with mock.patch.object(P, "load_matches", lambda: base):
+            with mock.patch.object(P, "merged_names", lambda: {}):
+                self.assertEqual(P.fill_results()[1:], (0, 1))                    # без карти — чекає
+            with mock.patch.object(P, "merged_names", lambda: {"Kokotuha D.": "Dominika Kokotukha"}):
+                self.assertEqual(P.fill_results()[1:], (1, 0))
+        r, = P.read()
+        self.assertEqual((r["total_games"], r["fav_won"]), ("14", "1"))
+
     def test_duplicate_names_merge_into_one_row_and_result_is_found(self):
         from unittest import mock
         P.record([fake_ev(YDAY, 0.75, None, n1="Elina Nepliy", n2="Felitsata Dorofeeva-Rybas")], now=datetime.datetime(2026, 1, 1, 0, 12))
