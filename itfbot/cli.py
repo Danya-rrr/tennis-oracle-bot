@@ -31,6 +31,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   research-add  - додати в базу матчі, внесені вручну (CSV); після цього потрібен build
   research-itf  - текст сторінки гравчині з сайту ITF (скопійований вручну) -> рядки research_add.csv, без мережі
   find / alias  - знайти гравчиню за частиною імені / прив'язати написання з букмекера до імені в базі
+  name-link     - рішення власника: «X — та сама гравчиня, що Y у базі» (або --other — інша); name_links.csv
   data-quality  - покриття бази за місяцями й оцінка історії гравчинь
 
 ПЕРЕВІРКИ:
@@ -71,6 +72,7 @@ from .journals.core_log import core_review_cmd
 from .journals.positions import pos_cmd, pos_result_cmd, pos_review_cmd
 from .journals.predictions import pred_review_cmd
 from .model import build
+from .name_links import name_link_cmd
 from .players import alias_cmd
 from .preflight import preflight_cmd
 from .research import FRESH_DAYS, research_add_cmd, research_cmd
@@ -325,6 +327,11 @@ def _add_data(sub):
     p.add_argument("query")
     p = _command(sub, "alias", alias_cmd, help="прив'язати написання з букмекера до імені в базі")
     p.add_argument("alias"); p.add_argument("name")
+    p = _command(sub, "name-link", name_link_cmd,
+                 help="рішення власника: та сама гравчиня, що в базі (або --other — інша) -> name_links.csv")
+    p.add_argument("name", help="написання з розкладу, контори чи сторінки ITF")
+    p.add_argument("base_name", help="ім'я в базі")
+    p.add_argument("--other", action="store_true", help="це ІНША гравчиня: кандидата більше не пропонувати")
     p = _command(sub, "data-quality", dq_status_cmd, help="покриття бази за місяцями й оцінка історії гравчинь (потрібен dq.json від build)")
     p.add_argument("--player", action="append"); p.add_argument("--date", default="", help="РРРРММДД, за замовч. кінець бази")
 
