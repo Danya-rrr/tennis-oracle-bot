@@ -678,6 +678,7 @@ class JournalWriteFailureTests(CoreBase):
         p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
         return run_cli("core", p, "--min-share", "0.5", "--min-score", "0", *extra)
 
+    @mock.patch("itfbot.integrations.telegram._reliable", lambda e, col: True)   # тут перевіряється доставка
     def test_permission_errors_do_not_stop_run_and_telegram_still_arrives(self):
         from itfbot import core_cmds
         open(self.path(".telegram_token"), "w").write("1:T")
@@ -853,6 +854,7 @@ class AutoWithoutApifyTests(CoreBase):
         self.assertIn("Apify", err)
         self.assertIn("OddsPapi", err)
 
+    @mock.patch("itfbot.integrations.telegram._reliable", lambda e, col: True)   # тут перевіряється доставка
     def test_results_failure_is_skipped_and_reported(self):
         open(self.path(".telegram_token"), "w").write("1:T")
         open(self.path(".telegram_chat"), "w").write("5")
@@ -874,6 +876,7 @@ class AutoWithoutApifyTests(CoreBase):
         self.assertIn("ПРОГНОЗЫ ЗА", tg[0])
         self.assertIn("ITF · прогнозы", tg[1])
 
+    @mock.patch("itfbot.integrations.telegram._reliable", lambda e, col: True)   # тут перевіряється доставка
     def test_evening_run_without_results_does_not_repeat_review(self):
         open(self.path(".telegram_token"), "w").write("1:T")
         open(self.path(".telegram_chat"), "w").write("5")
@@ -961,31 +964,37 @@ class TelegramLayoutTests(helpers.TmpCase):
         with mock.patch.object(T, "_db_gaps", lambda ctx: ""):
             return T._tg_messages({"усього": 40}, evs, 3, 1, {"day": TODAY.toordinal()}, 0.12, TODAY.toordinal())
 
-    def test_all_candidates_go_to_chat_in_start_order_with_rating(self):
-        """Рішення власника 08.12.2026 замінює «у чат лише 🟢» (30.11.2026): усі відібрані, включно з 🔵 і 🔴,
-        колір — надійність даних."""
+    def test_only_reliable_pairs_go_to_chat_in_start_order(self):
+        """Рішення власника 12.12.2026 замінює «усі відібрані» (08.12.2026): неточний прогноз у чат не йде."""
         evs = [tg_ev("13:00", 0.80), tg_ev("11:30", 0.80, fav="Cleo Early", dog="Dana Low"), tg_ev("12:00", 0.80, n_dog=0),
                tg_ev("12:30", 0.80, n_dog=15, age=100), tg_ev("14:00", 0.45),
                tg_ev("12:45", 0.80, n_dog=12, age=170, n_eff=0, st=("heur", "ok"))]
         head, *one = self.msgs(evs)
-        self.assertEqual(len(one), 6)
+        self.assertEqual(len(one), 3)                                             # 🔵, 🟡 і 🔴 відсіяні
         self.assertIn("ITF · прогнозы", head)
-        self.assertIn("В расписании 40 матчей, в прогнозе 6", head)
+        self.assertIn("В расписании 40 матчей, в прогнозе 3", head)
+        self.assertIn("Не отправлены как ненадёжные: 3 (видно в консоли)", head)
         rows = [ln for ln in head.splitlines() if re.match(r"^(🟢|🟡|🔵|🔴) \d+ ", ln)]
-        self.assertEqual([r.split()[2] for r in rows], ["11:30", "12:00", "12:30", "12:45", "13:00", "14:00"])
+        self.assertEqual([r.split()[2] for r in rows], ["11:30", "13:00", "14:00"])
         self.assertEqual(rows[0], "🟢 89 11:30 Early — Low")
-        self.assertEqual(rows[1], "🔵 80 12:00 Strong — Weak")                   # соперницы нет в базе: < 10 матчей
-        self.assertTrue(rows[2].startswith("🟡 "), rows[2])
-        self.assertTrue(rows[3].startswith("🔴 "), rows[3])
         self.assertTrue(one[0].startswith("🟢 89/100 · 11:30 · W35 Town"), one[0])
-        self.assertTrue(one[1].startswith("🔵 80/100 · 12:00"), one[1])
-        self.assertIn("надёжность данных о паре, а не вероятность: 🟢 от 70, 🟡 45–69, 🔴 ниже 45", head)
-        self.assertIn("🔵 — у слабой меньше 10 матчей: свой расчёт рейтинга, на истории такие «меньше» заходили "
-                      "реже прогноза", head)
+        self.assertIn("в чат идут только 🟢 (от 70)", head)
         self.assertIn("отдельные рынки, а не один связный сценарий", head)
         self.assertIn("Ставки делаешь только ты", head)
         self.assertNotIn("Экспресс", head)                                       # экспрессы — только в консоли
         self.assertNotIn("→", "\n".join([head] + one))
+
+    def test_pair_without_choice_or_with_unlikely_two_nil_is_not_sent(self):
+        from itfbot import pick as PK
+        with mock.patch.object(PK, "shown_picks", return_value=[]):
+            msgs = self.msgs([tg_ev("12:00", 0.80)])
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("Надёжных прогнозов по этому расписанию нет", msgs[0])
+        from itfbot.integrations import telegram as T
+        e = tg_ev("12:00", 0.80)
+        for p20, ok in ((0.45, False), (0.50, True)):
+            e["full"] = ({"sets": {"2-0": p20}, "hcp": {}, "pw": 0.9},) * 2
+            self.assertEqual(T._reliable(e, "🟢"), ok, p20)
 
     def test_summary_says_how_many_were_cut_by_from(self):
         from unittest import mock
@@ -996,45 +1005,24 @@ class TelegramLayoutTests(helpers.TmpCase):
         self.assertIn("В расписании 40 матчей, в прогнозе 0 (начало раньше --from: 30, не оценивались)", head)
         self.assertNotIn("--from", self.msgs([tg_ev("13:00", 0.80)])[0])
 
-    def test_more_than_limit_takes_colour_groups_then_rating_then_earlier(self):
-        """При избытке — по группам 🟢, 🟡, 🔵, 🔴 (рішення власника 08.12.2026), внутри по рейтингу, затем по времени."""
+    def test_more_than_limit_takes_rating_then_earlier(self):
+        """При избытку — за рейтингом, потім раніше за часом; показ — за початком."""
         from itfbot.integrations import telegram as T
-        from itfbot import pick as PK
-        evs = [tg_ev("10:00", 0.80, fav="Anna Lowblue", dog="Dog One", n_dog=2, age=150),
+        evs = [tg_ev("10:00", 0.80, fav="Anna Lower", dog="Dog One", age=30),
                tg_ev("16:00", 0.80, fav="Anna Lategreen", dog="Dog Two"),
-               tg_ev("11:00", 0.80, fav="Anna Earlygreen", dog="Dog Three"),
-               tg_ev("09:00", 0.80, fav="Anna Highblue", dog="Dog Four", n_dog=8),
-               tg_ev("08:00", 0.80, fav="Anna Yellowish", dog="Dog Five", n_dog=15, age=100),
-               tg_ev("07:00", 0.80, fav="Anna Reddish", dog="Dog Six", n_dog=12, age=170, n_eff=0, st=("heur", "ok"))]
-        rel = [PK.reliability(e)[:2] for e in evs]
-        self.assertEqual([c for _s, c in rel], ["🔵", "🟢", "🟢", "🔵", "🟡", "🔴"])
-        self.assertGreater(rel[3][0], rel[1][0])                                # 🔵 с числом выше 🟢 всё равно после
-        self.assertGreater(rel[3][0], rel[0][0])
-
-        def favs(n):
-            with mock.patch.object(T, "TG_MAX_MATCHES", n):
-                head, *one = self.msgs(evs)
-            return head, [m.splitlines()[1].split()[0] for m in one]
-        head, got = favs(2)
-        self.assertEqual(got, ["EARLYGREEN", "LATEGREEN"])                                 # в порядке начала
-        self.assertIn("… и ещё 4 ниже по цвету и рейтингу", head)
-        self.assertEqual(favs(3)[1], ["YELLOWISH", "EARLYGREEN", "LATEGREEN"])                  # 🟡 раньше 🔵
-        self.assertEqual(favs(4)[1], ["YELLOWISH", "HIGHBLUE", "EARLYGREEN", "LATEGREEN"])          # из 🔵 — с большим рейтингом
-        self.assertEqual(favs(5)[1], ["YELLOWISH", "HIGHBLUE", "LOWBLUE", "EARLYGREEN",
-                                       "LATEGREEN"])   # 🔴 — последним
+               tg_ev("11:00", 0.80, fav="Anna Earlygreen", dog="Dog Three")]
+        with mock.patch.object(T, "TG_MAX_MATCHES", 2):
+            head, *one = self.msgs(evs)
+        self.assertEqual([m.splitlines()[1].split()[0] for m in one], ["EARLYGREEN", "LATEGREEN"])
+        self.assertIn("… и ещё 1 надёжных ниже по рейтингу", head)
         with mock.patch.object(T, "TG_MAX_MATCHES", 1):
             _h, only = self.msgs(evs)
         self.assertIn("11:00", only.splitlines()[0])                             # равный рейтинг — раньше по времени
 
-    def test_profitability_caveat_is_in_summary_and_no_pick_is_said(self):
+    def test_profitability_caveat_is_in_summary(self):
         head, one = self.msgs([tg_ev("12:00", 0.80)])
         self.assertIn("прибыльность не доказана", head)
         self.assertIn("➡️ ГЛАВНЫЙ ВЫБОР: Сумма геймов <16.5", one.splitlines())
-        from itfbot import pick as PK
-        with mock.patch.object(PK, "shown_picks", return_value=[]):
-            _head, one = self.msgs([tg_ev("12:00", 0.80)])
-        self.assertIn("➡️ Главного выбора нет", one.splitlines())
-        self.assertNotIn("ГЛАВНЫЙ ВЫБОР", one)
 
     def test_token_file_is_read_with_decode_secret(self):
         """Файл из PowerShell (UTF-16 с BOM) и пробелы/кавычки не портят токен."""

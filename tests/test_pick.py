@@ -287,6 +287,14 @@ class MatchMessage(unittest.TestCase):
                          ["➡️ ГЛАВНЫЙ ВЫБОР: Strong −5.5 по геймам", "           Сумма геймов <16.5", ""])
         self.assertEqual(PK.main_pick(e)[0], "U16.5")                # у журнал — один, за старим порядком
 
+    def test_high_total_is_shown_only_without_handicap_and_low_total(self):
+        e = full_ev()                                                # фора є, низьке «меньше» порогу не набирає
+        e["mk"]["d"] = {"T": {16: 1.0}}                              # а високе «меньше 19.5» набирає
+        self.assertEqual([p[0] for p in PK.shown_picks(e)], [PK.handicap_pick(e)[0]])
+        e["full"] = None                                             # форы нема: лишається вибір журналу
+        self.assertEqual([p[0] for p in PK.shown_picks(e)], ["U19.5"])
+        self.assertEqual(PK.main_pick(e)[0], "U19.5")
+
     def test_main_choice_single_line_and_wording(self):
         e = full_ev()
         hcp, under = PK.handicap_pick(e), PK.main_pick(e)

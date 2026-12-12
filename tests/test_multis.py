@@ -134,6 +134,7 @@ class Output(CoreBase):
         with mock.patch.object(T, "_db_gaps", lambda ctx: ""):
             return T._tg_messages({"усього": 40}, evs, 0, 0, {"day": DAY}, TAX, DAY)
 
+    @mock.patch("itfbot.integrations.telegram._reliable", lambda e, col: True)   # тут перевіряється доставка
     def test_telegram_summary_has_no_doubles(self):
         """Рішення власника 08.12.2026: у Telegram немає кефів, тож і експресів; вони лишились у консолі."""
         evs = [ev("Anna Strong", "Bea Weak", hhmm="11:30"), ev("Cleo Top", "Dana Low", hhmm="13:00")]

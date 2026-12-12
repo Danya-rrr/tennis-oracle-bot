@@ -124,11 +124,11 @@ def main_pick(ev: dict) -> tuple[str, str, float] | None:
 
 
 def shown_picks(ev: dict) -> list[tuple[str, str, float]]:
-    """Главный выбор для чата: фора и «меньше» (что из них набрало PICK_P); нет ни того ни другого — победа фаворитки.
-    Выбор журнала (main_pick) всегда среди них."""
-    got = [pk for pk in (handicap_pick(ev), _low_under(ev) or _high_under(ev)) if pk]
-    win = None if got else _win_pick(ev)
-    return got or ([win] if win else [])
+    """Главный выбор для чата: фора и низкое «меньше» (что из них набрало PICK_P); нет ни того ни другого — выбор
+    журнала (высокое «меньше» или победа). Выбор журнала (main_pick) всегда среди показанных."""
+    got = [pk for pk in (handicap_pick(ev), _low_under(ev)) if pk]
+    only = None if got else main_pick(ev)
+    return got or ([only] if only else [])
 
 
 def code_text(code: str) -> str:

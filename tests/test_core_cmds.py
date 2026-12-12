@@ -167,6 +167,7 @@ class CoreScanTests(CoreBase):
         p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
         self.assertNotEqual(run_cli("core", p, "--odds", self.path("nope.csv"))[0], 0)
 
+    @mock.patch("itfbot.integrations.telegram._reliable", lambda e, col: True)   # тут перевіряється доставка
     def test_busy_journals_do_not_stop_the_telegram_report(self):
         """Журнали довго тримає інша команда (LockTimeout): прогнози все одно йдуть у Telegram, попередження в консолі."""
         from unittest import mock
@@ -186,6 +187,7 @@ class CoreScanTests(CoreBase):
         self.assertEqual(len(net.calls), 2)
         self.assertFalse(os.path.exists(P.PRED_LOG))
 
+    @mock.patch("itfbot.integrations.telegram._reliable", lambda e, col: True)   # тут перевіряється доставка
     def test_telegram_flag_sends_summary_and_survives_failure(self):
         p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
         open(self.path(".telegram_token"), "w").write("1:T")

@@ -1,7 +1,7 @@
 """Telegram: ежедневные прогнозы и сообщения о сбоях (весь текст для чата — на русском, по решению владельца 24.11.2026)."""
 import datetime, json, os, sys, time, urllib.request, urllib.error, urllib.parse
 
-from ..config import HERE, JUNIOR_W, REL_BLUE_DOG_N, REL_GREEN, REL_YELLOW
+from ..config import HERE, JUNIOR_W, REL_GREEN
 from .. import calibration as _cal
 from .. import pick as _pick
 from ..core import markets as _mk
@@ -316,13 +316,21 @@ def _start_key(e: dict) -> tuple[float, str]:
     return (e["meta"].get("ts") or float("inf"), _hhmm(e))
 
 
-def _tg_select(top: list[dict]) -> tuple[list[dict], dict]:
-    """Матчи для чата (решение владельца 08.12.2026, заменяет «только 🟢» от 30.11.2026): все отобранные, включая 🔵
-    и 🔴, но не больше TG_MAX_MATCHES — по группам 🟢, 🟡, 🔵, 🔴, внутри с наибольшим рейтингом, затем раньше по
-    времени; показ — в порядке начала. -> (матчи, id -> pick.reliability)."""
+def _reliable(e: dict, col: str) -> bool:
+    """Идёт ли пара в чат (решение владельца 12.12.2026: неточный прогноз не нужен): рейтинг данных 🟢, есть главный
+    выбор и 2:0 не менее вероятен, чем нет (иначе «счёт 2:0» и фора по сетам противоречили бы друг другу)."""
+    full = e.get("full")
+    return col == _pick.GREEN and bool(_pick.shown_picks(e)) and (not full or full[0]["sets"]["2-0"] >= 0.5)
+
+
+def _tg_select(top: list[dict]) -> tuple[list[dict], dict, int]:
+    """Матчи для чата: только надёжные (_reliable), не больше TG_MAX_MATCHES — с наибольшим рейтингом, затем раньше по
+    времени; показ — в порядке начала. Консоль и журналы получают все отобранные.
+    -> (матчи, id -> pick.reliability, сколько отобранных отсеяно как ненадёжные)."""
     rel = {id(e): _pick.reliability(e) for e in top}
-    best = sorted(top, key=lambda e: (_pick.COLORS.index(rel[id(e)][1]), -rel[id(e)][0], _start_key(e)))
-    return sorted(best[:TG_MAX_MATCHES], key=_start_key), rel
+    good = [e for e in top if _reliable(e, rel[id(e)][1])]
+    best = sorted(good, key=lambda e: (-rel[id(e)][0], _start_key(e)))
+    return sorted(best[:TG_MAX_MATCHES], key=_start_key), rel, len(top) - len(good)
 
 
 def _names_ru(named: dict[str, list[tuple[str, str, int]]] | None) -> list[str]:
@@ -346,9 +354,10 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
     n_weak, n_out, tax остаются в подписи для вызова из core_cmds: в сообщениях без кэфов они не нужны.
     names — имена под вопросом (core_cmds.name_hints): строки в сводке, только если они есть."""
     late = today - ctx["day"]
-    sel, rel = _tg_select(top)
+    sel, rel, n_bad = _tg_select(top)
+    n_over = len(top) - n_bad - len(sel)
     head = [f"🎾 ITF · прогнозы на {DAY_RU[datetime.date.fromordinal(today).weekday()]} {_dstr(today)[:5]}",
-            f"В расписании {st.get('усього', 0)} матчей, в прогнозе {len(top)}"
+            f"В расписании {st.get('усього', 0)} матчей, в прогнозе {len(sel)}"
             + (f" (начало раньше --from: {st['раніше --from']}, не оценивались)" if st.get("раніше --from") else "")]
     if late > 10:
         head.append(f"⚠ База заканчивается {_dstr(ctx['day'])} ({late} дн. назад): свежую форму модель не видит")
@@ -356,18 +365,18 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
     if gaps:
         head.append(f"⚠ В базе почти нет матчей за {gaps}")
     head += _names_ru(names)
+    if n_bad:
+        head.append(f"Не отправлены как ненадёжные: {n_bad} (видно в консоли)")
     if not sel:
-        head.append("Подходящих пар «сильная против слабой» нет — по этому расписанию прогнозов нет.")
+        head.append("Надёжных прогнозов по этому расписанию нет." if n_bad
+                    else "Подходящих пар «сильная против слабой» нет — по этому расписанию прогнозов нет.")
         return ["\n".join(head)]
     head.append("")
     head += [f"{rel[id(e)][1]} {rel[id(e)][0]} {_hhmm(e) or '—'} {_short(e['fav'])} — {_short(e['dog'])}" for e in sel]
-    if len(top) > len(sel):
-        head.append(f"… и ещё {len(top) - len(sel)} ниже по цвету и рейтингу (в консоли и журнале)")
+    if n_over:
+        head.append(f"… и ещё {n_over} надёжных ниже по рейтингу (в консоли и журнале)")
     head += ["",
-             f"Рейтинг — надёжность данных о паре, а не вероятность: 🟢 от {REL_GREEN}, 🟡 {REL_YELLOW}–{REL_GREEN - 1}, "
-             f"🔴 ниже {REL_YELLOW}.",
-             f"🔵 — у слабой меньше {REL_BLUE_DOG_N} матчей: свой расчёт рейтинга, на истории такие «меньше» заходили "
-             "реже прогноза.",
+             f"Рейтинг — надёжность данных о паре, а не вероятность: в чат идут только 🟢 (от {REL_GREEN}).",
              "Строки матча — отдельные рынки, а не один связный сценарий.",
              "Заход не значит выгода: прибыльность не доказана, сверь с кэфом.",
              "⚠ — проверь перед ставкой. Ставки делаешь только ты."]
