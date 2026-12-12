@@ -552,7 +552,7 @@ def _review_yesterday(a, notes):
     txt = _pred.review_text(rows)
     print(f"   Прогнози минулих днів: дописано результатів {filled}, ще чекають {left}.\n" + txt)
     if getattr(a, "telegram", False):
-        tg_send("\n".join(notes + [txt]))
+        tg_send("\n".join(notes + [_pred.review_text(rows, chat=True)]))
         notes.clear()
 
 

@@ -1,7 +1,7 @@
 """Telegram: ежедневные прогнозы и сообщения о сбоях (весь текст для чата — на русском, по решению владельца 24.11.2026)."""
 import datetime, json, os, sys, time, urllib.request, urllib.error, urllib.parse
 
-from ..config import HERE, JUNIOR_W, REL_GREEN
+from ..config import HERE, JUNIOR_W, REL_BLUE_DOG_N, REL_GREEN
 from .. import calibration as _cal
 from .. import pick as _pick
 from ..core import markets as _mk
@@ -316,11 +316,10 @@ def _start_key(e: dict) -> tuple[float, str]:
     return (e["meta"].get("ts") or float("inf"), _hhmm(e))
 
 
-def _reliable(e: dict, col: str) -> bool:
-    """Идёт ли пара в чат (решение владельца 12.12.2026: неточный прогноз не нужен): рейтинг данных 🟢, есть главный
-    выбор и 2:0 не менее вероятен, чем нет (иначе «счёт 2:0» и фора по сетам противоречили бы друг другу)."""
+def _reliable(e: dict, rel: tuple) -> bool:
+    """Идёт ли пара в чат (pick.chat_ok); rel — pick.reliability(e)."""
     full = e.get("full")
-    return col == _pick.GREEN and bool(_pick.shown_picks(e)) and (not full or full[0]["sets"]["2-0"] >= 0.5)
+    return _pick.chat_ok(rel[0], rel[1], bool(_pick.shown_picks(e)), full[0]["sets"]["2-0"] if full else None)
 
 
 def _tg_select(top: list[dict]) -> tuple[list[dict], dict, int]:
@@ -328,7 +327,7 @@ def _tg_select(top: list[dict]) -> tuple[list[dict], dict, int]:
     времени; показ — в порядке начала. Консоль и журналы получают все отобранные.
     -> (матчи, id -> pick.reliability, сколько отобранных отсеяно как ненадёжные)."""
     rel = {id(e): _pick.reliability(e) for e in top}
-    good = [e for e in top if _reliable(e, rel[id(e)][1])]
+    good = [e for e in top if _reliable(e, rel[id(e)])]
     best = sorted(good, key=lambda e: (-rel[id(e)][0], _start_key(e)))
     return sorted(best[:TG_MAX_MATCHES], key=_start_key), rel, len(top) - len(good)
 
@@ -376,7 +375,8 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
     if n_over:
         head.append(f"… и ещё {n_over} надёжных ниже по рейтингу (в консоли и журнале)")
     head += ["",
-             f"Рейтинг — надёжность данных о паре, а не вероятность: в чат идут только 🟢 (от {REL_GREEN}).",
+             f"Рейтинг — надёжность данных о паре, а не вероятность: в чат идут только 🟢 и 🔵 от {REL_GREEN}.",
+             f"🔵 — у слабой меньше {REL_BLUE_DOG_N} матчей: свой расчёт рейтинга.",
              "Строки матча — отдельные рынки, а не один связный сценарий.",
              "Заход не значит выгода: прибыльность не доказана, сверь с кэфом.",
              "⚠ — проверь перед ставкой. Ставки делаешь только ты."]

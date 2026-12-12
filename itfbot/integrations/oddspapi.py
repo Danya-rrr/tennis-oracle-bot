@@ -11,7 +11,7 @@ from ..core.state import NoCore, _dstr, _me
 from ..scope import classify_draw
 from .. import junior as _junior
 from .. import pick as _pick
-from .telegram import tg_send
+from .telegram import _reliable, tg_send
 from ..util import _surf_norm, atomic_write, format_warning
 from ..util import decode_secret as _op_decode_key
 
@@ -844,6 +844,7 @@ def recheck_cmd(a):
     op = {"mk": mk, "fx": [], "books": books, "left": budget, "asked": 0, "found": 0, "low": 0, "nofix": 0, "skipped": 0, "err": "", "amb": 0, "rej": 0, "verified": 0, "review": []}
     due.sort(key=lambda w: (w["start"], -w.get("score", 0)))
     msgs, stamp = [], datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    held = 0                               # ставки за правилом, не надіслані в чат як ненадійні
     print(f"Повторна перевірка кефів: кандидатів, що стартують у найближчі {a.hours:g} год: {len(due)}")
     for w in due:
         if op["left"] <= 0:
@@ -872,7 +873,7 @@ def recheck_cmd(a):
         w["lines"], w["book"] = now_l, g["book"]
         was_best = bool(w.get("best"))
         w["best"] = bool(ev["best"])
-        chat = _pick.reliability(ev)[1] != _pick.RED     # в чат 🟢, 🟡 и 🔵 по надёжности данных (08.12.2026); консоль — все
+        chat = _reliable(ev, _pick.reliability(ev))      # в чат — те же условия, что утром (12.12.2026); консоль — все
         if was_best and not ev["best"]:
             txt = f"✘ СИГНАЛ СКАСОВАНО: вранішня ставка більше не проходить перевірку ({ev['verdict']})"
             print("      " + txt)                      # скасування — у чат за будь-якого кольору (09.12.2026)
@@ -887,10 +888,13 @@ def recheck_cmd(a):
             if chat:
                 msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n"
                             f"{_recheck_bet_text(b, g['book'], ev.get('stake'))}")
+            else:
+                held += 1
+                print("      у чат не надсилається: прогноз ненадійний (pick.chat_ok)")
     _op_watch_save(d=d)
     _op_report(op)
     if msgs and getattr(a, "telegram", False):
         tg_send("ITF bot · коэффициенты перед стартом\n\n" + "\n\n".join(msgs)
                 + "\n\nПроверь коэффициент в своей конторе. Ставки делаешь только ты. Прибыльность правила не подтверждена.")
-    if not msgs:
+    if not msgs and not held:
         print("Нових ставок за правилом немає.")

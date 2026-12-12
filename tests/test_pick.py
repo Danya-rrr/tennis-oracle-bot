@@ -419,6 +419,21 @@ class PickReview(unittest.TestCase):
         self.assertEqual(out[2], "    с юниорскими матчами: 1 из 2 (50%)")
         self.assertEqual(P.pick_lines([done_row("", "15")]), [])
 
+    def test_chat_review_lists_only_pairs_that_were_sent(self):
+        """Рішення власника 12.12.2026: у чатовому розборі дня — ті самі умови, що для прогнозів."""
+        rows = [dict(done_row("U16.5", "15", "6-2 6-1", rel=rel, rel_color=col), fav=name, p20=p20)
+                for name, rel, col, p20 in (("Green", "80", "G", "0.700"), ("Blue", "92", "B", "0.700"),
+                                            ("Yellow", "60", "Y", "0.700"), ("Lowblue", "67", "B", "0.700"),
+                                            ("Coin", "90", "G", "0.400"))]
+        day = YDAY.isoformat()
+        chat, full = P.review_text(rows, day, chat=True), P.review_text(rows, day)
+        self.assertIn(": 2 (по условиям чата)", chat.splitlines()[0])
+        self.assertIn(": 5 (кандидаты отбора)", full.splitlines()[0])
+        listed = [ln for ln in chat.splitlines() if ln.startswith(("  ✔", "  ✘"))]
+        self.assertEqual(sorted(ln.split()[1] for ln in listed), ["Blue", "Green"])
+        self.assertIn("Главный выбор за день: зашло 2 из 2", chat)
+        self.assertIn("Главный выбор (накоплено): зашло 5 из 5", chat)              # накопичене — по всіх
+
     def test_review_text_has_day_and_accumulated_lines(self):
         txt = P.review_text(self.rows(), YDAY.isoformat())
         self.assertIn("Главный выбор за день: зашло 3 из 5 (60%)", txt)

@@ -552,12 +552,23 @@ def _pick_note(r: dict) -> str:
     return f" · выбор {_pick.code_text(code)}" + (f" {p:.0%}" if p is not None else "") + mark
 
 
-def review_text(rows, day=None, sel_only=True):
-    """Разбор: прогнозы за день (по умолчанию вчера) против факта + накопленная калибровка. -> текст."""
+def _sent_to_chat(r: dict) -> bool:
+    """Проходила ли строка журнала условия чата (pick.chat_ok) — по колонкам rel, rel_color, pick, p20."""
+    col = next((c for c, code in REL_CODES.items() if code == (r.get("rel_color") or "")), "")
+    score = _fnum_or_none(r.get("rel"))
+    return score is not None and _pick.chat_ok(score, col, bool((r.get("pick") or "").strip()), _fnum_or_none(r.get("p20")))
+
+
+def review_text(rows, day=None, sel_only=True, chat=False):
+    """Разбор: прогнозы за день (по умолчанию вчера) против факта + накопленная калибровка. -> текст.
+    chat=True (для Telegram): в списке дня только пары, проходившие условия чата; накопленное — по всем, как раньше."""
     day = day or (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
     d = datetime.date.fromisoformat(day)
     pick = [r for r in rows if r["match_day"] == day and (not sel_only or _is_sel(r["verdict"]))]
-    out = [f"ПРОГНОЗЫ ЗА {DAY_RU[d.weekday()]} {d.strftime('%d.%m')}: {len(pick)} (кандидаты отбора)"]
+    if chat:
+        pick = [r for r in pick if _sent_to_chat(r)]
+    who = "по условиям чата" if chat else "кандидаты отбора"
+    out = [f"ПРОГНОЗЫ ЗА {DAY_RU[d.weekday()]} {d.strftime('%d.%m')}: {len(pick)} ({who})"]
     hits = n = 0
     clvs = []
     for r in sorted(pick, key=lambda r: r.get("start") or ""):
@@ -701,8 +712,8 @@ def pred_review_cmd(a):
             return
         rows, filled, left = fill_results(rows)
     print(f"Результатов дописано: {filled}; ещё ждут: {left} (результаты попадают в базу через auto).")
-    txt = review_text(rows, getattr(a, "day", None), sel_only=not getattr(a, "all", False))
-    print(txt)
+    day, sel_only = getattr(a, "day", None), not getattr(a, "all", False)
+    print(review_text(rows, day, sel_only=sel_only))
     if getattr(a, "telegram", False):
-        ok, msg = tg_send(txt)
+        ok, msg = tg_send(review_text(rows, day, sel_only=sel_only, chat=True))
         print(("✔ " if ok else "✘ ") + msg)

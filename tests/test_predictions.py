@@ -970,15 +970,15 @@ class TelegramLayoutTests(helpers.TmpCase):
                tg_ev("12:30", 0.80, n_dog=15, age=100), tg_ev("14:00", 0.45),
                tg_ev("12:45", 0.80, n_dog=12, age=170, n_eff=0, st=("heur", "ok"))]
         head, *one = self.msgs(evs)
-        self.assertEqual(len(one), 3)                                             # 🔵, 🟡 і 🔴 відсіяні
+        self.assertEqual(len(one), 4)                                             # 🟡 і 🔴 відсіяні, 🔵 80 — ні
         self.assertIn("ITF · прогнозы", head)
-        self.assertIn("В расписании 40 матчей, в прогнозе 3", head)
-        self.assertIn("Не отправлены как ненадёжные: 3 (видно в консоли)", head)
+        self.assertIn("В расписании 40 матчей, в прогнозе 4", head)
+        self.assertIn("Не отправлены как ненадёжные: 2 (видно в консоли)", head)
         rows = [ln for ln in head.splitlines() if re.match(r"^(🟢|🟡|🔵|🔴) \d+ ", ln)]
-        self.assertEqual([r.split()[2] for r in rows], ["11:30", "13:00", "14:00"])
+        self.assertEqual([r.split()[2] for r in rows], ["11:30", "12:00", "13:00", "14:00"])
         self.assertEqual(rows[0], "🟢 89 11:30 Early — Low")
         self.assertTrue(one[0].startswith("🟢 89/100 · 11:30 · W35 Town"), one[0])
-        self.assertIn("в чат идут только 🟢 (от 70)", head)
+        self.assertIn("в чат идут только 🟢 и 🔵 от 70", head)
         self.assertIn("отдельные рынки, а не один связный сценарий", head)
         self.assertIn("Ставки делаешь только ты", head)
         self.assertNotIn("Экспресс", head)                                       # экспрессы — только в консоли
@@ -994,7 +994,7 @@ class TelegramLayoutTests(helpers.TmpCase):
         e = tg_ev("12:00", 0.80)
         for p20, ok in ((0.45, False), (0.50, True)):
             e["full"] = ({"sets": {"2-0": p20}, "hcp": {}, "pw": 0.9},) * 2
-            self.assertEqual(T._reliable(e, "🟢"), ok, p20)
+            self.assertEqual(T._reliable(e, (100, "🟢", [])), ok, p20)
 
     def test_summary_says_how_many_were_cut_by_from(self):
         from unittest import mock

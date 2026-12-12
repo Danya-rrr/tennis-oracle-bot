@@ -141,6 +141,14 @@ def code_text(code: str) -> str:
     return "победа фаворитки" if code == "W" else code
 
 
+# ---------- что идёт в чат ----------
+def chat_ok(score: float, col: str, has_choice: bool, p20: float | None) -> bool:
+    """Достаточно ли надёжен прогноз для Telegram (решение владельца 12.12.2026): 🟢 или 🔵 с рейтингом от REL_GREEN,
+    есть главный выбор и 2:0 не менее вероятен, чем нет (p20 = None — расклада по сетам нет, не проверяется).
+    🟡 ниже REL_GREEN по определению, 🔴 не идёт."""
+    return col in (GREEN, BLUE) and score >= REL_GREEN and has_choice and (p20 is None or p20 >= 0.5)
+
+
 # ---------- рейтинг надёжности данных ----------
 def _side(S: dict, n_full: int = REL_N_FULL) -> tuple[float, list[str]]:
     """Надёжность данных об одной гравчине 0–1 и причины снижения: 0.6 — объём истории (полный от n_full матчей),

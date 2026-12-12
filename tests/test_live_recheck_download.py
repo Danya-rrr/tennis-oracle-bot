@@ -74,7 +74,8 @@ class Recheck(ModelCase):
                 calls.append(url)
                 return {"ok": True}
             return self.handler(under=3.2)(url)
-        with FakeNet(h):
+        from unittest import mock
+        with mock.patch("itfbot.pick.reliability", return_value=(80, "🟢", [])), FakeNet(h):
             code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
         self.assertEqual(code, 0, err)
         self.assertIn("✔ СТАВКА", out)
@@ -98,7 +99,7 @@ class Recheck(ModelCase):
         self.watch(lines={"18.5": 2.0})
         sent = []
         with mock.patch("itfbot.integrations.oddspapi.tg_send", lambda t: sent.append(t) or (True, "")), \
-                mock.patch("itfbot.pick.reliability", return_value=(50, "🟢", [])), \
+                mock.patch("itfbot.pick.reliability", return_value=(80, "🟢", [])), \
                 FakeNet(lambda url, *a: self.handler(under=3.2, line="18.5")(url)):
             code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000",
                                      "--telegram")
@@ -117,7 +118,7 @@ class Recheck(ModelCase):
             self.watch(best=best)
             sent = []
             with mock.patch("itfbot.integrations.oddspapi.tg_send", lambda t: sent.append(t) or (True, "")), \
-                    mock.patch("itfbot.pick.reliability", return_value=(50, "🟢", [])), FakeNet(
+                    mock.patch("itfbot.pick.reliability", return_value=(80, "🟢", [])), FakeNet(
                         lambda url, *a: self.handler(under=under)(url)):
                 code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
             self.assertEqual(code, 0, err)
@@ -149,12 +150,12 @@ class Recheck(ModelCase):
         self.assertNotIn("откалиброванной", _recheck_bet_text(dict(no_cal, key=17.0, pp=0.1), "Superbet", None))
         self.assertNotIn("+50%", _recheck_bet_text(dict(no_cal, key=18.5), "Superbet", None))
 
-    def test_recheck_sends_green_yellow_and_blue_but_not_red(self):
-        """Рішення власника 08.12.2026: у чат — 🟢, 🟡 і 🔵 за надійністю даних (pick.reliability); консоль — все."""
+    def test_recheck_sends_only_reliable_green_and_blue(self):
+        """Рішення власника 12.12.2026: у чат — 🟢 і 🔵 з рейтингом від 70 (pick.chat_ok); консоль — все."""
         from unittest import mock
         open(self.path(".telegram_token"), "w").write("1:T")
         open(self.path(".telegram_chat"), "w").write("5")
-        for col, sent in (("🔴", 0), ("🟡", 1), ("🔵", 1), ("🟢", 1)):
+        for score, col, sent in ((30, "🔴", 0), (69, "🟡", 0), (67, "🔵", 0), (80, "🔵", 1), (80, "🟢", 1)):
             self.watch()
             calls = []
 
@@ -163,11 +164,11 @@ class Recheck(ModelCase):
                     calls.append(url)
                     return {"ok": True}
                 return self.handler(under=3.2)(url)
-            with mock.patch("itfbot.pick.reliability", return_value=(50, col, [])), FakeNet(h):
+            with mock.patch("itfbot.pick.reliability", return_value=(score, col, [])), FakeNet(h):
                 code, out, err = run_cli("recheck", "--min-share", "0.5", "--min-score", "0", "--bankroll", "5000", "--telegram")
             self.assertEqual(code, 0, err)
             self.assertIn("✔ СТАВКА", out)                                  # консоль показує все
-            self.assertEqual(len(calls), sent, col)
+            self.assertEqual(len(calls), sent, (score, col))
 
     def test_red_cancellation_still_goes_to_chat(self):
         """Скасування ранкового сигналу — у чат за будь-якого кольору (09.12.2026): колір міг змінитися через свіжі кефи."""
