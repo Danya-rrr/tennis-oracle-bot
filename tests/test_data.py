@@ -436,8 +436,9 @@ class LoadMatches(TmpCase):
     def test_merge_copies_without_import_rows(self):
         self.write("wta_s.csv", [_row(), _row(winner_name="C C")])
         ms = load_matches()
-        self.assertEqual(merge_copies(ms), {"renamed": [], "abbrev": [], "fs_copies": 0, "linked": [],
-                                            "linked_skipped": [], "linked_same_day": []})
+        self.assertEqual(merge_copies(ms), {"renamed": [], "abbrev": [], "fs_copies": 0, "fs_twins": [],
+                                            "fs_reordered": [], "linked": [], "linked_skipped": [],
+                                            "linked_same_day": []})
         self.assertEqual(len(ms), 2)
 
     def test_report_and_base_problems(self):
@@ -677,6 +678,174 @@ class NameLinksMerge(TmpCase):
         self.assertEqual(code, 0, err)
         self.assertIn("name_links.csv не прочитано", out)
         self.assertTrue(os.path.exists(self.path("model.json")))
+
+
+F1, F2, F3, TML = "wta_matches_fs_1.csv", "wta_matches_fs_2.csv", "wta_matches_fs_3.csv", "wta_matches_tml_2026.csv"
+
+
+def _fs(d, w, l_, score="6-1 6-1", **kw):
+    return _row(tourney_date=d, winner_name=w, loser_name=l_, score=score, **kw)
+
+
+class ImportCopies(TmpCase):
+    """Рішення власника 11.12.2026: копії одного матчу у двох файлах імпорту (_fs_twins) і копії Sackmann з тими
+    самими сетами в іншому порядку (_reordered_copies)."""
+    write = LoadMatches.write
+    links = NameLinksMerge.links
+
+    def test_twin_from_other_import_file_is_dropped_after_owner_link(self):
+        """Apify 'Lacinova A.' і Cito 'Adelina Lachinova': без рішення — різні гравчині, обидва рядки лишаються; з
+        рішенням same — копія (лишається рядок з раундом). Написання, які пов'язує same_player, — і без рішення."""
+        self.write(F1, [_fs("20261119", "Lacinova A.", "Mandegar Farzami", "6-1 6-3", round=""),
+                        _fs("20261121", "Victoria Hu", "Ella Mcdonald", "2-6 7-5 10-8", round="")])
+        self.write(F2, [_fs("20261119", "Adelina Lachinova", "Mandegar Farzami", "6-1 6-3", round="Q"),
+                        _fs("20261121", "Victoria Hu", "Ella McDonald", "2-6 7-5 10-8", round="")])
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["fs_twins"], [(20261121, "Victoria Hu", "Ella McDonald", F2, F1)])
+        self.assertEqual((st["fs_copies"], st["fs_reordered"], len(ms)), (0, [], 3))
+        self.links(("Lacinova A.", "Adelina Lachinova", "same"))
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["fs_twins"], [(20261119, "Adelina Lachinova", "Mandegar Farzami", F1, F2),
+                                          (20261121, "Victoria Hu", "Ella McDonald", F2, F1)])
+        lach, = [m for m in ms if m["l"] == "Mandegar Farzami"]
+        self.assertEqual((lach["w"], lach["rd"], lach["src"], len(ms)), ("Adelina Lachinova", "Q", F2, 2))
+
+    def test_twin_ret_and_which_row_stays(self):
+        """RET-копії — без рахунку (обидва RET). Лишається рядок з пізнішим днем, далі — з раундом, з відомим рівнем,
+        з рейтингами; нічия — рядок із файлу, ранішого за назвою."""
+        hk = dict(tourney_level="S", tourney_name="Hong Kong")                  # рівень невідомий ('WTA')
+        self.write(F1, [_fs("20261112", "Kanon Sawashiro", "Werner C.", "6-2 2-1 RET"),
+                        _fs("20261101", "Ann One", "Bea Two", round="Q"),
+                        _fs("20261103", "Cat Three", "Dee Four", round=""),
+                        _fs("20261105", "Eve Five", "Fay Six", **hk),
+                        _fs("20261107", "Gia Seven", "Hal Eight", winner_rank=""),
+                        _fs("20261109", "Ivy Nine", "Jo Ten")])
+        self.write(F2, [_fs("20261112", "Kanon Sawashiro", "Caroline Werner", "3-1 RET"),
+                        _fs("20261102", "Ann One", "Bea Two", round=""),
+                        _fs("20261103", "Cat Three", "Dee Four", round="Q"),
+                        _fs("20261105", "Eve Five", "Fay Six"),
+                        _fs("20261107", "Gia Seven", "Hal Eight"),
+                        _fs("20261109", "Ivy Nine", "Jo Ten")])
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual([(d, w, drop, keep) for d, w, _l, drop, keep in st["fs_twins"]],
+                         [(20261101, "Ann One", F1, F2), (20261103, "Cat Three", F1, F2),
+                          (20261105, "Eve Five", F1, F2), (20261107, "Gia Seven", F1, F2),
+                          (20261109, "Ivy Nine", F2, F1), (20261112, "Kanon Sawashiro", F2, F1)])
+        self.assertEqual(len(ms), 6)
+        self.assertEqual({m["w"]: m["src"] for m in ms}["Kanon Sawashiro"], F1)
+
+    def test_twins_need_other_file_same_winner_score_window_and_one_to_one(self):
+        """Не копії: той самий файл; день +4; інший рахунок; інша переможниця; RET проти завершеного; у рядка два
+        рядки цієї пари в іншому файлі (квал. і основна в один тиждень); три файли (двозначно). Контроль: +3 дні."""
+        self.write(F1, [_fs("20261101", "Ann One", "Bea Two"), _fs("20261101", "Ann One", "Bea Two"),
+                        _fs("20261101", "Cat Three", "Dee Four"),
+                        _fs("20261101", "Eve Five", "Fay Six"),
+                        _fs("20261101", "Gia Seven", "Hal Eight"),
+                        _fs("20261101", "Ivy Nine", "Jo Ten", "6-1 2-0 RET"),
+                        _fs("20261120", "Kay One", "Lu Two", "6-3 6-2", round="Q"),
+                        _fs("20261122", "Kay One", "Lu Two", "7-5 6-3"),
+                        _fs("20261120", "Mo Three", "Nia Four"),
+                        _fs("20261110", "Pia Five", "Rae Six")])
+        self.write(F2, [_fs("20261105", "Cat Three", "Dee Four"),
+                        _fs("20261101", "Eve Five", "Fay Six", "6-1 6-2"),
+                        _fs("20261101", "Hal Eight", "Gia Seven"),
+                        _fs("20261101", "Ivy Nine", "Jo Ten", "6-1 6-1"),
+                        _fs("20261120", "Kay One", "Lu Two", "6-3 6-2"),
+                        _fs("20261120", "Mo Three", "Nia Four"),
+                        _fs("20261113", "Pia Five", "Rae Six")])
+        self.write(F3, [_fs("20261120", "Mo Three", "Nia Four")])
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["fs_twins"], [(20261110, "Pia Five", "Rae Six", F1, F2)])
+        self.assertEqual(len(ms), 17)
+
+    def test_twins_go_before_sackmann_copies(self):
+        """Матч у Sackmann і в двох файлах імпорту: відсіюються обидві копії імпорту (Sackmann забирає лише одну)."""
+        self.write("wta_s.csv", [_fs("20260112", "Mio Mushika", "Astrid Cirotte", "6-1 6-4")])
+        self.write(F1, [_fs("20260115", "Mio Mushika", "Astrid Cirotte", "6-1 6-4")])
+        self.write(F2, [_fs("20260115", "Mio Mushika", "Astrid Cirotte", "6-1 6-4")])
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual((st["fs_copies"], len(st["fs_twins"]), [m["src"] for m in ms]), (1, 1, ["wta_s.csv"]))
+
+    def test_sackmann_copy_with_sets_in_other_order(self):
+        """BJK Cup 22.11.2026: TML 'Bandecchi — Chanta 7-5 6-3', Cito '6-3 7-5' (Aunchisa — рішення власника) — копія;
+        і три сети. Не копії: інший набір сетів; два рядки Sackmann пари у вікні; два рядки імпорту у вікні рядка
+        Sackmann; інша переможниця; день +10."""
+        self.links(("Aunchisa Chanta", "Anchisa Chanta", "same"))
+        self.write(TML, [_fs("20261122", "Susan Bandecchi", "Anchisa Chanta", "7-5 6-3", tourney_level="D",
+                             tourney_name="BJK Cup Finals", round="RR"),
+                         _fs("20261102", "Ann One", "Bea Two", "6-3 3-6 6-4"),
+                         _fs("20261102", "Cat Three", "Dee Four", "7-5 6-3"),
+                         _fs("20261109", "Eve Five", "Fay Six", "7-5 6-3"),
+                         _fs("20261111", "Eve Five", "Fay Six", "6-0 6-0", tourney_id="2"),
+                         _fs("20261109", "Gia Seven", "Hal Eight", "7-5 6-3"),
+                         _fs("20261109", "Ivy Nine", "Jo Ten", "7-5 6-3"),
+                         _fs("20261109", "Kay One", "Lu Two", "7-5 6-3")])
+        self.write(F1, [_fs("20261122", "Susan Bandecchi", "Aunchisa Chanta", "6-3 7-5", tourney_level="S",
+                            tourney_name="Billie Jean King Cup - Finals", round=""),
+                        _fs("20261104", "Ann One", "Bea Two", "3-6 6-3 6-4"),
+                        _fs("20261104", "Cat Three", "Dee Four", "6-3 7-6"),
+                        _fs("20261112", "Eve Five", "Fay Six", "6-3 7-5"),
+                        _fs("20261110", "Gia Seven", "Hal Eight", "6-3 7-5"),
+                        _fs("20261111", "Gia Seven", "Hal Eight", "6-0 6-1"),
+                        _fs("20261110", "Jo Ten", "Ivy Nine", "6-3 7-5"),
+                        _fs("20261119", "Kay One", "Lu Two", "6-3 7-5")])
+        ms = load_matches()
+        st = merge_copies(ms)
+        self.assertEqual(st["fs_reordered"], [(20261104, "Ann One", "Bea Two", F1, TML),
+                                              (20261122, "Susan Bandecchi", "Anchisa Chanta", F1, TML)])
+        self.assertEqual((st["fs_copies"], st["fs_twins"]), (0, []))
+        self.assertEqual((sum(m["src"] == TML for m in ms), sum(m["src"] == F1 for m in ms)), (8, 6))
+
+    def test_copy_decisions_do_not_depend_on_later_results(self):
+        """Копія — тотожність матчу, а не результат (load_training, бектести): рядки гравчинь копій до дня D після
+        merge_copies однакові, хоч би які результати були після D (поза вікнами копій, у т.ч. ті самі пари з тим самим
+        рахунком) і хоч би які рахунки інших пар у вікні. Рядок копії, що лишився, не раніший за відкинутий."""
+        self.links(("Lacinova A.", "Adelina Lachinova", "same"), ("Aunchisa Chanta", "Anchisa Chanta", "same"))
+        early_s = [_fs("20261116", "Susan Bandecchi", "Anchisa Chanta", "7-5 6-3")]
+        early_1 = [_fs("20261119", "Lacinova A.", "Mandegar Farzami", "6-1 6-3"),
+                   _fs("20261120", "Mia Hu", "Ola Ray", "6-4 6-4", round="Q"),
+                   _fs("20261118", "Susan Bandecchi", "Aunchisa Chanta", "6-3 7-5")]
+        early_2 = [_fs("20261119", "Adelina Lachinova", "Mandegar Farzami", "6-1 6-3"),
+                   _fs("20261121", "Mia Hu", "Ola Ray", "6-4 6-4", round="")]
+        who = {"Adelina Lachinova", "Mandegar Farzami", "Mia Hu", "Ola Ray", "Susan Bandecchi", "Anchisa Chanta"}
+        players = sorted(who)
+
+        def noise(rnd: random.Random, days: list[str], k: int) -> list[dict]:
+            out = []
+            for i in range(k):
+                w, l_ = rnd.sample(players, 2) if rnd.random() < 0.7 else (f"Zed{i} Zed", f"Yan{i} Yan")
+                out.append(_fs(rnd.choice(days), w, l_, f"6-{rnd.randint(0, 4)} 6-{rnd.randint(0, 4)}"))
+            return out
+
+        def run(seed: int | None) -> tuple:
+            rnd = random.Random(seed)
+            later = [] if seed is None else noise(rnd, [f"202612{d:02d}" for d in range(6, 29)], 40)
+            later += [] if seed is None else [_fs("20261210", "Adelina Lachinova", "Mandegar Farzami", "6-1 6-3")]
+            score = lambda: f"6-{rnd.randint(0, 4)} 6-{rnd.randint(0, 4)}"
+            others = [] if seed is None else [_fs(f"202611{d}", f"Zed{d} Zed", f"Yan{d} Yan", score())
+                                              for d in range(15, 25)]
+            self.write("wta_s.csv", early_s + [r for r in later if r["tourney_date"] < "20261215"])
+            self.write(F1, early_1 + others + [r for r in later if r["tourney_date"] >= "20261215"])
+            self.write(F2, early_2)
+            ms = load_matches()
+            st = merge_copies(ms)
+            rows = [(m["date"], m["w"], m["l"], m["sets"], m["src"], m["rd"]) for m in ms
+                    if m["date"] <= 20261122 and (m["w"] in who or m["l"] in who)]
+            return rows, st["fs_twins"], st["fs_reordered"]
+
+        base = run(None)
+        self.assertEqual((len(base[1]), len(base[2])), (2, 1))
+        self.assertEqual([r[0] for r in base[1]], [20261119, 20261120])        # 20.11 відкинуто, лишився 21.11
+        for seed in (1, 2, 3):
+            got = run(seed)
+            self.assertEqual(got[0], base[0], seed)
+            self.assertEqual([x for x in got[1] if x[0] <= 20261122], base[1], seed)
+            self.assertEqual(got[2], base[2], seed)
 
 
 if __name__ == "__main__":
