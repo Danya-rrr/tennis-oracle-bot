@@ -218,6 +218,7 @@ class ImportFlashscore(ModelCase):
         self.assertTrue(rep(seen, 100, "B", sig("6-0 6-1")))                  # раунд невідомий
         self.assertFalse(rep(seen, 100, "A", sig("6-0 6-1"), rnd="Q2"))       # щасливий лузер: Q2 і R32 тижня
         self.assertTrue(rep([(100, "A", sig("6-1 6-2"), "Q")], 100, "A", sig("6-0 6-1"), rnd="Q2"))
+        self.assertFalse(rep([(100, "A", sig("6-1 6-2"), "Q")], 100, "A", sig("6-0 6-1"), rnd="QF"))   # QF — не квал.
         self.assertFalse(rep(seen, 111, "A", sig("6-1 6-2")))                 # поза вікном
         self.assertTrue(rep([(100, "A", None, "")], 107, "B", sig("6-0 6-1")))  # нерозібраний рахунок — як раніше
         self.assertTrue(rep(seen, 107, "A", None))

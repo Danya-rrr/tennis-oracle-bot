@@ -1,6 +1,7 @@
 """Імпорт результатів зі скрапера Flashscore і зіставлення скорочених імен."""
 import csv, datetime, os, re, sys
 from collections import defaultdict
+from collections.abc import Iterable
 
 from .. import model
 from ..config import DATA_DIR, MODEL_FILE
@@ -193,12 +194,14 @@ def score_sig(score: str) -> object:
 
 
 def _same_round(a: str, b: str) -> bool:
-    """Раунди не суперечать: однакові, якийсь невідомий, або 'Q' (раунд кваліфікації невідомий) проти 'Q1…Q3'."""
+    """Раунди не суперечать: однакові, якийсь невідомий, або 'Q' (раунд кваліфікації невідомий) проти 'Q1…Q3' — не проти
+    'QF' (чвертьфінал щасливої лузерки того самого тижня — інший матч)."""
     a, b = (a or "").strip().upper(), (b or "").strip().upper()
-    return not a or not b or a == b or {a[:1], b[:1]} == {"Q"} and "Q" in (a, b)
+    return not a or not b or a == b or "Q" in (a, b) and all(re.fullmatch(r"Q\d?", x) for x in (a, b))
 
 
-def is_repeat(seen, day: int, winner: str, sig: object, by_score: bool = True, rnd: str = "") -> bool:
+def is_repeat(seen: Iterable[tuple[int, str, object, str]], day: int, winner: str, sig: object,
+              by_score: bool = True, rnd: str = "") -> bool:
     """Чи є серед записів тієї самої пари seen [(день ordinal, переможниця, match_sig, раунд)] цей матч: у межах
     ±REPEAT_DAYS. by_score (research-add, 11.12.2026) — ще й та сама переможниця й той самий рахунок, або той самий
     день і раунд не інший (дата сторінки ITF і Sackmann — понеділок тижня турніру: інший запис рахунку чи переплутана
