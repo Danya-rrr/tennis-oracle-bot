@@ -38,12 +38,15 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
         matches = [m for m in matches if cut["keep"](m)]
         wo[:] = [x for x in wo if cut["keep_wo"](x)]
     cp = merge_copies(matches, wo)              # після відсічки: копія з імпорту не губиться разом з відрізаним рядком Sackmann
-    if cp["renamed"] or cp["fs_copies"] or cp["abbrev"]:
+    if cp["renamed"] or cp["fs_copies"] or cp["abbrev"] or cp["fs_twins"] or cp["fs_reordered"]:
         pairs = lambda xs: ": " + ", ".join(f"{a_} -> {b_}" for a_, b_ in xs[:12]) + (" …" if len(xs) > 12 else "") \
             if xs else ""
         print(f"База: копій матчів з імпорту відкинуто {cp['fs_copies']}; імена з іншим порядком слів об'єднано "
               f"{len(cp['renamed'])}{pairs(cp['renamed'])}; скорочені записи з повною тезкою {len(cp['abbrev'])}"
-              f"{pairs(cp['abbrev'])}")
+              f"{pairs(cp['abbrev'])}; копій імпорт-імпорт {len(cp['fs_twins'])}; копій Sackmann з іншим порядком сетів "
+              f"{len(cp['fs_reordered'])}")
+        for d, w, l_, drop, keep in (cp["fs_twins"] + cp["fs_reordered"])[:5]:
+            print(f"  копія {d} {w} — {l_}: {drop} -> лишається {keep}")
     _print_links(cp)
     if not matches:
         sys.exit("Немає даних. Спочатку: python3 itf_bot.py download")

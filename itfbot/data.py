@@ -749,8 +749,20 @@ def merge_copies(matches: list[dict], wo: list | None = None, links: name_links.
     _apply_renames(matches, wo, ab)
     fin = {x: ab.get(ren.get(t, t), ren.get(t, t)) for x, t in ln.items()}     # Y могла злитись і на етапах 1–3
     return {"renamed": sorted(ren.items()), "abbrev": sorted(ab.items()), "fs_copies": n_copies,
-            "fs_twins": twins, "fs_reordered": reordered,
-            "linked": sorted(fin.items()), "linked_skipped": ln_skip, "linked_same_day": ln_day}
+            "fs_twins": twins, "fs_reordered": reordered, "linked": sorted(fin.items()), "linked_skipped": ln_skip,
+            "linked_same_day": _real_same_day(ln_day, twins + reordered)}
+
+
+def _real_same_day(same_day: list, dropped: list) -> list:
+    """Пари name-link з матчами в один день без днів, у які зв'язана гравчиня мала лише копію одного матчу (її відсіяв
+    _drop_copies: 'Lacinova A.' і 'Adelina Lachinova' — той самий матч з Apify і Cito). dropped: (дата, w, l, …)."""
+    gone = {(d, n) for d, w, l_, *_rest in dropped for n in (w, l_)}
+    out = []
+    for x, t, days in same_day:
+        left = [d for d in days if (d, t) not in gone]
+        if left:
+            out.append((x, t, left))
+    return out
 
 
 def merge_map(matches: list[dict]) -> dict[str, str]:

@@ -711,6 +711,7 @@ class ImportCopies(TmpCase):
                                           (20261121, "Victoria Hu", "Ella McDonald", F2, F1)])
         lach, = [m for m in ms if m["l"] == "Mandegar Farzami"]
         self.assertEqual((lach["w"], lach["rd"], lach["src"], len(ms)), ("Adelina Lachinova", "Q", F2, 2))
+        self.assertEqual(st["linked_same_day"], [])     # «той самий день» був лише копією — не перевір
 
     def test_twin_ret_and_which_row_stays(self):
         """RET-копії — без рахунку (обидва RET). Лишається рядок з пізнішим днем, далі — з раундом, з відомим рівнем,

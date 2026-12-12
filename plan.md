@@ -20,14 +20,14 @@
       (4 матча в один день), Melnikova, Kyra/Kira Nagy, Hermann/Herrmann, Yasmine/Yasmin Mansouri, Michaela/Michala
       Kucharova; ITF — Adelina Lacinova, Maria Clara Souza, Anna Caroline Goncalves, Sara Soares Almeida Afonso Ferreira
       (6 строк ждут), Zi Xuan Yang и Yi Jie Janelle Chen (2 строки не примет research-add); контора — Kate Birchoff.
-- [ ] Дубль матча BJK Cup 22.11.2026 Bandecchi — Chanta: TML (уровень D, 7-5 6-3) и Cito (уровень S, 6-3 7-5) —
-      `merge_copies` не ловит (порядок сетов, импорт против импорта; spec.md §9).
 - [ ] `docs/EPICS.md`, решения 2–10 (перекалибровка хвоста, признак опыта, LCB, риск снятия, ставки на открытии, CLV,
       юниорские данные, лайв, Pinnacle).
 - [ ] spec.md §9: строки базы с угаданной тезкой (до T-023), копии матчей, которые `merge_copies` не ловит, старые строки WTA
       с уровнем `S`, влияние строгого `same_player` на `_fuzzy_dup`.
 
 ## Сделано
+- 12.12.2026 — `build` отсеивает копии «импорт против импорта» и копии Sackmann с другим порядком сетов (Lachinova, Chanta;
+  spec.md §3).
 - 11.12.2026 — транслитерация имён (ветка `feat/itf-import-translit`): `util.translit_*`, решения владельца `name-link` /
   `name_links.csv`, подсказки до прогноза («Імена під питанням», пробел `name?`), склейка подтверждённых пар в `build`,
   `names-check`, `research-itf` папкой и с разделом «Перевір…» (spec.md §3, §5, §6). Пробел `name?` платно не добирается.
