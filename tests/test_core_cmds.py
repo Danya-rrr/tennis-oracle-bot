@@ -443,6 +443,26 @@ class CoreReview(CoreBase):
         run_cli("core-review")
         self.assertEqual(self.log()[0]["total_games"], "20")
 
+    def test_core_review_finds_result_by_owner_link(self):
+        """name-link (12.12.2026): рядок журналу під написанням контори отримує результат з бази, різниця — з боку
+        фаворитки."""
+        from itfbot import name_links
+        self.addCleanup(lambda: os.path.exists(self.path("name_links.csv")) and os.remove(self.path("name_links.csv")))
+        run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")
+        with open(self.path("core_log.csv"), encoding="utf-8-sig", newline="") as f:
+            text = f.read()
+        with open(self.path("core_log.csv"), "w", encoding="utf-8", newline="") as f:
+            f.write(text.replace(FAV_B, "Khind Kheddar"))
+        self._base_match("2026-11-14", FAV_B, FAV_A, "6-0 6-3")
+        name_links.append_link("Khind Kheddar", FAV_B, name_links.SAME)
+        run_cli("core-review")
+        r = self.log()[0]
+        self.assertEqual((r["total_games"], r["fav_margin"]), ("15", "9"))
+        run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")               # той самий матч і день, уже під іменем бази
+        _code, out, _ = run_cli("core-review")
+        self.assertEqual([(r["total_games"], r["fav_margin"]) for r in self.log()], [("15", "9")] * 2)
+        self.assertIn("Матчів у журналі: 1 | з результатом: 1", out)               # два написання — один матч у звіті
+
     def test_retirement_marked(self):
         run_cli("card", FAV_A, FAV_B, "--date", "2026-11-14")
         with open(self.path("data", "wta_matches_fs_20261114.csv"), "w", newline="", encoding="utf-8") as f:

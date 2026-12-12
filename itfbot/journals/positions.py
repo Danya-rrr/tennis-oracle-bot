@@ -166,9 +166,10 @@ def pos_cmd(a):
     rows = _read_pos()
     nid = max([int(r["id"]) for r in rows] + [0]) + 1
     md = datetime.date.fromordinal(day0).isoformat() if day0 is not None else ""
-    pair = frozenset((ev["n1"], ev["n2"]))
+    pkey = _resmatch.pair_key(_resmatch.base_namer())              # позиція до рішення name-link — той самий матч
+    pair = pkey({"p1": ev["n1"], "p2": ev["n2"]})
     live = [r for r in rows if r.get("outcome") != "V"]
-    same_m = [r for r in live if md and r["match_day"] == md and frozenset((r["p1"], r["p2"])) == pair]
+    same_m = [r for r in live if md and r["match_day"] == md and pkey(r) == pair]
     same_d = [r for r in live if md and r["match_day"] == md]
     m_sum = sum(float(r["stake"]) for r in same_m) + a.stake
     d_sum = sum(float(r["stake"]) for r in same_d) + a.stake
@@ -219,7 +220,7 @@ def _auto_settle(need: list[dict], rows: list[dict]) -> int:
     dmin = min(r["match_day"] for r in need).replace("-", "")
     res = result_index(load_matches(), _date_shift(int(dmin), -4 * _resmatch.WINDOW_DAYS), merged_names())
     settled = _resmatch.settled_near(rows, need, lambda r: bool(r["outcome"]))       # розраховані займають свій матч
-    found = _resmatch.assign(need, lambda r: res.get(frozenset((r["p1"], r["p2"])), []), include_today=False, settled=settled)
+    found = _resmatch.assign_by_names(need, res, include_today=False, settled=settled)
     done = 0
     for i, m in sorted(found.items()):
         r = need[i]
@@ -308,7 +309,8 @@ def pos_review_cmd(a):
     done = [r for r in rows if r["outcome"] in ("W", "L")]
     opn = [r for r in rows if not r["outcome"]]
     void = [r for r in rows if r["outcome"] == "V"]
-    mkey = lambda r: (r["match_day"], frozenset((r["p1"], r["p2"])))
+    pkey = _resmatch.pair_key(_resmatch.base_namer())
+    mkey = lambda r: (r["match_day"], pkey(r))
     matches = defaultdict(list)
     for r in rows:
         if r["outcome"] != "V":

@@ -786,7 +786,7 @@ def result_index(matches: list[dict], since: int, known: dict | None = None) -> 
             res[frozenset((m["w"], m["l"]))].append(m)
             w, l_ = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
             if (w, l_) != (m["w"], m["l"]):
-                res[frozenset((w, l_))].append(dict(m, w=w, l=l_))
+                res[frozenset((w, l_))].append(dict(m, w=w, l=l_, _of=id(m)))     # _of: той самий матч (resmatch)
     return res
 
 

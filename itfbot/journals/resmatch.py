@@ -2,17 +2,19 @@
 
 Правила (як у predictions.fill_results, T-013):
 - лише рядки з match_day не пізніше за сьогодні (позиції: строго раніше — див. include_today);
-- вікно вузьке, ±3 дні від match_day, ближчий за датою матч першим; на рівній відстані — точний збіг імені, потім стабільний
-  порядок (день, переможець, суперниця), а не адреса об'єкта;
+- вікно вузьке, ±3 дні від match_day, ближчий за датою матч першим; на рівній відстані — група з рядком settled,
+  точний збіг імені, потім стабільний порядок (день, переможець, суперниця), а не адреса об'єкта;
 - один матч бази дістається одній групі рядків: перенесений матч (рядки D і D+1 тієї самої пари) інакше отримав би результат
   двічі, а повторний матч тієї ж пари через тиждень потрапив би до позиції на майбутній. Рядки, що вже мають результат
   (settled_near), теж займають свій матч: без цього наступний запуск віддав би його рядку D (11.12.2026).
 Група = рядки з однаковим (match_day, пара імен): кілька позицій на один матч і кілька записів журналу відбору про той самий
 матч мають один результат і отримують його разом."""
 import datetime
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
+from .. import name_links as _nl
 from ..core.state import _date_shift, _dord
+from ..model import merged_names
 
 WINDOW_DAYS = 3
 
@@ -30,13 +32,72 @@ def settled_near(rows: list[dict], need: list[dict], done: Callable[[dict], bool
     return [r for r in rows if done(r) and (r.get("match_day") or "").strip() >= lo]
 
 
-def assign(rows, cands, today=None, include_today=True, window=WINDOW_DAYS, settled=()):
+def base_namer() -> Callable[[str], str]:
+    """Ім'я рядка журналу -> ім'я бази за рішеннями власника (name-link, same; ланцюг X -> Y -> Z — до Z) і злиттями
+    build (core.merged); інакше — як є. Рядок, записаний до рішення, має написання контори ('Masha Jankovic'), а
+    результат лежить під 'Masa Jankovic'. Відмова за slug (core_resolve_fs) тут невідома: журнал slug не зберігає."""
+    links, merged = _nl.load_links_safe(), merged_names()
+
+    def to_base(name: str) -> str:
+        base, seen = name, set()
+        while base not in seen:                                         # цикл рішень — зупинка на першому повторі
+            seen.add(base)
+            base = _nl.same_as(base, links) or merged.get(base, base)
+        return base
+    return to_base
+
+
+def same_base_pair(to_base: Callable[[str], str], r: dict, a: str, b: str) -> bool:
+    """Пара рядка r і пара (a, b) — ті самі дві гравчині в написанні бази."""
+    pair = {to_base(a), to_base(b)}
+    return len(pair) == 2 and pair == {to_base(r["p1"]), to_base(r["p2"])}
+
+
+def pair_key(to_base: Callable[[str], str]) -> Callable[[dict], frozenset]:
+    """Ключ пари рядка в написанні бази: рядки одного матчу до і після рішення name-link — одна пара. Обидва імені
+    звелись до одного — пара, як записана."""
+    def key(r: dict) -> frozenset:
+        k = frozenset((to_base(r["p1"]), to_base(r["p2"])))
+        return k if len(k) == 2 else frozenset((r["p1"], r["p2"]))
+    return key
+
+
+def assign_by_names(need: list[dict], res: dict[frozenset, list[dict]], include_today: bool = True,
+                    settled: Iterable[dict] = ()) -> dict[int, dict]:
+    """assign за data.result_index для core_log і positions. Матчі — пари рядка і пари в написанні бази (base_namer);
+    рядки одного дня під різними написаннями — одна група, результат отримують усі. Кожен рядок отримує матч зі своїми
+    іменами: сторону фаворитки журнали шукають за точним іменем. Сторона неясна — рядок чекає."""
+    to_base = base_namer()
+    key = pair_key(to_base)
+
+    def cands(r: dict) -> list[dict]:
+        return [m for k in (frozenset((r["p1"], r["p2"])), key(r)) for m in res.get(k, ())]
+
+    out = {}
+    for i, m in assign(need, cands, include_today=include_today, settled=settled, key=key).items():
+        p1, p2 = need[i]["p1"], need[i]["p2"]
+        if {m["w"], m["l"]} != {p1, p2}:
+            own = {to_base(p1): p1, to_base(p2): p2}
+            w, l_ = own.get(to_base(m["w"])), own.get(to_base(m["l"]))
+            if not w or not l_ or w == l_:
+                continue
+            m = dict(m, w=w, l=l_)
+        out[i] = m
+    return out
+
+
+def match_id(m: dict) -> int:
+    """Тотожність матчу бази: копія з іншими іменами ('_of') — той самий матч."""
+    return m.get("_of", id(m))
+
+
+def assign(rows, cands, today=None, include_today=True, window=WINDOW_DAYS, settled=(), key=None):
     """rows: рядки з match_day (РРРР-ММ-ДД), p1, p2. cands(рядок) -> матчі бази, що підходять парі (імена вже звірені).
     settled: рядки журналу, що вже мають результат. Вони займають свій матч так само, як у запуску, що його записав, але в
     результат не потрапляють: інакше наступний запуск віддав би той самий матч сусідньому дню перенесеного матчу
     (рядок D після D+1). Рядок rows того ж дня й пари, що й рядок settled, отримує той самий матч. На рівній відстані матч
     дістається групі з рядком settled; фільтр «сьогодні / майбутнє» до settled не застосовується (позицію за сьогодні
-    могли розрахувати вручну).
+    могли розрахувати вручну). key(рядок) — пара для групи (за замовчуванням імена, як записані).
     -> {індекс рядка в rows: матч бази}; рядки без пари чи майбутні в результат не потрапляють."""
     today = today or datetime.date.today().isoformat()
     groups: dict[tuple, list[tuple[int | None, dict]]] = {}           # (день, пара) -> [(індекс у rows або None, рядок)]
@@ -44,7 +105,7 @@ def assign(rows, cands, today=None, include_today=True, window=WINDOW_DAYS, sett
         d = (r.get("match_day") or "").strip()
         if len(d) != 10 or (i is not None and (d > today or (d == today and not include_today))):
             continue
-        groups.setdefault((d, frozenset((r["p1"], r["p2"]))), []).append((i, r))
+        groups.setdefault((d, key(r) if key else frozenset((r["p1"], r["p2"]))), []).append((i, r))
     pairs = []
     for gi, ((d, _pair), idx) in enumerate(groups.items()):
         r = idx[0][1]
@@ -54,22 +115,23 @@ def assign(rows, cands, today=None, include_today=True, window=WINDOW_DAYS, sett
         except ValueError:
             continue
         seen = set()
-        for m in cands(r):
-            if id(m) in seen:
+        names = {(x["p1"], x["p2"]): x for _i, x in idx}                # різні написання однієї пари в групі (key)
+        for m in (m for x in names.values() for m in cands(x)):
+            if match_id(m) in seen:
                 continue
-            seen.add(id(m))
+            seen.add(match_id(m))
             dist = abs(_dord(m["date"]) - d0)
             if dist <= window:
-                pairs.append((dist, m["w"] not in (r["p1"], r["p2"]), fresh, gi, m["w"], m["l"], m["date"], m))
+                pairs.append((dist, fresh, m["w"] not in (r["p1"], r["p2"]), gi, m["w"], m["l"], m["date"], m))
     pairs.sort(key=lambda x: x[:7])
     members = list(groups.values())
     out: dict[int, dict] = {}
     used_g, used_m = set(), set()
-    for _dist, _inexact, _fresh, gi, _w, _l, _date, m in pairs:
-        if gi in used_g or id(m) in used_m:
+    for _dist, _fresh, _inexact, gi, _w, _l, _date, m in pairs:
+        if gi in used_g or match_id(m) in used_m:
             continue
         used_g.add(gi)
-        used_m.add(id(m))
+        used_m.add(match_id(m))
         for i, _r in members[gi]:
             if i is not None:
                 out[i] = m

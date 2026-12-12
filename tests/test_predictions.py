@@ -447,6 +447,63 @@ class NamesAndMarketTests(helpers.TmpCase):
         r, = P.read()
         self.assertEqual((r["total_games"], r["fav_won"]), ("14", "1"))
 
+    def test_fill_results_uses_owner_link_for_spelling_absent_from_base(self):
+        """Прогноз записан до решения владельца под написанием конторы, которого в базе нет (и в core.merged его нет):
+        результат находится по name_links, победа фаворитки — с её стороны."""
+        from unittest import mock
+        from itfbot import name_links as NL
+        P.record([fake_ev(YDAY, 0.75, None, n1="Yu Li", n2="Iuliia Kheddarova")])           # fav = n2
+        base = [{"tour": "W", "date": int(YDAY.strftime("%Y%m%d")), "w": "Julia Haddarova", "l": "Li Y.", "total": 14,
+                 "ret": False, "sets": [(6, 2), (6, 4)], "gw": 12, "gl": 6}]
+        links = NL.Links({frozenset(("a", "b")): (1, "Iuliia Kheddarova", "Julia Haddarova", NL.SAME)})
+        with mock.patch.object(P, "load_matches", lambda: base):
+            self.assertEqual(P.fill_results()[1:], (0, 1))
+            with mock.patch.object(NL, "load_links_safe", lambda *a: links):
+                self.assertEqual(P.fill_results()[1:], (1, 0))
+        r, = P.read()
+        self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("14", "1", "6-2 6-4"))
+
+    def test_owner_link_joins_two_spellings_of_one_match(self):
+        """Прогноз до решения — 'Masha Jankovic', после — 'Masa Jankovic', день один: в журнале одна строка с последним
+        прогнозом, кто бы ни выиграл."""
+        from unittest import mock
+        from itfbot import name_links as NL
+        links = NL.Links({frozenset(("a", "b")): (1, "Masha Jankovic", "Masa Jankovic", NL.SAME)})
+        early, later = datetime.datetime(2026, 1, 1, 8), datetime.datetime(2026, 1, 1, 9)
+        first = fake_ev(YDAY, 0.75, None, n1="Yu Li", n2="Masha Jankovic")
+        second = fake_ev(YDAY, 0.55, None, n1="Yu Li", n2="Masa Jankovic")
+        P.record([first], now=early)
+        P.record([second], now=later)
+        self.assertEqual(len(P.read()), 2)                                        # без решения — два матча, как раньше
+        with mock.patch.object(NL, "load_links_safe", lambda *a: links):
+            rows, gone = P.merge_dups(P.read())
+            self.assertEqual((gone, [r["p2"] for r in rows]), (1, ["Masa Jankovic"]))
+            P.record([second], now=later)
+            self.assertEqual([r["p2"] for r in P.read()], ["Masa Jankovic"])
+
+    def test_record_under_base_name_updates_row_of_bookmaker_spelling(self):
+        """Одна строка 'Masha' и новый прогноз 'Masa': строка обновляется, а с результатом — не меняется. Матч в базе
+        ещё под сырым написанием (build решения не применил) — результат находится и для строки с именем базы."""
+        from unittest import mock
+        from itfbot import name_links as NL
+        links = NL.Links({frozenset(("a", "b")): (1, "Masha Jankovic", "Masa Jankovic", NL.SAME)})
+        early, later = datetime.datetime(2026, 1, 1, 8), datetime.datetime(2026, 1, 1, 9)
+        first = fake_ev(YDAY, 0.75, None, n1="Yu Li", n2="Masha Jankovic")
+        second = fake_ev(YDAY, 0.55, None, n1="Yu Li", n2="Masa Jankovic")
+        base = [{"tour": "W", "date": int(YDAY.strftime("%Y%m%d")), "w": "Yu Li", "l": "Masha Jankovic", "total": 14,
+                 "ret": False, "sets": [(6, 2), (6, 4)], "gw": 12, "gl": 6}]
+        P.record([first], now=early)
+        with mock.patch.object(NL, "load_links_safe", lambda *a: links), \
+                mock.patch.object(P, "load_matches", lambda: base):
+            self.assertEqual(P.record([second], now=later), (0, 1))
+            r, = P.read()
+            self.assertEqual((r["p2"], r["first_ts"][-5:], r["last_ts"][-5:]), ("Masa Jankovic", "08:00", "09:00"))
+            self.assertEqual(P.fill_results()[1:], (1, 0))
+            r, = P.read()
+            self.assertEqual((r["total_games"], r["fav_won"]), ("14", "0"))
+            P.record([dict(first, score=1.0)], now=later)                          # после результата не меняется
+            self.assertEqual(P.read(), [r])
+
     def test_fill_results_merged_name_match_goes_to_one_row_only(self):
         """Матч слитой записи ('Mediorreal A. V.' -> полное имя, core.merged) — один кандидат, хотя same_player узнаёт
         оба написания: перенесённый матч (строки D и D+1) получает одна строка, как без слияния (T-013)."""

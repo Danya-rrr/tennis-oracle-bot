@@ -1,9 +1,11 @@
 """journals/positions.py: розбір ринку, розрахунок позицій і гроші; команди pos / pos-result / pos-review наскрізно."""
 import csv, datetime, os, unittest
+from unittest import mock
 
 from helpers import COLS, FAV_A, FAV_B, ModelCase, TmpCase, run_cli
 from itfbot.betting import eff_odds
-from itfbot.journals import positions
+from itfbot import name_links
+from itfbot.journals import positions, resmatch
 from itfbot.journals.positions import (
     POS_COLS, _parse_market, _pos_day, _pos_settle, _pos_won, _read_pos, _write_pos,
 )
@@ -355,6 +357,102 @@ class PositionsEndToEnd(ModelCase):
         self.assertEqual(code, 0, out)
         self.assertEqual([r["outcome"] for r in self.rows()], ["W", ""])
         self.assertIn("Розраховано з бази: 0", out)
+
+    def _bookmaker_spelling(self, name="Khind Kheddar"):
+        """Позиція, записана до рішення власника: FAV_B у написанні контори."""
+        with open(self.path("positions.csv"), encoding="utf-8-sig", newline="") as f:
+            text = f.read()
+        with open(self.path("positions.csv"), "w", encoding="utf-8", newline="") as f:
+            f.write(text.replace(FAV_B, name))
+        self.assertEqual(self.rows()[0]["fav"], name)
+
+    def test_pos_result_auto_finds_match_by_owner_link_from_the_right_side(self):
+        """name-link (12.12.2026): позиція під написанням контори знаходить результат під іменем бази, а фора й 1-й
+        сет — з боку фаворитки. Без рішення — чекає."""
+        self.addCleanup(lambda: os.path.exists(self.path("name_links.csv")) and os.remove(self.path("name_links.csv")))
+        self.pos(market="h8.5", odds="1.9", stake="50")
+        self._bookmaker_spelling()
+        self._base_match("2026-11-14", FAV_B, FAV_A, "6-0 6-3")
+        run_cli("pos-result", "--auto")
+        self.assertEqual(self.rows()[0]["outcome"], "")
+        name_links.append_link("Khind Kheddar", FAV_B, name_links.SAME)
+        code, out, _ = run_cli("pos-result", "--auto")
+        r, = self.rows()
+        self.assertEqual((r["fav_margin"], r["set1"], r["outcome"]), ("9", "6-0", "W"), out)
+
+    def test_two_spellings_of_one_match_both_settle_each_from_its_side(self):
+        """Позиції на один матч до рішення (написання контори) і після (ім'я бази): розраховуються обидві, у будь-якому
+        запуску; фаворитка програла — різниця від'ємна в обох."""
+        self.addCleanup(lambda: os.path.exists(self.path("name_links.csv")) and os.remove(self.path("name_links.csv")))
+        self.pos(market="h8.5", odds="1.9", stake="50")
+        self._bookmaker_spelling()
+        self.pos(market="h8.5", odds="1.9", stake="50")
+        name_links.append_link("Khind Kheddar", FAV_B, name_links.SAME)
+        self._base_match("2026-11-14", FAV_A, FAV_B, "6-1 6-2")
+        run_cli("pos-result", "--auto")
+        got = [(r["fav"], r["fav_margin"], r["set1"], r["outcome"]) for r in self.rows()]
+        self.assertEqual(got, [("Khind Kheddar", "-9", "1-6", "L"), (FAV_B, "-9", "1-6", "L")])
+        self.pos(market="u15.5", odds="1.9", stake="50")                   # нова позиція, матч уже зайнятий settled
+        run_cli("pos-result", "--auto")
+        self.assertEqual(self.rows()[2]["outcome"], "W")
+
+    def test_base_namer_follows_chain_and_stops_on_cycle(self):
+        """X -> Y -> Z веде до Z ще до build; цикл рішень не зациклює розрахунок."""
+        self.addCleanup(lambda: os.path.exists(self.path("name_links.csv")) and os.remove(self.path("name_links.csv")))
+        for a, b in (("Xa One", "Ya One"), ("Ya One", "Za One"), ("Aa Two", "Ba Two"), ("Ba Two", "Ca Two"),
+                     ("Ca Two", "Aa Two")):
+            name_links.append_link(a, b, name_links.SAME)
+        to_base = resmatch.base_namer()
+        self.assertEqual([to_base(n) for n in ("Xa One", "Ya One", "Za One", "No Body")],
+                         ["Za One", "Za One", "Za One", "No Body"])
+        self.assertIn(to_base("Aa Two"), ("Aa Two", "Ba Two", "Ca Two"))
+
+    def test_second_position_on_linked_match_is_counted_in_match_cap(self):
+        """Друга ставка на матч, перша — під написанням контори: pos бачить, що це позиція №2 (стеля на матч)."""
+        self.addCleanup(lambda: os.path.exists(self.path("name_links.csv")) and os.remove(self.path("name_links.csv")))
+        self.pos()
+        self._bookmaker_spelling()
+        self.assertNotIn("позиція №2", self.pos()[1])
+        name_links.append_link("Khind Kheddar", FAV_B, name_links.SAME)
+        self.assertIn("позиція №3", self.pos()[1])
+
+    def _merged(self, names):
+        return mock.patch.object(resmatch, "merged_names", lambda: names)
+
+    def test_merged_spelling_without_decisions_same_day_and_next_day(self):
+        """Без name_links.csv, лише core.merged: позиції одного дня до і після злиття build розраховуються обидві,
+        позиція іншого дня той самий матч не отримує."""
+        self.pos()
+        self._bookmaker_spelling("Heddar H. K.")
+        self.pos()
+        run_cli("pos", FAV_A, FAV_B, "--market", "u15.5", "--odds", "2.11", "--stake", "10", "--date", "2026-11-13")
+        self._base_match("2026-11-14", FAV_B, FAV_A)
+        with self._merged({"Heddar H. K.": FAV_B}):
+            run_cli("pos-result", "--auto")
+            self.assertEqual([r["outcome"] for r in self.rows()], ["W", "W", ""])
+            _code, out, _ = run_cli("pos-review")
+        self.assertIn("матчів: 2, з них з кількома позиціями: 1", out)          # два написання — один матч
+
+    def test_settled_linked_row_keeps_match_on_equal_distance(self):
+        """День D під написанням контори розраховано матчем D+1; позиція D+2 під іменем бази на рівній відстані
+        чекає."""
+        m = {"w": "Masa Jankovic", "l": "B Two", "date": 20261109}
+        row = lambda d, n: {"match_day": d, "p1": n, "p2": "B Two"}
+        key = resmatch.pair_key(lambda n: "Masa Jankovic" if n == "Masha Jankovic" else n)
+        got = resmatch.assign([row("2026-11-10", "Masa Jankovic")], lambda r: [m], today="2026-11-20", key=key,
+                              settled=[row("2026-11-08", "Masha Jankovic")])
+        self.assertEqual(got, {})
+
+    def test_linked_spelling_does_not_give_one_match_to_two_days(self):
+        """Перенесений матч: рядок D+1 (ім'я бази) уже зайняв матч, рядок D під написанням контори його не отримує."""
+        self.addCleanup(lambda: os.path.exists(self.path("name_links.csv")) and os.remove(self.path("name_links.csv")))
+        run_cli("pos", FAV_A, FAV_B, "--market", "u15.5", "--odds", "2.11", "--stake", "10", "--date", "2026-11-13")
+        self._bookmaker_spelling()
+        self.pos()                                                   # DAY = 2026-11-14, ім'я бази
+        name_links.append_link("Khind Kheddar", FAV_B, name_links.SAME)
+        self._base_match("2026-11-14", FAV_B, FAV_A)
+        run_cli("pos-result", "--auto")
+        self.assertEqual([r["outcome"] for r in self.rows()], ["", "W"])
 
     def test_pos_result_auto_skips_today_and_future_positions(self):
         today = datetime.date.today()

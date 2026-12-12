@@ -13,6 +13,7 @@ cff/cdf/cfd/cdd — 1-й сет / матч (F — фаворитка, D — сл
 """
 import csv, datetime, math, os, re
 from collections import defaultdict
+from collections.abc import Callable
 
 from .. import calibration as cal
 from .. import pick as _pick
@@ -96,27 +97,29 @@ def _same_pair(r, a, b):
     return (same_player(r["p1"], a) and same_player(r["p2"], b)) or (same_player(r["p1"], b) and same_player(r["p2"], a))
 
 
-def _find(rows, day, a, b, pos=None):
-    """Индекс строки этого матча: сначала точное совпадение имён, затем нечёткое в тот же день. -> индекс или None."""
+def _find(rows, day, a, b, pos=None, to_base=None):
+    """Индекс строки этого матча: сначала точное совпадение имён, затем нечёткое в тот же день или та же пара по
+    решениям владельца name-link (to_base). -> индекс или None."""
     if pos is not None:
         i = pos.get(_key(day, a, b))
         if i is not None:
             return i
     for i, r in enumerate(rows):
-        if r["match_day"] == day and _same_pair(r, a, b):
+        if r["match_day"] == day and (_same_pair(r, a, b) or to_base and _resmatch.same_base_pair(to_base, r, a, b)):
             return i
     return None
 
 
 def merge_dups(rows):
-    """Склеивает строки одного матча под разными написаниями имён (та же дата и пара). Строка с результатом (в том
+    """Склеивает строки одного матча под разными написаниями имён (та же дата и пара: same_player или решение владельца
+    name-link — строка до решения записана как 'Masha Jankovic', после — 'Masa Jankovic'). Строка с результатом (в том
     числе RET) всегда побеждает строку без него; при равенстве остаётся прогноз, записанный до старта и последним.
     -> (строки, сколько убрано)."""
-    out, gone = [], 0
+    out, gone, to_base = [], 0, _resmatch.base_namer()
     rank = lambda x: (bool((x.get("total_games") or "").strip()), (x.get("late") or "") != "1", x.get("last_ts") or "",
                       _done(x))
     for r in rows:
-        j = next((i for i, o in enumerate(out) if o["match_day"] == r["match_day"] and _same_pair(o, r["p1"], r["p2"])), None)
+        j = _find(out, r["match_day"], r["p1"], r["p2"], to_base=to_base)
         if j is None:
             out.append(r)
             continue
@@ -192,12 +195,12 @@ def record(evs, now=None):
     now = now or datetime.datetime.now()
     ts, now_s = now.strftime("%Y-%m-%d %H:%M"), now.timestamp()
     new = upd = 0
-    mid = _model_id()
+    mid, to_base = _model_id(), _resmatch.base_namer()
     for ev in evs:
         md = datetime.date.fromordinal(ev["day"]).isoformat()
         m, mk = ev.get("meta") or {}, ev["mk"]
         late = m.get("ts") is not None and m["ts"] <= now_s
-        i = _find(rows, md, ev["n1"], ev["n2"], pos)
+        i = _find(rows, md, ev["n1"], ev["n2"], pos, to_base)
         if late and i is not None:                  # прогноз уже зафиксирован (до старта или первым после) — не трогаем
             continue
         r = {"match_day": md, "start": m.get("when", ""), "tournament": m.get("t", ""), "surface": ev.get("surf") or "",
@@ -253,17 +256,16 @@ def _token_index(matches: list[dict], since: int) -> dict[str, list[dict]]:
     return res
 
 
-def _names_of(m: dict) -> list[tuple[str, str]]:
-    """Написания пары матча для сверки со строкой журнала: слитые и, если есть, сырые."""
-    return [(m["w"], m["l"]), *([m["_raw"]] if "_raw" in m else [])]
-
-
-def _as_row_names(m: dict, r: dict) -> dict:
-    """Матч в тех написаниях, что подходят строке r (для _fav_won): слитые, иначе сырые."""
-    for w, l_ in _names_of(m):
-        if _same_pair(r, w, l_):
-            return m if (w, l_) == (m["w"], m["l"]) else dict(m, w=w, l=l_)
-    return m
+def _orient(r: dict, m: dict, to_base: Callable[[str], str]) -> tuple[dict, dict] | None:
+    """Строка журнала и матч базы в написаниях, в которых их пары совпали (для _fav_won), или None. Строка — как
+    записана и в написании базы (name-link: 'Masha' -> 'Masa Jankovic'); матч — слитый, сырой и в написании базы:
+    решение, которое build ещё не применил или отклонил, в core.merged не попало."""
+    names = [(m["w"], m["l"]), *([m["_raw"]] if "_raw" in m else []), (to_base(m["w"]), to_base(m["l"]))]
+    for v in (r, dict(r, p1=to_base(r["p1"]), p2=to_base(r["p2"]), fav=to_base(r["fav"]))):
+        for w, l_ in names:
+            if _same_pair(v, w, l_):
+                return v, dict(m, w=w, l=l_)
+    return None
 
 
 @journal_locked("PRED_LOG")
@@ -283,9 +285,12 @@ def fill_results(rows=None, today=None):
     # Сопоставление — общее с pos-result --auto и core-review (resmatch.assign): ближайший по дате матч в пределах 3 дней,
     # матч базы достаётся одной строке: перенесённый матч (строка D и строка D+1 той же пары) иначе получил бы один результат
     # дважды и дважды попал бы в разбор (T-013).
+    to_base = _resmatch.base_namer()
+
     def cands(r):
-        found = {id(m): m for t in _toks(r["p1"])[0] | _toks(r["p2"])[0] for m in res.get(t, ())}.values()
-        return [m for m in found if any(_same_pair(r, w, l_) for w, l_ in _names_of(m))]
+        words = {t for n in (r["p1"], r["p2"]) for x in (n, to_base(n)) for t in _toks(x)[0]}
+        found = {id(m): m for t in words for m in res.get(t, ())}
+        return [m for m in found.values() if _orient(r, m, to_base)]
     filled = 0
     settled = _resmatch.settled_near(rows, need, lambda r: bool((r.get("total_games") or "").strip()))
     for i, m in _resmatch.assign(need, cands, today, settled=settled).items():
@@ -295,7 +300,8 @@ def fill_results(rows=None, today=None):
         else:
             # кто выиграл, нужно лишь для текста разбора; тотал от направления не зависит и пишется всегда.
             # Направление неясно (две однофамилицы) -> fav_won пустой, счёт со стороны победительницы
-            fav_w = _fav_won(_as_row_names(m, r), r)
+            v, mv = _orient(r, m, to_base) or (r, m)
+            fav_w = _fav_won(mv, v)
             fav_first = fav_w is not False
             r.update(total_games=str(m["total"]), fav_won="" if fav_w is None else str(int(fav_w)),
                      result=" ".join(f"{x}-{y}" if fav_first else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
