@@ -84,6 +84,105 @@ class SamePlayer(unittest.TestCase):
             self.assertFalse(U.same_player(f"{f1} {l1}", f"{f2} {l2}"), (f1, l1, f2, l2))
 
 
+# згортки транслітерації: (частина слова, інше написання тієї ж частини)
+_VARIANTS = [("ia", "ya"), ("ie", "ye"),
+             ("ks", "x"), ("kh", "h"), ("sh", "s"), ("ph", "f"), ("j", "i"), ("w", "v"), ("ii", "iy")]
+
+
+class Translit(unittest.TestCase):
+    """util.translit_match — лише кандидати для власника (рішення 11.12.2026); тут — інваріанти самого порівняння."""
+
+    def test_symmetric_and_case_diacritics_invariant(self):
+        rnd = random.Random(21)
+        pool = messy_name, lambda r: " ".join(person(r))
+        for _ in range(N):
+            a, b = rnd.choice(pool)(rnd), rnd.choice(pool)(rnd)
+            self.assertEqual(U.translit_match(a, b), U.translit_match(b, a), (a, b))
+            self.assertEqual(U.translit_match(a, b), U.translit_match(a.upper(), b.lower()), (a, b))
+
+    def test_same_fold_is_not_translit(self):
+        """Регістр, дефіс і порядок слів — не транслітерація (їх ведуть swap_order і merge_copies)."""
+        rnd = random.Random(22)
+        for _ in range(N):
+            first, last = person(rnd)
+            for other in (f"{last} {first}", f"{first.upper()} {last}", f"{first}-{last}"):
+                self.assertEqual(U.translit_match(f"{first} {last}", other), "", (first, last, other))
+
+    def test_variant_spelling_of_long_words_is_a_candidate(self):
+        rnd = random.Random(23)
+        for _ in range(N):
+            first, last = person(rnd)
+            a, b = rnd.choice(_VARIANTS)
+            stem = first + "a"                 # голосна: варіант не зливається з попередньою літерою ('k' + 'sh')
+            alt, other = stem + a + "na", stem + b + "na"
+            self.assertEqual(U.translit_match(f"{alt.capitalize()} {last}", f"{other.capitalize()} {last}"), "A",
+                             (alt, other, last))
+
+    def test_initials_and_short_words_never_match(self):
+        for a, b in (("Roussou F.", "Fani Roussou"), ("Zi Yang", "Ziyi Yang"), ("Anna Petkovic", "Ana Petkovic"),
+                     ("Yu Li", "Yu Liu"), ("Maria S Smith", "Maria Smith"), ("Mio Mushika", "Mushika Mio")):
+            self.assertEqual(U.translit_match(a, b), "", (a, b))
+
+    def test_known_spellings(self):
+        for a, b, t in (("Daria Volkova", "Darya Volkova", "A"), ("Masha Jankovic", "Masa Jankovic", "A"),
+                        ("Valeriia Iushchenko", "Valeriya Yushchenko", "A"),
+                        ("Ilona Georgiana Ghioroaie", "Ylona Georgiana Ghioroaie", "A"),
+                        ("Saumrita Jagadeo Verma", "Saumrita Jagatdeo Verma", "B"),
+                        ("Kate Birchoff", "Kate Bierhoff", "B")):
+            self.assertEqual(U.translit_match(a, b), t, (a, b))
+
+    def test_fold_is_stable_under_y_to_i(self):
+        rnd = random.Random(25)
+        for _ in range(N):
+            w = "".join(rnd.choice("aeiouyjklmnstvhcz") for _ in range(rnd.randint(2, 10)))
+            self.assertEqual(U.translit_word(w), U.translit_word(w.replace("y", "i")), w)
+        self.assertEqual(U.translit_match("Yelena Ivanova", "Ielena Ivanova"), "A")
+
+    def test_short_name_candidates(self):
+        """Скорочене ім'я розкладу проти повного: прізвище в іншій транслітерації + ініціал (11.12.2026)."""
+        rnd = random.Random(26)
+        for _ in range(N):
+            first, last = person(rnd)
+            alt = last + "iana"
+            full, short = f"{first} {last}yana", f"{alt.capitalize()} {first[0]}."
+            self.assertEqual(U.translit_match(short, full), "A", (short, full))
+            self.assertEqual(U.translit_match(full, short), "A", (short, full))
+            near = {first[0].lower(), U.translit_word(first.lower())[0]}   # 'W.' і 'V.' — одна буква після згортки
+            other = rnd.choice([c for c in string.ascii_uppercase if U.translit_word(c.lower()) not in near])
+            self.assertEqual(U.translit_match(f"{alt.capitalize()} {other}.", full), "", (short, full, other))
+        for a, b in (("Volkova D.", "Darya Volkova"), ("Li M.", "Mei Li"), ("Kokotukha D.", "Kokotuha D."),
+                     ("Ivanova Y.", "Iuliia Ivanova")):
+            self.assertEqual(U.translit_match(a, b), "", (a, b))
+        for a, b in (("Iwanowa J.", "Yulia Ivanova"), ("Kowalska W.", "Viktoria Kovalska")):   # згортка й ініціала
+            self.assertEqual(U.translit_match(a, b), "A", (a, b))
+            self.assertEqual(U.translit_match(b, a), "A", (a, b))
+
+    def test_short_candidates_agree_with_match(self):
+        """Кандидати для скороченого імені — ті самі, що translit_match, і з опечаткою на початку прізвища."""
+        rnd = random.Random(27)
+        names = [" ".join(person(rnd)) for _ in range(300)]
+        idx = U.translit_index(names)
+        for n in names[:120]:
+            first, last = n.split(" ", 1)
+            sur = rnd.choice([last.replace("a", "ya", 1), last[:1] + "q" + last[2:], last + "h"])
+            q = f"{sur.capitalize()} {first[0]}."
+            got = {m for m, _t in U.translit_candidates(q, idx)}
+            want = {m for m in names if U.translit_match(q, m)}
+            self.assertEqual(got, want, q)
+
+    def test_candidates_agree_with_match(self):
+        rnd = random.Random(24)
+        names = [" ".join(person(rnd)) for _ in range(300)]
+        names += [n.replace("a", "ya", 1) for n in names[:100]]
+        idx = U.translit_index(names)
+        for q in names[:150]:
+            got = {n for n, _t in U.translit_candidates(q, idx)}
+            want = {n for n in names if n != q and U.translit_match(q, n)}
+            self.assertEqual(got, want, q)
+            for n in got:                                        # симетрія саме на парах-кандидатах (A і B)
+                self.assertEqual(U.translit_match(q, n), U.translit_match(n, q), (q, n))
+
+
 def price(rnd: random.Random) -> float:
     return rnd.randint(101, 2000) / 100
 

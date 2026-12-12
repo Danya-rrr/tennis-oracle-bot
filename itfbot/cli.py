@@ -29,8 +29,10 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   fill          - свіжі матчі гравчинь-кандидаток (Apify, платно) разом з кефами на тотал; auto --fill-usd 1 робить це щодня
   import-flashscore - додати результати зі скрапера (з кваліфікацією) у базу
   research-add  - додати в базу матчі, внесені вручну (CSV); після цього потрібен build
-  research-itf  - текст сторінки гравчині з сайту ITF (скопійований вручну) -> рядки research_add.csv, без мережі
+  research-itf  - тексти сторінок гравчинь із сайту ITF (файли чи папка) -> рядки research_add.csv, без мережі
   find / alias  - знайти гравчиню за частиною імені / прив'язати написання з букмекера до імені в базі
+  name-link     - рішення власника: «X — та сама гравчиня, що Y у базі» (або --other — інша); name_links.csv
+  names-check   - пари транслітерацій серед жіночих імен бази з доказами (лише друк)
   data-quality  - покриття бази за місяцями й оцінка історії гравчинь
 
 ПЕРЕВІРКИ:
@@ -71,6 +73,7 @@ from .journals.core_log import core_review_cmd
 from .journals.positions import pos_cmd, pos_result_cmd, pos_review_cmd
 from .journals.predictions import pred_review_cmd
 from .model import build
+from .names_check import name_link_cmd, names_check_cmd
 from .players import alias_cmd
 from .preflight import preflight_cmd
 from .research import FRESH_DAYS, research_add_cmd, research_cmd
@@ -262,8 +265,8 @@ def _add_research(sub):
     p = _command(sub, "research-itf", research_itf_cmd,
                  help="текст сторінок гравчинь із сайту ITF -> рядки research_add.csv і research_add_junior.csv "
                       "(без мережі; далі forecast)")
-    p.add_argument("file", help="TXT: сторінка (кілька сторінок підряд) гравчині ITF World Tennis Tour, скопійована "
-                                "цілком (Ctrl+A, Ctrl+C)")
+    p.add_argument("files", nargs="+", help="TXT-файли або папки (з папки — усі *.txt за абеткою): сторінка (кілька "
+                                           "сторінок підряд) гравчині ITF World Tennis Tour, скопійована цілком")
     p.add_argument("--dry", action="store_true", help="лише показати рядки, нічого не записувати")
 
 
@@ -325,6 +328,14 @@ def _add_data(sub):
     p.add_argument("query")
     p = _command(sub, "alias", alias_cmd, help="прив'язати написання з букмекера до імені в базі")
     p.add_argument("alias"); p.add_argument("name")
+    p = _command(sub, "name-link", name_link_cmd,
+                 help="рішення власника: та сама гравчиня, що в базі (або --other — інша) -> name_links.csv")
+    p.add_argument("name", help="написання з розкладу, контори чи сторінки ITF")
+    p.add_argument("base_name", help="ім'я в базі")
+    p.add_argument("--other", action="store_true", help="це ІНША гравчиня: кандидата більше не пропонувати")
+    p = _command(sub, "names-check", names_check_cmd,
+                 help="пари транслітерацій серед жіночих імен бази з доказами (лише друк)")
+    p.add_argument("--names", nargs="+", help="перевірити ці імена проти бази")
     p = _command(sub, "data-quality", dq_status_cmd, help="покриття бази за місяцями й оцінка історії гравчинь (потрібен dq.json від build)")
     p.add_argument("--player", action="append"); p.add_argument("--date", default="", help="РРРРММДД, за замовч. кінець бази")
 

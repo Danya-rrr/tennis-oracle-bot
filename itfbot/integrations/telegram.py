@@ -340,9 +340,26 @@ def _tg_select(top: list[dict]) -> tuple[list[dict], dict]:
     return sorted(best[:TG_MAX_MATCHES], key=_start_key), rel
 
 
-def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, tax: float, today: int) -> list[str]:
+def _names_ru(named: dict[str, list[tuple[str, str, int]]] | None) -> list[str]:
+    """Строки сводки об именах расписания, которых нет в базе, но есть похожее написание (name_links.hints): кандидат и
+    команда name-link. Бот кандидата не подставляет, решение записывает владелец. Без кандидатов — []."""
+    if not named:
+        return []
+    out = [f"❓ Имена под вопросом: {len(named)} — нет в базе, есть похожее написание; модель считает их новичками. "
+           "Проверь и запиши решение до прогноза:"]
+    for nm, found in named.items():
+        alts = "; ".join(f"«{n}» ({k} м.{', отличие в 1 букву' if t == 'B' else ''})" for n, t, k in found[:3])
+        first = found[0][0]
+        out.append(f"• «{nm}» — похоже на {alts}. Та же: name-link \"{nm}\" \"{first}\"; "
+                   f"другая: name-link \"{nm}\" \"{first}\" --other")
+    return out
+
+
+def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, tax: float, today: int,
+                 names: dict[str, list[tuple[str, str, int]]] | None = None) -> list[str]:
     """Сводка дня (первое сообщение) + по сообщению на матч в порядке начала. -> [текст, ...].
-    n_weak, n_out, tax остаются в подписи для вызова из core_cmds: в сообщениях без кэфов они не нужны."""
+    n_weak, n_out, tax остаются в подписи для вызова из core_cmds: в сообщениях без кэфов они не нужны.
+    names — имена под вопросом (core_cmds.name_hints): строки в сводке, только если они есть."""
     late = today - ctx["day"]
     sel, rel = _tg_select(top)
     head = [f"🎾 ITF · прогнозы на {DAY_RU[datetime.date.fromordinal(today).weekday()]} {_dstr(today)[:5]}",
@@ -353,6 +370,7 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
     gaps = _db_gaps(ctx)
     if gaps:
         head.append(f"⚠ В базе почти нет матчей за {gaps}")
+    head += _names_ru(names)
     if not sel:
         head.append("Подходящих пар «сильная против слабой» нет — по этому расписанию прогнозов нет.")
         return ["\n".join(head)]

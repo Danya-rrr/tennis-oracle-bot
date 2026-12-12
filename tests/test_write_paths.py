@@ -40,6 +40,9 @@ REVIEWED = {
     "itfbot/ledger.py:append_record": "match_xref.jsonl (шлях від виклику), лише дописування",
     "itfbot/matchid.py:_append": "match_xref.jsonl",
     "itfbot/model.py:build": "model.json / dq.json",
+    "itfbot/name_links.py:append_link":
+        "name_links.csv у корені — рішення власника про написання імен (name-link): текст файлу як був + рядок у кінець "
+        "(atomic_write)",
     "itfbot/players.py:append_alias": "aliases.csv",
     "itfbot/research.py:ensure_template": "research_add.csv у корені, лише шапка (atomic_new_csv, наявний не перезаписує)",
     "itfbot/research.py:ensure_junior_template":

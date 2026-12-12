@@ -1,7 +1,7 @@
 """Core Engine: оцінка одного матчу, друк картки, зіставлення імен."""
-import datetime, json, math, re, sys
+import datetime, json, math, os, re, sys
 
-from .. import calibration as _cal, config as _config, model
+from .. import calibration as _cal, config as _config, model, name_links as _nl
 from ..config import (
     CAT_NAMES, CAT_W, CF_NAMES, CORE_HCP, CORE_LINES, CORE_MIN_EDGE, CORE_MIN_SCORE, CORE_MIN_SHARE, DAY_UA,
     DEFAULT_TAX, FAV_MIN_N, FULL_SHIFT, MAX_STAKE_PCT, ODDS_HI, ODDS_LO, PRIO_DAYS, PUSH_REFUND_FULL, STALE_DAYS, SURFACES, WIN_TAX_FROM,
@@ -13,10 +13,10 @@ from .distributions import (
 from . import markets as _markets
 from .scoring import _ftxt, core_score, core_total
 from .state import Core, NoCore, NoPrior, P_LAST, P_N, _dstr, _me, _side_full, core_x
-from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, slug_pick, swap_order
+from ..integrations.flashscore import _fs_cands, _fs_index, _fs_parse_name, _name_words, slug_pick, swap_order
 from ..model import load_model
 from ..players import load_aliases
-from ..util import _truthy, level_group
+from ..util import _truthy, level_group, translit_match
 
 
 def core_ctx(model_path=None, dq_path=None):
@@ -527,20 +527,75 @@ def _core_index(ctx):
     ctx["low"] = low
 
 
+def _ctx_links(ctx: dict) -> _nl.Links:
+    """Рішення власника (name_links.csv) з кешем у ctx: файл перечитується, лише коли змінився (шлях, mtime, розмір),
+    тож name-link, записаний після побудови ctx, діє одразу."""
+    p = _config.NAME_LINKS_FILE
+    try:
+        st = os.stat(p)
+        sig = (p, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (p, None, None)
+    if "_links" not in ctx or ctx.get("_links_sig") != sig:
+        ctx["_links"] = _nl.load_links_safe(p) if sig[1] is not None else _nl.Links()
+        ctx["_links_sig"] = sig
+        if ctx["_links"].error:                      # битий файл не зупиняє розбір імен: рішень просто немає
+            print(f"⚠ {ctx['_links'].error}", file=sys.stderr)
+    return ctx["_links"]
+
+
+def _owner_same(name: str, ctx: dict) -> str | None:
+    """Ім'я бази, яким власник підтвердив name (name-link, рішення same), якщо воно є в базі; інакше None."""
+    base = _nl.same_as(name, _ctx_links(ctx))
+    return ctx["low"].get(base.strip().lower()) if base else None
+
+
+def _slug_allows(nm: str, own: str, slug: str | None) -> bool:
+    """Чи діє рішення власника для скороченого імені розкладу ('Ivanova M.' same 'Maria Ivanova') при slug Apify: ні,
+    якщо slug явно про іншу людину ('ivanova-margarita') — не підходить ні словами (slug_pick), ні іншою
+    транслітерацією ('iushchenko-valeriia-2' і 'Valeriya Yushchenko' — та сама). Повне ім'я розкладу slug лише
+    повторює, а власник зв'язав саме його (зокрема при зміні прізвища): там рішення діє завжди, як і без slug."""
+    if not _fs_parse_name(nm)[1]:
+        return True
+    sp = slug_pick([own], slug)
+    if sp is None or sp[0] or translit_match(" ".join(_name_words(str(slug).replace("-", " "))), own):
+        return True
+    print(f"⚠ name-link «{nm}» -> «{own}» не застосовано: slug «{slug}» — інша людина", file=sys.stderr)
+    return False
+
+
+def translit_hint(name: str, ctx: dict) -> list[tuple[str, str, int]]:
+    """Кандидати з бази для імені в іншій транслітерації ('Daria Volkova' -> 'Darya Volkova'): [(ім'я, 'A'|'B',
+    матчів)] — лише показати власнику, рішення він записує через name-link. Ім'я з бази або вже
+    підтверджене (same) — без кандидатів, відхилені пари (other) — без них; скорочене ('Kokotukha D.') — за словами
+    прізвища (util.translit_short_match). Жіночі імена з лічильниками живуть у ctx
+    одним dict: на ньому тримається кеш індексу name_links.hints."""
+    counts = ctx.get("_w_counts")
+    if counts is None:
+        elo, pt = ctx["elo"], ctx["pt"]
+        counts = ctx["_w_counts"] = {k: n for k, n in elo.n.items() if pt.get(k) in (None, "W")}
+    return _nl.hints(name, counts, cache=ctx, links=_ctx_links(ctx))
+
+
 def core_resolve_fs(name: str, ctx: dict, slug: str | None = None) -> tuple[str, str]:
     """Ім'я з розкладу Flashscore -> (ім'я в базі, статус). ok = збіг однозначний; heur = найімовірніша з кількох тезок;
     none = у базі немає; amb = кілька тезок, вибрати неможливо.
     slug (Apify homePlayerSlug, 'sharma-anandita') вибирає серед кількох повних тезок (T-023): підходить одна — ok (лише
     вкладенням слів, 'Ji Lee' при 'lee-ji-eun' — heur); жодна — скорочений запис бази ('Sharma A.', heur: туди імпорт писав
     нерозпізнаних), а без нього none (іншої людини в базі немає); кілька — далі звичайний вибір серед них. Одна повна тезка
-    зі скороченим записом: slug, що впевнено їй підходить, дає ok, інакше — звичайний вибір; одну тезку slug не відкидає."""
+    зі скороченим записом: slug, що впевнено їй підходить, дає ok, інакше — звичайний вибір; одну тезку slug не відкидає.
+    Рішення власника (name-link, same; 11.12.2026) важливіше за все це: його ім'я бази — ok, і для скорочених імен,
+    якщо slug не про іншу людину (_slug_allows)."""
     idx, low, prof = ctx["idx"], ctx["low"], ctx["C"].prof
     nm = name.strip()
+    own = _owner_same(nm, ctx)
+    if own and _slug_allows(nm, own, slug):
+        return own, "ok"
     alt = swap_order(nm, low, ctx["elo"].n)          # 'Mushika Mio' -> 'Mio Mushika': інший порядок слів, основна історія
     if alt:
         return alt, "ok"
     to = (ctx.get("merged") or {}).get(nm.lower())  # злите в build (data.merge_copies): 'Mediorreal A. V.' -> повне ім'я
-    if to and to.lower() in low:
+    if to and to.lower() in low and low[to.lower()] != own:   # own тут — рішення, яке slug відхилив: не через злиття
         return low[to.lower()], "ok"
     exact = low.get(nm.lower())
     sur, ini = _fs_parse_name(nm)
@@ -590,6 +645,9 @@ def core_resolve_any(q, ctx):
     """Ім'я, введене руками ('Blinkova', 'Anna Blinkova', 'Blinkova A.') -> (ім'я, статус, кандидати)."""
     low = ctx["low"]
     q = q.strip()
+    own = _owner_same(q, ctx)                        # рішення власника (name-link, same) — раніше за евристики
+    if own:
+        return own, "ok", []
     alt = swap_order(q, low, ctx["elo"].n)           # як у розкладі: 'Mushika Mio' -> 'Mio Mushika', а не 4 матчі
     if alt:
         return alt, "ok", []

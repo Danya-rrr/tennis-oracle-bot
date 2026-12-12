@@ -10,6 +10,8 @@ DQ_FILE = os.path.join(HERE, "dq.json")                # покриття баз
 SECRET_SOURCES = (("APIFY_TOKEN", ".apify_token"), ("ODDSPAPI_KEY", ".oddspapi_key"), ("TELEGRAM_TOKEN", ".telegram_token"),
                   ("CITO_API_KEY", ".cito_key"))
 ALIASES_FILE = os.path.join(HERE, "aliases.csv")
+# рішення власника про написання імен (11.12.2026): «та сама гравчиня, що в базі» / «інша»; пише лише name-link
+NAME_LINKS_FILE = os.path.join(HERE, "name_links.csv")
 
 # Архів Sackmann для download: лише жіночі файли (бот — про жіночі ITF). Оригінальний репозиторій JeffSackmann/tennis_wta
 # віддає 404 (з 30.11.2026), тому — дзеркало Aneeshers/tennis-sackmann-archive (знімок 06.2026, CC BY-NC-SA 4.0; адресу

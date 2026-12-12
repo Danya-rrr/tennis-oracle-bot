@@ -1,5 +1,7 @@
 """Дрібні спільні допоміжні функції (розбір назв і дат, лінійна алгебра, log loss)."""
 import contextlib, datetime, functools, itertools, json, math, os, re, sys, unicodedata
+from collections import defaultdict
+from collections.abc import Iterable
 
 from . import config as _config
 from .config import DAY_UA
@@ -329,6 +331,156 @@ def _joined_same(ra: set, rb: set) -> bool:
     if len(ra) > 3 or len(rb) > 3:
         return False
     return bool({"".join(x) for x in itertools.permutations(ra)} & {"".join(x) for x in itertools.permutations(rb)})
+
+
+# Транслитерация (решение владельца 11.12.2026): одна теннисистка на ITF, в базе и у контор пишется по-разному
+# ('Daria'/'Darya', 'Kokotukha'/'Kokotuha', 'Iushchenko'/'Yushchenko'). Это только КАНДИДАТЫ: решает владелец
+# (name_links.csv), сами по себе имена не склеиваются и same_player не меняется.
+# y/j -> i раньше ie -> i: иначе 'Yelena' -> 'ielena', а 'Ielena' -> 'ilena' (порядок важен; 'iy' -> 'ii' -> 'i').
+_TRANSLIT = (("ks", "x"), ("kh", "h"), ("sh", "s"), ("ch", "c"), ("zh", "z"), ("th", "t"), ("ph", "f"), ("ck", "k"),
+             ("ou", "u"), ("y", "i"), ("j", "i"), ("w", "v"), ("ie", "i"))
+TRANSLIT_SHORT = 4               # слова короче сравниваются только точно: 'Zi'/'Ziyi', 'Ana'/'Anna' — часто разные люди
+TRANSLIT_TYPO = 6                # слово от 6 букв (после свёртки) — ещё одна опечатка: 'Jagadeo'/'Jagatdeo'
+
+
+def fold_words(name: str) -> list[str]:
+    """Слова имени без регистра, диакритики и знаков (как research_names.fold): 'Šťastná-Ńowak' -> [stastna, nowak]."""
+    s = _ascii(re.sub(r"['’`]", "", str(name))).lower().translate(_LATIN)
+    return re.sub(r"[^\w]+|_", " ", s).split()
+
+
+def translit_word(w: str) -> str:
+    """Свёртка вариантов латинской транслитерации одного слова (уже свёрнутого fold_words): kh/h, sh/s, ya/ia, j/i, w/v,
+    двойные буквы. 'yushchenko' и 'iushchenko' -> 'iuscenko'; 'kokotukha' и 'kokotuha' -> 'kokotuha'."""
+    for a, b in _TRANSLIT:
+        w = w.replace(a, b)
+    return re.sub(r"(.)\1+", r"\1", w)
+
+
+def _translit_words(name: str) -> list[str] | None:
+    """Свёрнутые слова полного имени или None: меньше двух слов или есть инициал ('Ivanova M.', 'Maria S Smith')."""
+    w = fold_words(name)
+    return w if len(w) >= 2 and all(len(t) > 1 for t in w) else None
+
+
+def _translit_same(x: str, y: str) -> bool:
+    if min(len(x), len(y)) < TRANSLIT_SHORT:
+        return x == y
+    return translit_word(x) == translit_word(y)
+
+
+def _translit_typo(x: str, y: str) -> bool:
+    tx, ty = translit_word(x), translit_word(y)
+    return min(len(x), len(y)) >= TRANSLIT_SHORT and tx[:1] == ty[:1] and min(len(tx), len(ty)) >= TRANSLIT_TYPO \
+        and _lev1(tx, ty)
+
+
+def translit_match(a: str, b: str) -> str:
+    """Два имени — возможно одна теннисистка в другой транслитерации. 'A' — все слова попарно совпадают после
+    translit_word (порядок любой); 'B' — кроме одного слова от TRANSLIT_TYPO букв с одной опечаткой. '' — нет,
+    в том числе для одинаковых после fold_words (регистр, дефис, порядок слов — это swap_order и merge_copies) и для
+    разного числа слов. Сокращённое и полное ('Kokotukha D.' и 'Dominika Kokotuha') — translit_short_match; два
+    сокращённых — ''. Совпадение не доказывает, что это один человек: 'Camila Romero'/'Camila Rodero' — B."""
+    wa, wb = _translit_words(a), _translit_words(b)
+    if not wa or not wb:
+        if wa and not wb:
+            return translit_short_match(b, a)
+        return translit_short_match(a, b) if wb and not wa else ""
+    if len(wa) != len(wb) or sorted(wa) == sorted(wb):
+        return ""
+    typo, left = _pair_words(wa, wb)
+    if not typo:
+        return "A"
+    return "B" if len(typo) == 1 and _translit_typo(typo[0], left[0]) else ""
+
+
+def _pair_words(wa: list[str], wb: list[str]) -> tuple[list[str], list[str]]:
+    """Слова wa без пары в wb по _translit_same и оставшиеся слова wb."""
+    left, typo = list(wb), []
+    for x in wa:
+        y = next((y for y in left if _translit_same(x, y)), None)
+        if y is None:
+            typo.append(x)
+        else:
+            left.remove(y)
+    return typo, left
+
+
+def _short_parts(name: str) -> tuple[list[str], list[str]] | None:
+    """'Kokotukha D.' -> (['kokotukha'], ['d']): слова и инициалы сокращённого имени; None — не сокращённое или в
+    фамилии нет слова от TRANSLIT_SHORT букв ('Li M.', 'Ng A.' — слоги и частицы путаются)."""
+    w = fold_words(name)
+    sur, ini = [t for t in w if len(t) > 1], [t for t in w if len(t) == 1]
+    if not ini or not sur or not any(len(t) >= TRANSLIT_SHORT for t in sur):
+        return None
+    return sur, ini
+
+
+def translit_short_match(short: str, full: str) -> str:
+    """Сокращённое имя расписания и полное имя базы: слова фамилии сокращённого попарно совпадают со словами полного
+    после translit_word ('A'; одно длинное слово с опечаткой — 'B'), а каждый инициал — первая буква (до или после
+    свёртки, у обоих) другого, ещё не занятого слова полного: 'J.' и 'Yulia', 'P.' и 'Philippa'. Фамилия буквально та
+    же — '' (это обычное сопоставление core_resolve_fs; свёртка одного инициала дала бы 'Ivanova Y.' всех Irina)."""
+    parts, wf = _short_parts(short), _translit_words(full)
+    if not parts or not wf or len(wf) <= len(parts[0]):
+        return ""
+    sur, ini = parts
+    if all(x in wf for x in sur):
+        return ""
+    typo, left = _pair_words(sur, wf)
+    if len(typo) > 1:
+        return ""
+    if typo:
+        hit = next((y for y in left if _translit_typo(typo[0], y)), None)
+        if hit is None:
+            return ""
+        left.remove(hit)
+    for c in ini:
+        y = next((y for y in left if {c, translit_word(c)} & {y[:1], translit_word(y)[:1]}), None)
+        if y is None:
+            return ""
+        left.remove(y)
+    return "B" if typo else "A"
+
+
+def translit_index(names: Iterable[str]) -> dict[tuple, set[str]]:
+    """Индекс для translit_candidates: ключ полного имени, ключи без одного слова, а для сокращённых имён — каждое
+    слово, его первые и последние три буквы после свёртки -> полные имена (одна опечатка не задевает обе тройки
+    слова от TRANSLIT_TYPO букв)."""
+    idx: dict[tuple, set[str]] = defaultdict(set)
+    for n in names:
+        w = _translit_words(n)
+        if w:
+            k = sorted(translit_word(t) for t in w)
+            idx[("A", *k)].add(n)
+            for i in range(len(k)):
+                idx[("B", len(k), *k[:i], *k[i + 1:])].add(n)
+            for t in k:
+                idx[("W", t)].add(n)
+                idx[("P", t[:3])].add(n)
+                idx[("S", t[-3:])].add(n)          # опечатка в начале слова: 'Kocotukha' ищется по концу
+    return idx
+
+
+def translit_candidates(name: str, idx: dict[tuple, set[str]]) -> list[tuple[str, str]]:
+    """Полные имена индекса, которые могут быть той же теннисисткой в другой транслитерации: [(имя, 'A'|'B')],
+    сначала A. Для сокращённого имени ('Kokotukha D.') — по словам фамилии (translit_short_match)."""
+    w = _translit_words(name)
+    if w:
+        k = sorted(translit_word(t) for t in w)
+        pool = set(idx.get(("A", *k), ()))
+        for i in range(len(k)):
+            pool |= idx.get(("B", len(k), *k[:i], *k[i + 1:]), set())
+    else:
+        parts = _short_parts(name)
+        if not parts:
+            return []
+        pool = set()
+        for t in parts[0]:
+            tw = translit_word(t)
+            pool |= idx.get(("W", tw), set()) | idx.get(("P", tw[:3]), set()) | idx.get(("S", tw[-3:]), set())
+    out = [(n, t) for n in pool if n != name for t in [translit_match(name, n)] if t]
+    return sorted(out, key=lambda x: (x[1], x[0]))
 
 
 def utf8_stdio() -> None:

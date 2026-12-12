@@ -1,10 +1,11 @@
 """Імпорт результатів зі скрапера Flashscore і зіставлення скорочених імен."""
 import csv, datetime, os, re, sys
 from collections import defaultdict
+from collections.abc import Iterable
 
 from .. import model
 from ..config import DATA_DIR, MODEL_FILE
-from ..data import _day, load_matches
+from ..data import _day, load_matches, parse_sets
 from ..model import load_model
 from ..util import (_LATIN, _ascii, _truthy, _words_pair_up, atomic_new_csv, atomic_write, load_items, name_rotations,
                     same_player)
@@ -173,6 +174,45 @@ def _fuzzy_dup(by_sets, score, day, wn, ln, same):
     return any(abs(day - d) <= 3 and same(wn, w) and same(ln, l) for d, w, l in by_sets.get(key, ()))
 
 
+REPEAT_DAYS = 10            # вікно дублів «та сама пара» (імпорт, research-add)
+
+
+def match_sig(sets: list | None, status: str) -> object:
+    """Рахунок для порівняння двох записів одного матчу: сети з боку переможниці (матч-тай-брейк — (1, 0), як
+    data.parse_sets з mtb; тай-брейк сету не враховується), 'RET' (сети недограного матчу не порівнюються: у базі їх
+    обнулено), 'W/O' або None (рахунок не розібрано). status — 'retired', 'walkover' або ''."""
+    if status in ("retired", "walkover"):
+        return "RET" if status == "retired" else "W/O"
+    return tuple(sets) if sets else None
+
+
+def score_sig(score: str) -> object:
+    """match_sig для рядка рахунку файлу ('6-1 6-2', '6-2 1-0 RET', 'W/O'), з боку переможниці."""
+    s = (score or "").upper()
+    status = "walkover" if "W/O" in s or s.strip() == "WO" else "retired" if "RET" in s else ""
+    return match_sig(parse_sets(score, True), status)
+
+
+def _same_round(a: str, b: str) -> bool:
+    """Раунди не суперечать: однакові, якийсь невідомий, або 'Q' (раунд кваліфікації невідомий) проти 'Q1…Q3' — не проти
+    'QF' (чвертьфінал щасливої лузерки того самого тижня — інший матч)."""
+    a, b = (a or "").strip().upper(), (b or "").strip().upper()
+    return not a or not b or a == b or "Q" in (a, b) and all(re.fullmatch(r"Q\d?", x) for x in (a, b))
+
+
+def is_repeat(seen: Iterable[tuple[int, str, object, str]], day: int, winner: str, sig: object,
+              by_score: bool = True, rnd: str = "") -> bool:
+    """Чи є серед записів тієї самої пари seen [(день ordinal, переможниця, match_sig, раунд)] цей матч: у межах
+    ±REPEAT_DAYS. by_score (research-add, 11.12.2026) — ще й та сама переможниця й той самий рахунок, або той самий
+    день і раунд не інший (дата сторінки ITF і Sackmann — понеділок тижня турніру: інший запис рахунку чи переплутана
+    переможниця — копія; Q і R32 того самого тижня — щасливий лузер, два матчі); нерозібраний рахунок (None) з
+    будь-якого боку — лише за датою, як раніше. Реванш на сусідньому тижні (на сторінці ITF рівно 7 днів) — інший матч."""
+    return any(abs(d - day) <= REPEAT_DAYS
+               and (not by_score or s is None or sig is None or (w, s) == (winner, sig)
+                    or d == day and _same_round(r, rnd))
+               for d, w, s, r in seen)
+
+
 def _read_results(path: str) -> list[dict]:
     if not os.path.exists(path):
         sys.exit(f"Файлу {path} немає")
@@ -185,7 +225,8 @@ def _read_results(path: str) -> list[dict]:
 def import_flashscore_cmd(a):
     """a.file — JSON або CSV зі скрапера. Необов'язкові (research-add): a.items — уже готові матчі замість файлу,
     a.tag — мітка в назві нового CSV ('fs' -> wta_matches_fs_<дата>.csv; має починатись з 'fs': так load_matches знає,
-    що дата точна); a.manual — імена вже строго зіставлені (тут не вгадуються), а раунд береться з roundCode;
+    що дата точна); a.manual — імена вже строго зіставлені (тут не вгадуються), раунд береться з roundCode, а дубль
+    тієї самої пари в базі — лише той самий матч (is_repeat by_score);
     a.wta_levels — рівні WTA (I, P, PM, G) у полі level уже перевірено (tools/import_wta.py): приймаються, як у manual,
     а імена зіставляються звичайно. Без нього (Cito, Apify) рівень — як раніше."""
     items = getattr(a, "items", None)
@@ -207,13 +248,14 @@ def import_flashscore_cmd(a):
     seen_path = os.path.join(DATA_DIR, ".fs_seen")
     seen = set(open(seen_path).read().split()) if os.path.exists(seen_path) else set()
     # існуючі матчі (щоб не рахувати двічі те, що вже є в базі Sackmann)
-    existing = defaultdict(list)
+    existing = defaultdict(list)         # пара -> [(день, переможниця, match_sig, раунд)]; рахунок порівнює лише manual
     by_sets = defaultdict(list)          # рахунок з боку переможниці -> [(день, переможниця, суперниця)]: дублі з іншим написанням імен
     for m in load_matches():
         dm = _day(m["date"])                    # дата-«20240231» з бази не валить імпорт: такий рядок у порівнянні не бере участі
         if dm is None:
             continue
-        existing[frozenset((m["w"], m["l"]))].append(dm)
+        sig = match_sig(m["sets"], "retired" if m["ret"] else "")
+        existing[frozenset((m["w"], m["l"]))].append((dm, m["w"], sig, m["rd"]))
         if m["sets"]:
             by_sets[tuple(m["sets"])].append((dm, m["w"], m["l"]))
 
@@ -273,7 +315,8 @@ def import_flashscore_cmd(a):
             st["некоректна дата"] += 1
             print(f"⚠ Запис пропущено: неможлива дата {it.get('date')!r} ({wn} - {ln}).")
             continue
-        if any(abs(dd - x) <= 10 for x in existing.get(frozenset((wn, ln)), [])):
+        # research-add (manual): реванш тієї самої пари в межах 10 днів — інший матч (is_repeat); Cito, Apify — як раніше
+        if is_repeat(existing.get(frozenset((wn, ln)), ()), dd, wn, score_sig(score), manual, it.get("roundCode", "")):
             st["вже є в базі Sackmann"] += 1; continue
         if score not in ("W/O",) and _fuzzy_dup(by_sets, score, dd, wn, ln, same_player):
             st["вже є під іншим написанням імен"] += 1; continue

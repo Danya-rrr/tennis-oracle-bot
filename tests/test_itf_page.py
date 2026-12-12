@@ -1,9 +1,10 @@
 """research-itf: текст сторінки гравчині з сайту ITF -> рядки research_add.csv. Фікстура — у форматі зразка власника
 (08.12.2026), імена вигадані. Мережі немає: команда сайт не відкриває."""
-import codecs, csv, datetime, glob, io, os, random, unittest
+import argparse, codecs, contextlib, csv, datetime, glob, io, os, random, unittest
 
-from helpers import FAV_A, ModelCase, run_cli
+from helpers import FAV_A, ModelCase, TmpCase, run_cli
 from itfbot import itf_page as ip
+from itfbot import name_links as L
 from itfbot import research
 from itfbot import research_names as nm
 from itfbot.data import parse_score
@@ -307,7 +308,9 @@ def convert(text, base=None, today=TODAY):
     return ip.convert(pages, base or nm.index({FAV_A: 50}), today)
 
 
-class Names(unittest.TestCase):
+class Names(TmpCase):
+    """TmpCase: name_links.csv з кореня проєкту не читається (індекс без links читає його з config.NAME_LINKS_FILE)."""
+
     def test_glued_names(self):
         cases = {
             "MirianaTona": "Miriana Tona",
@@ -473,7 +476,7 @@ class Score(unittest.TestCase):
             self.assertEqual(parse_score(got, mtb=True), (total, len(sets)), got)
 
 
-class Pages(unittest.TestCase):
+class Pages(TmpCase):
     def test_rows_reasons_and_dedup_between_pages(self):
         res = convert(PAGE_A + PAGE_B)
         self.assertEqual(as_tuples(res.rows["adult"]), EXPECTED)
@@ -539,6 +542,180 @@ class Pages(unittest.TestCase):
 
     def test_no_page_header(self):
         self.assertEqual(ip.split_pages(["W15 Belem", "21 Sep to 27 Sep 2026"]), [])
+
+
+def block(name, week, matches, draw="Main Draw", ttype="ITF World Tennis Tour"):
+    """Блок турніру у форматі сторінки ITF: matches — [(коло, W|L, суперниця як на сторінці, сети через пробіл)]."""
+    out = [name, week, "City/Town: X", "Nation:", "ESP", f"Tournament type: {ttype}", "Surface: Clay", f"Draw: {draw}",
+           "Type: Singles", "Entry: DA"]
+    for rnd, res, opp, sets in matches:
+        out += [rnd, res, "H2H", "v", "ESP", opp, *sets.split()]
+    return out
+
+
+def page(player, *blocks, junior=False):
+    head = f"{player} {'Juniors' if junior else 'Women' + chr(39) + 's'} Singles Overview"
+    return "\n".join([head] + [x for b in blocks for x in b]) + "\n"
+
+
+ROUSSOU = page("Fani Roussou", block("W15 Heraklion", "02 Jun to 08 Jun 2025", [
+    ("Quarter-final", "L", "ZoeLast", "2-6 2-6"), ("2nd Round", "W", "AnnaBlinkova", "6-2 6-2"),
+    ("1st Round", "W", "IrisPalmer", "6-1 6-1")]))
+
+
+def checked(text, base, known=frozenset()):
+    res = convert(text, base)
+    new = {k: sorted(v, key=ip._order) for k, v in res.rows.items()}
+    return res, ip.check_names(new, base, res.declared, set(known))
+
+
+class OwnerNames(TmpCase):
+    """Скорочений запис у базі, транслітерації й рішення власника name_links (11.12.2026)."""
+
+    def test_page_player_with_only_abbreviated_record_is_written_in_full_with_new(self):
+        base = nm.index({FAV_A: 50, "Roussou F.": 1})
+        res, chk = checked(ROUSSOU, base)
+        self.assertIn("лише скорочений запис Roussou F. (матчів: 1)", res.lines[0])
+        self.assertEqual(res.declared, {"Fani Roussou"})
+        got = {(r["winner"], r["loser"], r["new"]) for r in chk.rows["adult"]}
+        self.assertEqual(got, {("Zoe Last", "Fani Roussou", "loser"), ("Fani Roussou", FAV_A, "winner"),
+                               ("Fani Roussou", "Iris Palmer", "winner")})
+        self.assertEqual((chk.bad, chk.asks), ([], {}))
+        self.assertIn("Fani Roussou", chk.fresh)
+
+    def test_abbreviation_that_fits_another_full_name_or_full_near_record_goes_to_owner(self):
+        for other, kind in (("Fiona Roussou", "S"), ("Fani Maria Roussou", "L")):
+            base = nm.index({FAV_A: 50, "Roussou F.": 1, other: 4} if kind == "S" else {FAV_A: 50, other: 4})
+            res, chk = checked(ROUSSOU, base)
+            self.assertEqual(res.declared, set(), other)
+            self.assertEqual(chk.rows["adult"], [], other)
+            want = "Roussou F." if kind == "S" else other
+            self.assertEqual(chk.asks["Fani Roussou"], [(want, kind, base.count[want])], other)
+            self.assertEqual(len(chk.held["Fani Roussou"]), 3)
+            self.assertIn('name-link "Fani Roussou" "' + want + '"', "\n".join(ip.ask_lines(chk)))
+
+    def test_abbreviated_record_candidate_offers_only_new_player(self):
+        """Вид S: у базі лише «Roussou F.», якому підходить ще одна повна тезка. same на скорочення змішав би історію
+        двох людей — пропонується лише --other (повне ім'я з new) з поясненням."""
+        base = nm.index({FAV_A: 50, "Roussou F.": 1, "Fiona Roussou": 4})
+        _res, chk = checked(ROUSSOU, base)
+        line, = ip.ask_lines(chk, base)
+        self.assertIn('name-link "Fani Roussou" "Roussou F." --other', line)
+        self.assertNotIn('name-link "Fani Roussou" "Roussou F.";', line)
+        self.assertNotIn("Та сама:", line)
+        self.assertIn("Fiona Roussou (матчів: 4)", line)
+        self.assertIn("лише якщо він однозначний", line)
+        self.assertNotIn("Та сама:", "\n".join(ip.ask_lines(chk)))                    # і без base
+        # суперниця, чий однозначний скорочений запис build зіллє: same не змішує людей — звичайне питання
+        opp = page(FAV_A, block("W15 Kyiv", "04 May to 10 May 2026",
+                                [("1st Round", "W", "KaterynaDiatlova", "6-1 6-1")]))
+        one = nm.index({FAV_A: 50, "Diatlova K.": 7})
+        _res, chk = checked(opp, one)
+        self.assertEqual(chk.asks, {"Kateryna Diatlova": [("Diatlova K.", "S", 7)]})
+        line, = ip.ask_lines(chk, one)
+        self.assertIn("Та сама:", line)
+        self.assertIn('name-link "Kateryna Diatlova" "Diatlova K.";', line)
+        L.append_link("Fani Roussou", "Roussou F.", L.OTHER)
+        _res, chk = checked(ROUSSOU, nm.index(dict(base.count)))
+        self.assertEqual(chk.asks, {})
+        self.assertEqual({r["new"] for r in chk.rows["adult"] if "Fani Roussou" in (r["winner"], r["loser"])},
+                         {"winner", "loser"})
+
+    def test_declared_only_if_build_merges_the_abbreviation(self):
+        """Одне правило з build: «Anna Filipa Roussou» теж підходить до «Roussou F.» (ініціал від будь-якого слова,
+        data.abbrev_fits_name), тож build запис не зіллє — research-itf не оголошує «Fani Roussou» сама, а питає."""
+        from itfbot.data import abbrev_fits_name
+        self.assertTrue(abbrev_fits_name("Roussou F.", "Anna Filipa Roussou"))
+        base = nm.index({FAV_A: 50, "Roussou F.": 1, "Anna Filipa Roussou": 7})
+        self.assertEqual(ip.abbrev_only("Fani Roussou", base), [])
+        res, chk = checked(ROUSSOU, base)
+        self.assertEqual(res.declared, set())
+        self.assertEqual(chk.asks["Fani Roussou"], [("Roussou F.", "S", 1)])
+        self.assertIn("Anna Filipa Roussou", ip.ask_lines(chk, base)[0])
+        self.assertEqual(ip.abbrev_only("Fani Roussou", nm.index({FAV_A: 50, "Roussou F.": 1})), ["Roussou F."])
+
+    def test_broken_name_links_file_is_a_warning(self):
+        """name_links.csv у cp1250 (Excel): research-itf розбирає сторінки без рішень, попередження одне."""
+        from unittest import mock
+        from itfbot import data
+        with open(self.path("name_links.csv"), "wb") as f:
+            f.write("name,base_name,decision,date\nŠárka Nováková,Sarka Novakova,same,2026-12-11\n".encode("cp1250"))
+        text = page(FAV_A, block("W15 Kyiv", "04 May to 10 May 2026", [
+            ("2nd Round", "W", "ValeriiaIushchenko", "6-3 6-3"), ("1st Round", "W", "IrisPalmer", "6-1 6-1")]))
+        with mock.patch.object(data, "_LINKS_WARNED", set()), contextlib.redirect_stdout(io.StringIO()) as out:
+            _res, chk = checked(text, nm.index({FAV_A: 50, "Valeriya Yushchenko": 284}))
+        self.assertEqual(out.getvalue().count("name_links.csv не прочитано"), 1)
+        self.assertEqual(chk.asks, {"Valeriia Iushchenko": [("Valeriya Yushchenko", "A", 284)]})
+
+    def test_translit_opponent_waits_then_same_or_other(self):
+        text = page(FAV_A, block("W15 Kyiv", "04 May to 10 May 2026", [
+            ("2nd Round", "W", "ValeriiaIushchenko", "6-3 6-3"), ("1st Round", "W", "IrisPalmer", "6-1 6-1")]))
+        counts = {FAV_A: 50, "Valeriya Yushchenko": 284}
+        _res, chk = checked(text, nm.index(counts))
+        self.assertEqual(chk.asks, {"Valeriia Iushchenko": [("Valeriya Yushchenko", "A", 284)]})
+        self.assertEqual([r["loser"] for r in chk.rows["adult"]], ["Iris Palmer"])    # решта сторінки пишеться
+        line, = ip.ask_lines(chk)
+        self.assertIn("«Valeriia Iushchenko» (рядків: 1)", line)
+        self.assertIn('name-link "Valeriia Iushchenko" "Valeriya Yushchenko" --other', line)
+        L.append_link("Valeriia Iushchenko", "Valeriya Yushchenko", L.SAME)
+        res, chk = checked(text, nm.index(counts))
+        self.assertEqual({r["loser"] for r in chk.rows["adult"]}, {"Valeriya Yushchenko", "Iris Palmer"})
+        self.assertIn("рішення name-link", "\n".join(res.renamed))
+        self.assertEqual(chk.asks, {})
+        L.append_link("Valeriia Iushchenko", "Valeriya Yushchenko", L.OTHER)        # пізніший рядок важить більше
+        _res, chk = checked(text, nm.index(counts))
+        row = next(r for r in chk.rows["adult"] if r["loser"] != "Iris Palmer")
+        self.assertEqual((row["loser"], row["new"]), ("Valeriia Iushchenko", "loser"))
+        self.assertIn("Valeriia Iushchenko", chk.fresh)
+
+    def test_longer_full_name_decided_by_owner(self):
+        text = page(FAV_A, block("W15 Kyiv", "04 May to 10 May 2026", [("1st Round", "W", "KarmanKaur Thandi",
+                                                                         "6-1 6-1")]))
+        counts = {FAV_A: 50, "Karman Thandi": 333}
+        _res, chk = checked(text, nm.index(counts))
+        self.assertEqual(chk.asks, {"Karman Kaur Thandi": [("Karman Thandi", "L", 333)]})
+        L.append_link("Karman Kaur Thandi", "Karman Thandi", L.OTHER)
+        _res, chk = checked(text, nm.index(counts))
+        self.assertEqual([(r["loser"], r["new"]) for r in chk.rows["adult"]], [("Karman Kaur Thandi", "loser")])
+
+    def test_junior_rows_of_player_whose_adult_rows_are_written(self):
+        text = page("Vittoria Vignolini", block("W15 Pula", "04 May to 10 May 2026", [
+            ("1st Round", "W", "AnnaBlinkova", "6-1 6-1")])) + page("Vittoria Vignolini", block(
+                "J60 Avignon", "06 Apr to 12 Apr 2025", [("1st Round", "W", "MiaJunior", "6-2 6-2")]), junior=True)
+        base = nm.index({FAV_A: 50})
+        _res, chk = checked(text, base)
+        self.assertEqual([r["loser"] for r in chk.rows["junior"]], ["Mia Junior"])
+        self.assertEqual(chk.bad, [])
+        jr = text[text.index("Vittoria Vignolini Juniors"):]
+        _res, chk = checked(jr, base)                                       # лише юніорська сторінка — як раніше
+        self.assertIn("жодної гравчині з бази", chk.bad[0][2])
+        _res, chk = checked(jr, base, known={"vittoria vignolini"})        # дорослі рядки вже є в research_add.csv
+        self.assertEqual(len(chk.rows["junior"]), 1)
+
+    def test_junior_level_from_tournament_type(self):
+        text = page(FAV_A, block("Roland Garros Junior Championships", "01 Jun to 07 Jun 2025",
+                                 [("1st Round", "W", "MiaJunior", "6-2 6-2")], ttype="JGS"),
+                    block("Les Petits As", "10 Feb to 16 Feb 2025", [("1st Round", "W", "EvaJunior", "6-1 6-1")],
+                          ttype="J500"),
+                    block("Old Juniors", "10 Feb to 16 Feb 2020", [("1st Round", "W", "OldJunior", "6-1 6-1")],
+                          ttype="Grade C"))
+        res = convert(text, nm.index({FAV_A: 50}))
+        self.assertEqual({r["tournament"] for r in res.rows["junior"]},
+                         {"Roland Garros Junior Championships", "Les Petits As"})
+        self.assertEqual(res.rows["adult"], [])
+        self.assertIn("не рівень ITF 1 (Old Juniors)", res.lines[1])
+
+    def test_files_and_folders(self):
+        os.makedirs(self.path("pages"))
+        for fn, text in (("b.txt", ROUSSOU), ("A.txt", PAGE_B), ("skip.csv", "x")):
+            with open(self.path("pages", fn), "w", encoding="utf-8") as f:
+                f.write(text)
+        got = ip.input_paths(argparse.Namespace(files=[self.path("pages"), self.path("pages", "b.txt")]))
+        self.assertEqual([os.path.basename(x) for x in got], ["A.txt", "b.txt", "b.txt"])
+        self.assertEqual(ip.input_paths(argparse.Namespace(file=self.path("pages", "b.txt"))),
+                         [self.path("pages", "b.txt")])
+        pages = ip.read_pages(got[:2])
+        self.assertEqual([(p.name, p.source) for p in pages], [("Isadora Sigrist", "A.txt"), ("Fani Roussou", "b.txt")])
 
 
 class Command(ModelCase):
@@ -639,6 +816,39 @@ class Command(ModelCase):
         self.assertEqual(code2, 0)
         self.assertIn("Нових матчів немає", out2)
 
+
+    def test_abbreviated_record_end_to_end_merges_in_build(self):
+        """«Roussou F.» з імпорту + сторінка «Fani Roussou»: research-itf пише повне ім'я з new, research-add не дублює
+        матч з імпорту (день матчу проти понеділка тижня), build зливає скорочений запис (_rename_abbrev, safe)."""
+        from itfbot.data import _name_stats, _rename_abbrev, load_matches
+        extra = self.path("data", "wta_matches_fs_abbr.csv")
+        self.addCleanup(lambda: os.path.exists(extra) and os.remove(extra))
+        with open(extra, "w", newline="", encoding="utf-8") as f:
+            f.write("tourney_date,tourney_name,tourney_level,surface,winner_name,loser_name,score\n"
+                    "20250607,W15 Heraklion,15,Clay,Roussou F.,Iris Palmer,6-1 6-1\n")
+        with open(self.txt, "w", encoding="utf-8") as f:
+            f.write(ROUSSOU)
+        out = self.run_itf()
+        self.assertIn("лише скорочений запис Roussou F.", out)
+        self.assertEqual({(r["winner"], r["new"]) for r in self.read(self.add)},
+                         {("Fani Roussou", "winner"), ("Zoe Last", "loser")})
+        code, out, err = run_cli("research-add", self.add)
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("під іншим записом гравчині (Iris Palmer — Roussou F.)", out)
+        self.assertIn("Додано матчів: 2", out)
+        ren = _rename_abbrev(_name_stats(load_matches()))
+        self.assertEqual(ren.get("Roussou F."), "Fani Roussou")
+
+    def test_folder_argument(self):
+        os.makedirs(self.path("pages"), exist_ok=True)
+        self.addCleanup(lambda: [os.remove(f) for f in glob.glob(self.path("pages", "*"))])
+        for fn, text in (("1.txt", PAGE_A), ("2.txt", PAGE_B)):
+            with open(self.path("pages", fn), "w", encoding="utf-8") as f:
+                f.write(text)
+        code, out, err = run_cli("research-itf", self.path("pages"), "--dry")
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("(1.txt, рядок 3)", out)
+        self.assertIn("2026-11-16,W35 Sao Paulo,Clay,Isadora Sigrist,Anna Blinkova,3-6 6-2 10-4,Q1,1,,", out)
 
 if __name__ == "__main__":
     unittest.main()

@@ -159,7 +159,8 @@ def _review_positions(last):
     if not bets:
         print(f"Твої реальні ставки: журнал порожній. Записуй їх через {_me()} pos ... і {_me()} pos-result ..., тоді тут буде порівняння з відбором бота.")
         return
-    tk = lambda t: {x for x in re.sub(r"[^\w\s]", " ", t.lower()).split() if len(x) > 2}
+    to_base = _resmatch.base_namer()
+    tk = lambda t: {x for x in re.sub(r"[^\w\s]", " ", to_base(t).lower()).split() if len(x) > 2}
     idx = [(_dord(int(r["match_day"].replace("-", ""))), tk(r["p1"]), tk(r["p2"]), r) for r in rows]
     G = {"відібрані ботом": [], "відхилені або виключені ботом": [], "поза журналом бота": []}
     for b in bets:
@@ -197,8 +198,7 @@ def core_review_cmd(a):
         dmin = min(r["match_day"] for r in need).replace("-", "")
         res = result_index(load_matches(), _date_shift(int(dmin), -4 * _resmatch.WINDOW_DAYS), merged_names())
         settled = _resmatch.settled_near(rows, need, lambda r: bool((r.get("total_games") or "").strip()))
-        found = _resmatch.assign(need, lambda r: res.get(frozenset((r["p1"], r["p2"])), []),   # матч бази — одній парі й дню
-                                 settled=settled)
+        found = _resmatch.assign_by_names(need, res, settled=settled)      # матч бази — одній парі й дню
         filled = 0
         for i, m in found.items():
             r = need[i]
@@ -219,9 +219,9 @@ def core_review_cmd(a):
             _write_core_log(rows, "w")
         print(f"Результатів знайдено в базі й дописано: {filled}. Без результату лишилось: {len(need) - filled} "
               f"(результати потрапляють у базу через auto або import-flashscore).")
-    last = {}
+    last, key = {}, _resmatch.pair_key(_resmatch.base_namer())      # один матч до і після name-link — останній рядок
     for r in rows:
-        last[(r["match_day"], frozenset((r["p1"], r["p2"])))] = r
+        last[(r["match_day"], key(r))] = r
     done = [r for r in last.values() if (r.get("total_games") or "").strip().isdigit()]
     print(f"Матчів у журналі: {len(last)} | з результатом: {len(done)}")
     _review_positions(last)

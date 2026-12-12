@@ -13,6 +13,7 @@ cff/cdf/cfd/cdd — 1-й сет / матч (F — фаворитка, D — сл
 """
 import csv, datetime, math, os, re
 from collections import defaultdict
+from collections.abc import Callable
 
 from .. import calibration as cal
 from .. import pick as _pick
@@ -20,6 +21,7 @@ from ..config import CORE_LINES, DEFAULT_TAX, FULL_SHIFT_ID, HERE, MODEL_FILE
 from ..core.match import _is_sel
 from ..core.state import _date_shift
 from ..data import load_matches
+from ..model import merged_names
 from . import resmatch as _resmatch
 from ..util import _toks, atomic_write, journal_lock, journal_locked, same_player   # noqa: F401 (_toks, same_player — для старих викликів P.*)
 
@@ -95,27 +97,29 @@ def _same_pair(r, a, b):
     return (same_player(r["p1"], a) and same_player(r["p2"], b)) or (same_player(r["p1"], b) and same_player(r["p2"], a))
 
 
-def _find(rows, day, a, b, pos=None):
-    """Индекс строки этого матча: сначала точное совпадение имён, затем нечёткое в тот же день. -> индекс или None."""
+def _find(rows, day, a, b, pos=None, to_base=None):
+    """Индекс строки этого матча: сначала точное совпадение имён, затем нечёткое в тот же день или та же пара по
+    решениям владельца name-link (to_base). -> индекс или None."""
     if pos is not None:
         i = pos.get(_key(day, a, b))
         if i is not None:
             return i
     for i, r in enumerate(rows):
-        if r["match_day"] == day and _same_pair(r, a, b):
+        if r["match_day"] == day and (_same_pair(r, a, b) or to_base and _resmatch.same_base_pair(to_base, r, a, b)):
             return i
     return None
 
 
 def merge_dups(rows):
-    """Склеивает строки одного матча под разными написаниями имён (та же дата и пара). Строка с результатом (в том
+    """Склеивает строки одного матча под разными написаниями имён (та же дата и пара: same_player или решение владельца
+    name-link — строка до решения записана как 'Masha Jankovic', после — 'Masa Jankovic'). Строка с результатом (в том
     числе RET) всегда побеждает строку без него; при равенстве остаётся прогноз, записанный до старта и последним.
     -> (строки, сколько убрано)."""
-    out, gone = [], 0
+    out, gone, to_base = [], 0, _resmatch.base_namer()
     rank = lambda x: (bool((x.get("total_games") or "").strip()), (x.get("late") or "") != "1", x.get("last_ts") or "",
                       _done(x))
     for r in rows:
-        j = next((i for i, o in enumerate(out) if o["match_day"] == r["match_day"] and _same_pair(o, r["p1"], r["p2"])), None)
+        j = _find(out, r["match_day"], r["p1"], r["p2"], to_base=to_base)
         if j is None:
             out.append(r)
             continue
@@ -191,12 +195,12 @@ def record(evs, now=None):
     now = now or datetime.datetime.now()
     ts, now_s = now.strftime("%Y-%m-%d %H:%M"), now.timestamp()
     new = upd = 0
-    mid = _model_id()
+    mid, to_base = _model_id(), _resmatch.base_namer()
     for ev in evs:
         md = datetime.date.fromordinal(ev["day"]).isoformat()
         m, mk = ev.get("meta") or {}, ev["mk"]
         late = m.get("ts") is not None and m["ts"] <= now_s
-        i = _find(rows, md, ev["n1"], ev["n2"], pos)
+        i = _find(rows, md, ev["n1"], ev["n2"], pos, to_base)
         if late and i is not None:                  # прогноз уже зафиксирован (до старта или первым после) — не трогаем
             continue
         r = {"match_day": md, "start": m.get("when", ""), "tournament": m.get("t", ""), "surface": ev.get("surf") or "",
@@ -234,6 +238,36 @@ def record(evs, now=None):
     return new, upd
 
 
+def _token_index(matches: list[dict], since: int) -> dict[str, list[dict]]:
+    """Слово фамилии -> женские матчи от since: в базе и в журнале имя может быть написано по-разному. Матч слитой
+    теннисистки (build: merge_copies, в т.ч. решение владельца name-link 'Kokotuha D.' -> 'Dominika Kokotukha') — один
+    объект со слитыми именами и сырыми в '_raw', найти его можно по словам обоих: журнал пишет имя, как его нашло
+    сопоставление, а сырая база остаётся сырой. Один объект на матч — иначе resmatch.assign отдал бы оригинал и копию
+    двум строкам (T-013). Карта — из model.json (core.merged): по ней же писались журналы; новая склейка действует после
+    build (auto делает его сам)."""
+    ren = merged_names()
+    res: dict[str, list[dict]] = defaultdict(list)
+    for m in matches:
+        if m["tour"] == "W" and m["date"] >= since:
+            w, l_ = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
+            mm = m if (w, l_) == (m["w"], m["l"]) else dict(m, w=w, l=l_, _raw=(m["w"], m["l"]))
+            for t in _toks(m["w"])[0] | _toks(m["l"])[0] | _toks(w)[0] | _toks(l_)[0]:
+                res[t].append(mm)
+    return res
+
+
+def _orient(r: dict, m: dict, to_base: Callable[[str], str]) -> tuple[dict, dict] | None:
+    """Строка журнала и матч базы в написаниях, в которых их пары совпали (для _fav_won), или None. Строка — как
+    записана и в написании базы (name-link: 'Masha' -> 'Masa Jankovic'); матч — слитый, сырой и в написании базы:
+    решение, которое build ещё не применил или отклонил, в core.merged не попало."""
+    names = [(m["w"], m["l"]), *([m["_raw"]] if "_raw" in m else []), (to_base(m["w"]), to_base(m["l"]))]
+    for v in (r, dict(r, p1=to_base(r["p1"]), p2=to_base(r["p2"]), fav=to_base(r["fav"]))):
+        for w, l_ in names:
+            if _same_pair(v, w, l_):
+                return v, dict(m, w=w, l=l_)
+    return None
+
+
 @journal_locked("PRED_LOG")
 def fill_results(rows=None, today=None):
     """Дописывает факт из базы для матчей, которые уже должны были пройти. -> (строки, сколько дописано, сколько ещё ждут)."""
@@ -246,19 +280,17 @@ def fill_results(rows=None, today=None):
             _save(rows)
         return rows, 0, 0
     dmin = int(min(r["match_day"] for r in need).replace("-", ""))
-    res = defaultdict(list)                  # слово фамилии -> матчи: в базе и в журнале имя может быть написано по-разному
-    for m in load_matches():
-        if m["tour"] == "W" and m["date"] >= _date_shift(dmin, -4 * _resmatch.WINDOW_DAYS):   # і для рядків settled_near
-            for t in _toks(m["w"])[0] | _toks(m["l"])[0]:
-                res[t].append(m)
+    res = _token_index(load_matches(), _date_shift(dmin, -4 * _resmatch.WINDOW_DAYS))   # і для рядків settled_near
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     # Сопоставление — общее с pos-result --auto и core-review (resmatch.assign): ближайший по дате матч в пределах 3 дней,
     # матч базы достаётся одной строке: перенесённый матч (строка D и строка D+1 той же пары) иначе получил бы один результат
     # дважды и дважды попал бы в разбор (T-013).
+    to_base = _resmatch.base_namer()
+
     def cands(r):
-        found = {id(m): m for t in _toks(r["p1"])[0] | _toks(r["p2"])[0] for m in res.get(t, ())}.values()
-        return [m for m in found if (same_player(m["w"], r["p1"]) and same_player(m["l"], r["p2"]))
-                or (same_player(m["w"], r["p2"]) and same_player(m["l"], r["p1"]))]
+        words = {t for n in (r["p1"], r["p2"]) for x in (n, to_base(n)) for t in _toks(x)[0]}
+        found = {id(m): m for t in words for m in res.get(t, ())}
+        return [m for m in found.values() if _orient(r, m, to_base)]
     filled = 0
     settled = _resmatch.settled_near(rows, need, lambda r: bool((r.get("total_games") or "").strip()))
     for i, m in _resmatch.assign(need, cands, today, settled=settled).items():
@@ -268,7 +300,8 @@ def fill_results(rows=None, today=None):
         else:
             # кто выиграл, нужно лишь для текста разбора; тотал от направления не зависит и пишется всегда.
             # Направление неясно (две однофамилицы) -> fav_won пустой, счёт со стороны победительницы
-            fav_w = _fav_won(m, r)
+            v, mv = _orient(r, m, to_base) or (r, m)
+            fav_w = _fav_won(mv, v)
             fav_first = fav_w is not False
             r.update(total_games=str(m["total"]), fav_won="" if fav_w is None else str(int(fav_w)),
                      result=" ".join(f"{x}-{y}" if fav_first else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")

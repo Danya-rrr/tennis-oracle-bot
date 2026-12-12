@@ -1,10 +1,13 @@
 """База Sackmann: завантаження, розбір рахунку, читання матчів."""
 import csv, datetime, glob, itertools, os, re, urllib.request, urllib.error, urllib.parse
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from . import name_links
 from .config import DATA_DIR, ROUND_ORDER, SOURCES, SURFACES
-from .util import _PARTICLES, _days, _name_parts, _toks, atomic_new_csv, atomic_write, name_rotations, same_player
+from .util import (_PARTICLES, _days, _name_parts, _toks, atomic_new_csv, atomic_write, fold_words, name_rotations,
+                   redact, same_player)
 
 
 def write_history_csv(name: str, header: list[str], rows: list[list]) -> str:
@@ -188,8 +191,9 @@ def load_matches(wo_out: list | None = None, report: dict | None = None) -> list
     report: якщо дати dict, туди пишеться {файл: [рядків, відкинутих як биті, яких колонок NEED_COLS немає]} (base_problems)."""
     rows = []
     for path in sorted(glob.glob(os.path.join(DATA_DIR, "*.csv"))):
-        tour = "W" if os.path.basename(path).startswith("wta") else "M"
-        fs = "_fs_" in os.path.basename(path)          # імпорт із Flashscore: дата матчу точна, а не тиждень турніру
+        src = os.path.basename(path)                    # файл рядка: копії імпорт-імпорт — лише з різних файлів
+        tour = "W" if src.startswith("wta") else "M"
+        fs = "_fs_" in src                              # імпорт із Flashscore: дата матчу точна, а не тиждень турніру
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
             rd = csv.DictReader(f)
             cols = rd.fieldnames
@@ -236,7 +240,7 @@ def load_matches(wo_out: list | None = None, report: dict | None = None) -> list
                     "gw": pg[0] if pg else None, "gl": pg[1] if pg else None,
                     "sets": sets,
                     "rd": (r.get("round") or "").strip().upper(), "fs": fs,
-                    "itf": itf, "lvl": _lvl_of(lv, tn), "tid": (r.get("tourney_id") or "").strip(),
+                    "itf": itf, "lvl": _lvl_of(lv, tn), "tid": (r.get("tourney_id") or "").strip(), "src": src,
                 })
     # У базі Sackmann дата = понеділок турнірного тижня, тож усередині тижня впорядковуємо за раундом:
     # інакше пізніші раунди могли б потрапити в рейтинг раніше за перші (підглядання в майбутнє).
@@ -310,6 +314,20 @@ def _abbrev_fits(wx: set, ix: list, wf: set) -> bool:
     return any(all(w[0] == c for w, c in zip(ws, ix)) for ws in itertools.permutations(rest, len(ix)))
 
 
+def abbrev_fits_name(short: str, full: str) -> bool:
+    """Скорочений запис short підходить до повного full за правилом _rename_abbrev (крапка, слово від 3 літер, не
+    «Lee J. E.», _abbrev_fits) — без статистики (_NameStats.safe) і без пошуку інших тезок. Для research-itf: чи
+    зіллє build 'Roussou F.' з 'Fani Roussou', коли повне ім'я з'явиться в базі з більшою кількістю матчів."""
+    parts = _name_parts(short)
+    wx, ix = {t for t in parts if len(t) > 1}, [t for t in parts if len(t) == 1]
+    if "." not in short or not ix or not any(len(t) > 2 and t not in _PARTICLES for t in wx):
+        return False
+    if len(ix) > 1 and all(len(t) <= 3 for t in wx):
+        return False
+    wf, ini = _toks(full)
+    return not ini and bool(wf) and _abbrev_fits(wx, ix, wf)
+
+
 def _rename_abbrev(st: _NameStats) -> dict:
     """Рішення власника 09.12.2026: скорочений запис з імпорту ('Bassols M.' 25) -> єдина повна тезка ('Marina Bassols
     Ribera' 566), якщо _NameStats.safe (у повної більше матчів). Кілька повних тезок — не чіпаємо; серед слів
@@ -351,6 +369,156 @@ def _apply_renames(matches: list[dict], wo: list | None, ren: dict) -> None:
             m["w"], m["l"] = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
     if wo is not None and ren:
         wo[:] = [(d, ren.get(w, w), ren.get(l_, l_), t) if t == "W" else (d, w, l_, t) for d, w, l_, t in wo]
+
+
+_LINKS_WARNED: set[str] = set()
+
+
+def owner_links() -> name_links.Links:
+    """Рішення власника з name_links.csv для щоденних команд (build, research-add, research-itf, names-check, добір):
+    зіпсований файл (не UTF-8 після Excel, відкритий, битий CSV) -> порожні рішення з Links.error і одне попередження
+    на процес (у stdout, як решта виводу build), а не зупинка."""
+    lk = name_links.load_links_safe()
+    if lk.error:
+        msg = f"⚠ {redact(lk.error)}"
+        if msg not in _LINKS_WARNED:
+            _LINKS_WARNED.add(msg)
+            print(msg)
+    return lk
+
+
+def _links_or_none() -> name_links.Links | None:
+    """Рішення власника з name_links.csv; зіпсований файл -> попередження (одне на процес) і None: build не падає."""
+    lk = owner_links()
+    return None if lk.error else lk
+
+
+def _abbrev_parts(name: str) -> tuple[list[str], list[str]] | None:
+    """Скорочене ім'я -> (слова прізвища, ініціали) за _name_parts ('Garcia Cid Ma.' -> ініціал m); повне — None.
+    Скорочене — з крапкою: 'Margarita S Ivanova' (середній ініціал без крапки) — повне."""
+    if "." not in name:
+        return None
+    w = _name_parts(name)
+    sur, ini = [t for t in w if len(t) > 1], [t for t in w if len(t) == 1]
+    return (sur, ini) if sur and ini else None
+
+
+def _full_index(names: Iterable[str]) -> dict[str, list[tuple[str, list[str]]]]:
+    """Слово -> [(повне ім'я бази, його слова)]: для _abbrev_others без проходу по всій базі на кожне рішення."""
+    idx: dict[str, list[tuple[str, list[str]]]] = defaultdict(list)
+    for n in names:
+        _index_full(idx, n)
+    return idx
+
+
+def _index_full(idx: dict[str, list[tuple[str, list[str]]]], name: str) -> None:
+    """Додає ім'я в індекс _full_index (скорочене, з крапкою, — ні): для research_names, що доповнює індекс."""
+    if "." not in name:
+        w = _name_parts(name)
+        for t in set(w):
+            idx[t].append((name, w))
+
+
+def _abbrev_others(x: str, same: set[str], idx: dict[str, list[tuple[str, list[str]]]]) -> list[str]:
+    """Повні імена бази, крім same (написання самої Y: та сама Y з діакритикою, поворот, інші зв'язані з нею), яким
+    підходить скорочене x ('Ivanova M.': прізвище з повторами + ініціал першою літерою іншого слова, не частки): тоді
+    скорочений запис може бути сумішшю різних людей, і рішення власника для нього build не застосовує. Повне x -> []."""
+    parts = _abbrev_parts(x)
+    if not parts:
+        return []
+    sur, ini = parts
+    need = Counter(sur)
+    out = []
+    for n, nw in idx.get(sur[0], ()):
+        have = Counter(nw)
+        if n in same or any(have[t] < k for t, k in need.items()):
+            continue
+        rest = list((have - need).elements())
+        if all(any(r[:1] == c and r not in _PARTICLES for r in rest) for c in ini):
+            out.append(n)
+    return out
+
+
+def _link_key(name: str) -> str:
+    return " ".join(fold_words(name))           # як name_links: регістр, діакритика й знаки не розрізняються
+
+
+def _link_chains(links: name_links.Links) -> tuple[dict[str, tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """Рішення same як ланцюги ключів: -> ({ключ X: (ключ кінцевого Y, написання Y з рішення, написання X)},
+    пропущені). X -> Y -> Z веде до Z; кілька same для одного X — найпізніше (як name_links.same_as); цикл — пропуск."""
+    nxt: dict[str, tuple[str, str, str]] = {}
+    for _i, name, base, dec in sorted(links.pairs.values()):
+        if dec == name_links.SAME:
+            nxt[_link_key(name)] = (_link_key(base), base, name)
+    out, skipped = {}, []
+    for k, (_bk, base, name) in nxt.items():
+        seen, cur, spell, cycle = {k}, k, base, False
+        while cur in nxt:
+            cur, spell = nxt[cur][0], nxt[cur][1]
+            if cur in seen:
+                cycle = True
+                break
+            seen.add(cur)
+        if cycle:
+            skipped.append((name, base, "цикл рішень same"))
+        else:
+            out[k] = (cur, spell, name)
+    return out, skipped
+
+
+def _abbrev_why(srcs: list[str], same: set[str], idx: dict[str, list[tuple[str, list[str]]]]) -> str:
+    """Причина не склеювати скорочений запис: йому підходять і інші повні імена бази ('' — можна)."""
+    for x in srcs:
+        others = _abbrev_others(x, same, idx)
+        if others:
+            return f"скороченому «{x}» підходять і інші: {', '.join(sorted(others)[:3])}"
+    return ""
+
+
+def _spellings_of(tgt: str, tk: str, chains: dict, by_key: dict) -> set[str]:
+    """Написання самої Y у базі: ключ Y (діакритика, регістр), її повороти й ті, що рішення ведуть у Y."""
+    out = {tgt, *by_key.get(tk, ()), *name_rotations(tgt)}
+    for k, (t, _sp, _nm) in chains.items():
+        if t == tk:
+            out.update(by_key.get(k, ()))
+    return out
+
+
+def _rename_linked(st: _NameStats, links: name_links.Links) -> tuple[dict, list, list]:
+    """Рішення власника 11.12.2026 (name-link): кожне написання X у жіночій частині бази (за ключем _link_key) -> Y.
+    Без перевірок _NameStats.safe (тотожність підтвердив власник), але не склеюються: X чи Y немає в базі; X і Y
+    грали між собою; кінцеву пару ланцюга власник назвав різними (other); кілька X на одну Y, що грали між собою;
+    скорочений X ('Ivanova M.'), якому підходить ще хтось із повних імен бази (там можуть бути матчі різних людей).
+    Матчі в один день не заборона (квал. і основна сітка одного тижня Sackmann) — лише в перелік.
+    -> ({X: Y}, [(X, Y, причина)], [(X, Y, спільні дати)])."""
+    by_key = defaultdict(list)
+    for x in sorted(st.n):
+        by_key[_link_key(x)].append(x)
+    chains, skipped = _link_chains(links)
+    full = _full_index(st.n) if any(_abbrev_parts(x) for k in chains for x in by_key.get(k, ())) else {}
+    ren = {}
+    for k, (tk, spell, name) in sorted(chains.items()):
+        srcs = by_key.get(k, [])
+        tgt = spell if spell in st.n else max(by_key.get(tk, []), key=lambda a: (st.n[a], a), default=None)
+        why = (f"«{name}» немає в жіночій частині бази" if not srcs
+               else f"«{spell}» немає в жіночій частині бази" if tgt is None
+               else "власник назвав їх різними (other)" if name_links.decided(name, spell, links) == name_links.OTHER
+               else "грали між собою" if any(frozenset((x, tgt)) in st.met for x in srcs)
+               else _abbrev_why(srcs, _spellings_of(tgt, tk, chains, by_key), full))
+        if why:
+            skipped.append((name, spell, why))
+            continue
+        ren.update((x, tgt) for x in srcs)
+    by_tgt = defaultdict(list)
+    for x, t in ren.items():
+        by_tgt[t].append(x)
+    for t, xs in by_tgt.items():
+        bad = {x for a, b in itertools.combinations(xs, 2) if frozenset((a, b)) in st.met for x in (a, b)}
+        for x in sorted(bad):
+            del ren[x]
+            skipped.append((x, t, "різні написання, підтверджені як одна гравчиня, грали між собою"))
+    same_day = [(x, t, sorted(st.days[x] & st.days[t])) for x, t in sorted(ren.items()) if st.days[x] & st.days[t]]
+    return ren, sorted(skipped), same_day
 
 
 def _same_name(a: str, b: str) -> bool:
@@ -400,70 +568,208 @@ def _ret_copies(matches: list[dict]) -> set[int]:
     у вікні рівно один рядок Sackmann цієї пари (будь-який рахунок і порядок імен), а в того у вікні — рівно один
     рядок імпорту цієї пари (теж будь-який). Пара буває двічі з RET за 12 днів (46 на 12 726 RET Sackmann, турніри
     сусідніх тижнів): двозначне не чіпається. Рішення власника 09.12.2026."""
-    lo, hi = FS_COPY_DAYS
-    first = min((m["date"] for m in matches if m["fs"] and m["ret"]), default=None)
+    days, rets, s_day, f_day = _day_index(matches, lambda m: m["fs"] and m["ret"])
+    drop = set()
+    for i in rets:
+        j = _unique_copy(matches, i, days, s_day, f_day)
+        if j is not None and matches[j]["ret"] and _same_side(matches[i], matches[j]):
+            drop.add(i)
+    return drop
+
+
+def _day_index(matches: list[dict], sel: Callable[[dict], object]) -> tuple[dict[int, int], list[int], dict, dict]:
+    """Для _unique_copy: дні рядків (від року до першого рядка імпорту, що відібрав sel), ці рядки імпорту й індекси
+    (тур, день) -> рядки Sackmann / рядки імпорту."""
+    hi = FS_COPY_DAYS[1]
+    first = min((m["date"] for m in matches if sel(m)), default=None)
     if first is None:
-        return set()
+        return {}, [], {}, {}
     days = {i: d for i, m in enumerate(matches) if m["date"] >= first - 10000          # рік запасу: межа місяця
             for d in [_day(m["date"])] if d is not None}
-    rets = [i for i, m in enumerate(matches) if m["fs"] and m["ret"] and i in days]
-    if not rets:
-        return set()
-    start = min(days[i] for i in rets) - hi
+    rows = [i for i, m in enumerate(matches) if sel(m) and i in days]
+    if not rows:
+        return days, [], {}, {}
+    start = min(days[i] for i in rows) - hi
     s_day, f_day = defaultdict(list), defaultdict(list)
     for i, d in days.items():
         if d >= start - hi:
             m = matches[i]
             (f_day if m["fs"] else s_day)[(m["tour"], d)].append(i)
-    drop = set()
-    for i in rets:
-        m, d = matches[i], days[i]
-        js = [j for d2 in range(d - hi, d + lo + 1) for j in s_day.get((m["tour"], d2), ())
-              if _same_pair(m, matches[j])]
-        if len(js) != 1 or not matches[js[0]]["ret"] or not _same_side(m, matches[js[0]]):
+    return days, rows, s_day, f_day
+
+
+def _unique_copy(matches: list[dict], i: int, days: dict, s_day: dict, f_day: dict) -> int | None:
+    """Рядок Sackmann, копією якого може бути рядок імпорту i, лише однозначно: у вікні FS_COPY_DAYS рядка i рівно
+    один рядок Sackmann цієї пари, а в його вікні — лише рядок імпорту i цієї пари (будь-який рахунок і порядок імен,
+    same_player). Інакше None."""
+    lo, hi = FS_COPY_DAYS
+    m, d = matches[i], days[i]
+    js = [j for d2 in range(d - hi, d + lo + 1) for j in s_day.get((m["tour"], d2), ()) if _same_pair(m, matches[j])]
+    if len(js) != 1:
+        return None
+    s, d2 = matches[js[0]], days[js[0]]
+    ks = [k for d3 in range(d2 - lo, d2 + hi + 1) for k in f_day.get((m["tour"], d3), ()) if _same_pair(s, matches[k])]
+    return js[0] if ks == [i] else None
+
+
+def _reordered_copies(matches: list[dict], taken: set[int]) -> dict[int, int]:
+    """Рішення власника 11.12.2026: рядок імпорту, що повторює матч Sackmann з тими самими сетами в іншому порядку
+    (BJK Cup 22.11.2026: TML 'Bandecchi — Chanta 7-5 6-3', Cito '6-3 7-5'). Та сама переможниця, той самий набір сетів
+    (з повторами), вікно FS_COPY_DAYS і лише однозначні (_unique_copy), рядки з taken (копії _set_copies,
+    _ret_copies) не беруться. -> {рядок імпорту: рядок Sackmann}."""
+    lo, hi = FS_COPY_DAYS
+    days, rows, s_day, f_day = _day_index(matches, lambda m: m["fs"] and m["sets"])
+    idx = defaultdict(list)
+    for (tour, _d), js in s_day.items():
+        for j in js:
+            if matches[j]["sets"]:
+                idx[(tour, tuple(sorted(matches[j]["sets"])))].append(j)
+    out = {}
+    for i in rows:
+        m = matches[i]
+        if i in taken:
             continue
-        s, d2 = matches[js[0]], days[js[0]]
-        ks = [k for d3 in range(d2 - lo, d2 + hi + 1) for k in f_day.get((m["tour"], d3), ())
-              if _same_pair(s, matches[k])]
-        if ks == [i]:
-            drop.add(i)
-    return drop
+        hit = [j for j in idx.get((m["tour"], tuple(sorted(m["sets"]))), ())
+               if matches[j]["sets"] != m["sets"] and -lo <= days[i] - days[j] <= hi and _same_side(m, matches[j])]
+        if len(hit) == 1 and _unique_copy(matches, i, days, s_day, f_day) == hit[0]:
+            out[i] = hit[0]
+    return out
 
 
-def _drop_fs_copies(matches: list[dict]) -> list[dict]:
-    """Рядки імпорту (_fs_), що повторюють матч бази Sackmann: завершені — _set_copies, RET — _ret_copies."""
-    drop = _set_copies(matches) | _ret_copies(matches)
-    if not drop:
-        return matches
-    return [m for i, m in enumerate(matches) if i not in drop]
+FS_TWIN_DAYS = 3        # копія імпорт-імпорт: в обох рядках день матчу (часовий пояс, перенос) — до ±3 днів
 
 
-def merge_copies(matches: list[dict], wo: list | None = None) -> dict:
+def _twin_key(m: dict) -> tuple | None:
+    """Чим мають збігтися копії імпорт-імпорт: рахунок по сетах; RET і недограні (sets обнулено) — лише позначка."""
+    return ("sets", tuple(m["sets"])) if m["sets"] else ("ret",) if m["ret"] else None
+
+
+def _twin_rank(m: dict) -> tuple:
+    """Який рядок копії імпорт-імпорт лишається (більший): пізніший день (результат не потрапляє в рейтинги раніше,
+    ніж каже будь-яке з джерел), далі — з раундом ('Q' для кваліфікації), з відомим рівнем, з рейтингами."""
+    return (_day(m["date"]) or 0, bool(m["rd"]), m["lvl"] not in ("S", "WTA", ""),
+            (m["wr"] is not None) + (m["lr"] is not None))
+
+
+def _fs_neighbours(matches: list[dict]) -> dict[int, set[int]]:
+    """Рядок імпорту -> рядки імпорту ІНШИХ файлів того ж туру з тією самою парою (будь-який рахунок і порядок імен,
+    same_player) у межах ±FS_TWIN_DAYS. Кандидати — за спільним словом імені (same_player без нього — ні)."""
+    days = {i: d for i, m in enumerate(matches) if m["fs"] for d in [_day(m["date"])] if d is not None}
+    words: dict[str, set[str]] = {}
+
+    def ws(x: str) -> set[str]:
+        if x not in words:
+            words[x] = _toks(x)[0] or {x}
+        return words[x]
+    idx = defaultdict(set)
+    for i, d in days.items():
+        m = matches[i]
+        for t in ws(m["w"]) | ws(m["l"]):
+            idx[(m["tour"], d, t)].add(i)
+    out = {}
+    for i, d in days.items():
+        m = matches[i]
+        near = {j for d2 in range(d - FS_TWIN_DAYS, d + FS_TWIN_DAYS + 1) for t in ws(m["w"])
+                for j in idx.get((m["tour"], d2, t), ())}
+        out[i] = {j for j in near if matches[j].get("src") != m.get("src") and _same_pair(m, matches[j])}
+    return out
+
+
+def _fs_twins(matches: list[dict]) -> dict[int, int]:
+    """Рішення власника 11.12.2026: той самий матч у двох файлах імпорту (Apify 'Lacinova A.', Cito 'Adelina
+    Lachinova' — після злиття імен однакові; same_player теж). Копія: різні файли _fs_, та сама переможниця, той
+    самий рахунок по сетах (RET — обидва RET, як _ret_copies), дні в межах ±FS_TWIN_DAYS; лише однозначні — у рядка
+    рівно один сусід (_fs_neighbours), у сусіда — лише цей рядок. Лишається більший за _twin_rank (нічия — рядок із
+    файлу, ранішого за назвою). -> {рядок, що відкидається: рядок, що лишається}."""
+    nb = _fs_neighbours(matches)
+    out = {}
+    for i, js in nb.items():
+        if len(js) != 1:
+            continue
+        j = next(iter(js))
+        a, b = matches[i], matches[j]
+        if i > j or nb.get(j) != {i} or not _same_side(a, b) or _twin_key(a) is None or _twin_key(a) != _twin_key(b):
+            continue
+        ra, rb = _twin_rank(a), _twin_rank(b)
+        keep_a = ra > rb or (ra == rb and a.get("src", "") <= b.get("src", ""))
+        out.update({j: i} if keep_a else {i: j})
+    return out
+
+
+def _copy_note(matches: list[dict], drop: dict[int, int]) -> list[tuple]:
+    """Для звіту merge_copies: [(дата, переможниця, суперниця, файл відкинутого рядка, файл того, що лишився)]."""
+    return sorted((matches[i]["date"], matches[i]["w"], matches[i]["l"], matches[i].get("src", ""),
+                   matches[j].get("src", "")) for i, j in drop.items())
+
+
+def _drop_copies(matches: list[dict]) -> tuple[int, list[tuple], list[tuple]]:
+    """Відсів копій матчів на місці: спершу імпорт-імпорт (_fs_twins: інакше рядок Sackmann забрав би одну з двох
+    копій імпорту, а друга лишилась би), потім імпорт проти Sackmann — завершені (_set_copies), RET (_ret_copies),
+    той самий набір сетів в іншому порядку (_reordered_copies). -> (копій Sackmann з тим самим рахунком і RET,
+    приклади _copy_note імпорт-імпорт, приклади з іншим порядком сетів)."""
+    tw = _fs_twins(matches)
+    twins = _copy_note(matches, tw)
+    if tw:
+        matches[:] = [m for i, m in enumerate(matches) if i not in tw]
+    same = _set_copies(matches) | _ret_copies(matches)
+    ro = _reordered_copies(matches, same)
+    reordered = _copy_note(matches, ro)
+    if same or ro:
+        matches[:] = [m for i, m in enumerate(matches) if i not in same and i not in ro]
+    return len(same), twins, reordered
+
+
+def merge_copies(matches: list[dict], wo: list | None = None, links: name_links.Links | None = None) -> dict:
     """Рішення власника 09.12.2026, для build (після відсічки until, тож рахунки й пари — лише з того, що лишилось).
+    0) _rename_linked (рішення власника 11.12.2026): написання, яке власник підтвердив командою name-link
+    (name_links.csv, same), стає написанням бази: 'Kokotuha D.' -> 'Dominika Kokotukha', і в W/O. Першим: інакше копія
+    Sackmann і імпорту під двома написаннями не відсіялась би (same_player їх не пов'язує). links — рішення (None: із
+    файлу; зіпсований файл — попередження і без цих склеєнь).
     1) _rename_rotations: 'Mushika Mio' 4 -> 'Mio Mushika' 214 (10 пар на базі 09.12.2026), і в W/O.
-    2) _drop_fs_copies: рядок імпорту (_fs_), що повторює матч бази Sackmann, відкидається (≈ 74: сезонний файл з'явився
-    після імпорту тих самих матчів). RET і недограні (sets обнулено) — лише однозначні, без рахунку (_ret_copies; 3 на
-    базі 09.12.2026; окреме рішення власника 09.12.2026).
-    W/O копії не відсіюються (на базі 09.12.2026 їх 0; список wo — без позначки _fs_).
+    2) _drop_copies: спершу копії імпорт-імпорт (_fs_twins, рішення власника 11.12.2026: Apify і Cito під різними
+    написаннями — після етапів 0–1 однакові). Потім рядок імпорту (_fs_), що повторює матч бази Sackmann, відкидається
+    (≈ 74: сезонний файл з'явився після імпорту тих самих матчів). RET і недограні (sets обнулено) — лише однозначні,
+    без рахунку (_ret_copies; 3 на базі 09.12.2026; окреме рішення власника 09.12.2026). Ті самі сети в іншому порядку —
+    лише однозначні (_reordered_copies, рішення власника 11.12.2026).
+    W/O копії не відсіюються (на базі 09.12.2026 їх 0; список wo — без позначки _fs_ і файлу).
     3) _rename_abbrev (після 1 і 2, на вже злитих іменах без копій): 'Mediorreal A. V.' 4 -> 'Valentina Mediorreal
     Arias' 55, і в W/O.
-    Змінює matches і wo на місці. -> {"renamed": [(старе, нове)], "abbrev": [(старе, нове)], "fs_copies": відкинуто}."""
+    Змінює matches і wo на місці. -> {"renamed": [(старе, нове)], "abbrev": [(старе, нове)], "fs_copies": відкинуто
+    копій Sackmann з тим самим рахунком і RET, "fs_twins": [копії імпорт-імпорт], "fs_reordered": [копії Sackmann з
+    іншим порядком сетів] (обидва — (дата, переможниця, суперниця, файл відкинутого, файл того, що лишився)),
+    "linked": [(X, кінцеве ім'я після всіх етапів)], "linked_skipped": [(X, Y, причина)],
+    "linked_same_day": [(X, Y, спільні дати)]}."""
+    lk = _links_or_none() if links is None else links
+    ln, ln_skip, ln_day = _rename_linked(_name_stats(matches), lk) if lk is not None and lk.pairs else ({}, [], [])
+    _apply_renames(matches, wo, ln)
     ren = _rename_rotations(_name_stats(matches))
     _apply_renames(matches, wo, ren)
-    keep = _drop_fs_copies(matches)
-    n_copies = len(matches) - len(keep)
-    matches[:] = keep
+    n_copies, twins, reordered = _drop_copies(matches)
     ab = _rename_abbrev(_name_stats(matches))
     _apply_renames(matches, wo, ab)
-    st = {"renamed": sorted(ren.items()), "abbrev": sorted(ab.items()), "fs_copies": n_copies}
-    return st
+    fin = {x: ab.get(ren.get(t, t), ren.get(t, t)) for x, t in ln.items()}     # Y могла злитись і на етапах 1–3
+    return {"renamed": sorted(ren.items()), "abbrev": sorted(ab.items()), "fs_copies": n_copies,
+            "fs_twins": twins, "fs_reordered": reordered, "linked": sorted(fin.items()), "linked_skipped": ln_skip,
+            "linked_same_day": _real_same_day(ln_day, twins + reordered)}
+
+
+def _real_same_day(same_day: list, dropped: list) -> list:
+    """Пари name-link з матчами в один день без днів, у які зв'язана гравчиня мала лише копію одного матчу (її відсіяв
+    _drop_copies: 'Lacinova A.' і 'Adelina Lachinova' — той самий матч з Apify і Cito). dropped: (дата, w, l, …)."""
+    gone = {(d, n) for d, w, l_, *_rest in dropped for n in (w, l_)}
+    out = []
+    for x, t, days in same_day:
+        left = [d for d in days if (d, t) not in gone]
+        if left:
+            out.append((x, t, left))
+    return out
 
 
 def merge_map(matches: list[dict]) -> dict[str, str]:
     """{старе ім'я: нове} злиття merge_copies на копіях жіночих рядків (matches не змінюються) — те саме, що build
-    пише в model.json core.merged, якщо база відтоді не змінилась."""
+    пише в model.json core.merged, якщо база й name_links.csv відтоді не змінились."""
     st = merge_copies([dict(m) for m in matches if m["tour"] == "W"])
-    return dict(st["renamed"] + st["abbrev"])
+    return dict(st["renamed"] + st["abbrev"] + st["linked"])
 
 
 def result_index(matches: list[dict], since: int, known: dict | None = None) -> dict[frozenset, list[dict]]:
@@ -480,7 +786,7 @@ def result_index(matches: list[dict], since: int, known: dict | None = None) -> 
             res[frozenset((m["w"], m["l"]))].append(m)
             w, l_ = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
             if (w, l_) != (m["w"], m["l"]):
-                res[frozenset((w, l_))].append(dict(m, w=w, l=l_))
+                res[frozenset((w, l_))].append(dict(m, w=w, l=l_, _of=id(m)))     # _of: той самий матч (resmatch)
     return res
 
 

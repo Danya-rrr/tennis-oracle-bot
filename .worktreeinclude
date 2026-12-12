@@ -6,6 +6,7 @@
 /dq.json
 /schedule.json
 /aliases.csv
+/name_links.csv
 /predictions.csv
 /core_log.csv
 /core_runs.csv

@@ -13,7 +13,7 @@ from .config import CORE_MIN_EDGE, MAX_KELLY_FRACTION, MAX_STAKE_PCT, PUSH_REFUN
 from .core.distributions import _mkt_name
 from .core.match import _core_ctx_or_exit, _core_index, core_match, core_resolve_any
 from .core.state import _dstr
-from .core_cmds import _quoted
+from .core_cmds import _quoted, name_hint
 from .journals.core_log import _read_core_log
 from .util import _surf_norm
 
@@ -398,6 +398,7 @@ def _market_lines(x: dict, match_reasons: list) -> list[str]:
 def render(a):
     """Короткий текст висновку."""
     out = [f"{a['match']} | {a['day']} | {a['surface'] or 'покриття ?'} | фаворитка: {a['favourite']}"]
+    out += [f"⚠ {h}" for h in a.get("name_hints") or ()]
     m = a["model"]
     sample = f"схожих матчів ≈{m['similar_matches']:.0f}" if not m["dog_prior"] else \
         f"суміш з пріором, ефективна вибірка ≈{m['effective_sample']:.0f}"
@@ -469,12 +470,13 @@ def run_analysis(a, quoted=None, tax=None):
             sys.exit("Дата у форматі РРРР-ММ-ДД")
     else:
         day = datetime.date.today().toordinal()
-    names = []
+    names, hints = [], []
     for q in (a.p1, a.p2):
         nm, st, cands = core_resolve_any(q, ctx)
         if st == "amb":
             sys.exit(f"'{q}': у базі кілька таких гравчинь, уточни ім'я: " + "; ".join(cands))
         names.append((nm, st))
+        hints.append(name_hint(q, ctx) if st == "none" else "")
     if names[0][0] == names[1][0]:
         sys.exit("Обидва імені дали ту саму гравчиню")
     o12 = (a.odds1, a.odds2) if (a.odds1 or a.odds2) else None
@@ -494,6 +496,7 @@ def run_analysis(a, quoted=None, tax=None):
     dqd = ctx["dq"].decide_match(ev["fav"], ev["dog"], int(datetime.date.fromordinal(day).strftime("%Y%m%d")), a.level) if ctx.get("dq") else DQ.unassessed()
     res = analyze_match(ev, age, start, prior=prior, level=a.level, over=parse_over(getattr(a, "over", "")), dq=dqd, dq_strict=getattr(a, "dq_strict", False), fair=getattr(a, "fair", None))
     res["start_ts"], res["day_ord"] = start, day
+    res["name_hints"] = [h for h in hints if h]             # інше написання в базі: рішення власника (name-link)
     return ev, res
 
 
