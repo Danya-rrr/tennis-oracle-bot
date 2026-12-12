@@ -20,7 +20,8 @@ from .core.state import _dstr, _me
 from .data import abbrev_fits_name, load_matches, parse_score, parse_sets
 from .dataquality import NOT_COLLECTED, QUAL_ROUNDS, SOURCE_GAP, _prev_ym
 from .integrations import apify
-from .integrations.flashscore import FS_HEADER, ITF_NAME, WTA_CODES, _fs_cands, _fs_parse_name, import_flashscore_cmd
+from .integrations.flashscore import (FS_HEADER, ITF_NAME, WTA_CODES, _fs_cands, _fs_parse_name, import_flashscore_cmd,
+                                      is_repeat, match_sig, score_sig)
 from .integrations.oddspapi import _start_ts
 from .integrations.telegram import DAY_RU, _hhmm, _when_ru
 from .model import load_model
@@ -957,33 +958,45 @@ def _finish_names(checked: list[_Row]) -> list[str]:
     return errors
 
 
+_Prev = tuple[int, tuple]     # (рядок файлу; 0 = W/O з бази, -1 = junior; (день ordinal, переможниця, рахунок, раунд))
+
+
 def _drop_repeats(checked: list[_Row], walkovers: list[tuple],
-                  junior_seen: list[tuple[int, str, str]] = ()) -> tuple[list[dict], list[str]]:
-    """Відсів у межах ±10 днів (як дублі в імпорті): повтор пари всередині файлу (проти бази вони самі себе не
-    побачать) і W/O, який уже є в базі (серед матчів, з якими порівнює імпорт, W/O немає).
-    junior_seen — [(день ordinal, переможниця, суперниця)] уже записаних data/junior: така пара пропускається завжди."""
-    kept, notes, seen = [], [], defaultdict(list)       # пара -> [(день, рядок файлу; 0 = W/O з бази, -1 = junior)]
+                  junior_seen: list[tuple[int, str, str, object, str]] = ()) -> tuple[list[dict], list[str]]:
+    """Відсів повторів (flashscore.is_repeat: та сама пара в межах ±10 днів і той самий матч — та сама переможниця й
+    той самий рахунок або той самий день і раунд; реванш на сусідньому тижні пишеться): повтор усередині файлу (проти
+    бази рядки самі себе не побачать) і W/O, який уже є в базі (серед матчів, з якими порівнює імпорт, W/O немає).
+    junior_seen — [(день ordinal, переможниця, суперниця, рахунок score_sig, раунд)] уже записаних data/junior."""
+    kept, notes, seen = [], [], defaultdict(list)       # згорнута пара -> [_Prev]
     for d, w, l, _tour in walkovers:
         day = datetime.date(d // 10000, d // 100 % 100, d % 100).toordinal()
-        seen[frozenset((_nm.fold(w), _nm.fold(l)))].append((day, 0))
-    for day, w, l in junior_seen:
-        seen[frozenset((_nm.fold(w), _nm.fold(l)))].append((day, -1))
+        seen[frozenset((_nm.fold(w), _nm.fold(l)))].append((0, (day, _nm.fold(w), "W/O", "")))
+    for day, w, l, sig, rnd in junior_seen:
+        seen[frozenset((_nm.fold(w), _nm.fold(l)))].append((-1, (day, _nm.fold(w), sig, rnd)))
     for r in checked:
         if r.skip:
             notes.append(f"рядок {r.line} пропущено: {r.skip}")
             continue
-        pair = frozenset((_nm.fold(r.names["winner"]), _nm.fold(r.names["loser"])))
-        day = datetime.date.fromisoformat(r.item["date"]).toordinal()
-        walkover = r.item["statusDetail"] == "walkover"
-        twin = next((n for d, n in seen[pair] if abs(d - day) <= 10 and (n or walkover)), None)
+        twin, prev, mine = _twin_of(r, seen)
         if twin is not None:
-            why = (f"та сама пара в межах 10 днів, як у рядку {twin}" if twin > 0 else "такий W/O уже є в базі"
-                   if twin == 0 else f"та сама пара в межах 10 днів уже є в {os.path.basename(JUNIOR_DIR)}/")
+            why = (f"той самий матч у межах 10 днів, як у рядку {twin}" if twin > 0 else "такий W/O уже є в базі"
+                   if twin == 0 else f"той самий матч у межах 10 днів уже є в {os.path.basename(JUNIOR_DIR)}/")
             notes.append(f"рядок {r.line} пропущено: {why}")
             continue
-        seen[pair].append((day, r.line))
+        prev.append((r.line, mine))
         kept.append(r.item)
     return kept, notes
+
+
+def _twin_of(r: _Row, seen: dict[frozenset, list[_Prev]]) -> tuple[int | None, list[_Prev], tuple]:
+    """-> (рядок-близнюк із _Prev або None, записи пари рядка, запис самого рядка для is_repeat). W/O бази (0) — лише
+    для рядка з W/O."""
+    prev = seen[frozenset((_nm.fold(r.names["winner"]), _nm.fold(r.names["loser"])))]
+    mine = (datetime.date.fromisoformat(r.item["date"]).toordinal(), _nm.fold(r.names["winner"]), _row_sig(r),
+            r.item.get("roundCode", ""))
+    walkover = r.item["statusDetail"] == "walkover"
+    twin = next((n for n, x in prev if (n or walkover) and is_repeat([x], *mine[:3], rnd=mine[3])), None)
+    return twin, prev, mine
 
 
 def _name_notes(checked: list[_Row]) -> list[str]:
@@ -1010,9 +1023,12 @@ def _score_sig(sets: list | None, status: str) -> object:
     'RET' (сети недограного матчу не порівнюються: у базі їх обнулено) або 'W/O'. W/O буває лише в рядку: load_matches
     віддає W/O бази в wo_out, тож у _pair_days їх немає, і W/O рядка під іншим записом ні з чим не збігається (без цієї
     гілки він мав би None, як нерозібраний рахунок бази). W/O тієї самої пари відсіває _drop_repeats."""
-    if status in ("retired", "walkover"):
-        return "RET" if status == "retired" else "W/O"
-    return tuple(sets) if sets else None
+    return match_sig(sets, status)
+
+
+def _row_sig(r: _Row) -> object:
+    """_score_sig рядка файлу."""
+    return _score_sig(parse_sets(r.item.get("score", ""), True), r.item.get("statusDetail", ""))
 
 
 def _pair_days(matches: list[dict]) -> dict[frozenset, list[_Seen]]:
@@ -1045,7 +1061,7 @@ def _base_twin(r: _Row, in_base: dict[frozenset, list[_Seen]], base: _nm.Names |
     own = frozenset((_nm.fold(r.names["winner"]), _nm.fold(r.names["loser"])))
     sides = ([_nm.fold(r.names["winner"])], [_nm.fold(r.names["loser"])]) if base is None else \
         (_aliases(r.names["winner"], base), _aliases(r.names["loser"], base))
-    sig = _score_sig(parse_sets(r.item.get("score", ""), True), r.item.get("statusDetail", ""))
+    sig = _row_sig(r)
     for w in sorted(sides[0]):
         for l in sorted(sides[1]):
             p = frozenset((w, l))
@@ -1149,8 +1165,9 @@ def ensure_junior_template() -> bool:
     return True
 
 
-def _junior_seen() -> tuple[list[tuple[int, str, str]], dict[str, str]]:
-    """Уже записані юніорські матчі -> ([(день ordinal, переможниця, суперниця)], {згорнуте ім'я: перше написання})."""
+def _junior_seen() -> tuple[list[tuple[int, str, str, object, str]], dict[str, str]]:
+    """Уже записані юніорські матчі -> ([(день ordinal, переможниця, суперниця, рахунок score_sig, раунд)],
+    {згорнуте ім'я: перше написання})."""
     seen, spelled = [], {}
     for fn in sorted(glob.glob(os.path.join(JUNIOR_DIR, "*.csv"))):
         with open(fn, newline="", encoding="utf-8-sig", errors="replace") as f:
@@ -1162,7 +1179,7 @@ def _junior_seen() -> tuple[list[tuple[int, str, str]], dict[str, str]]:
                 except ValueError:
                     continue
                 if w and l:
-                    seen.append((day, w, l))
+                    seen.append((day, w, l, score_sig(r.get("score") or ""), (r.get("round") or "").strip()))
                     for name in (w, l):
                         spelled.setdefault(_nm.fold(name), name)
     return seen, spelled

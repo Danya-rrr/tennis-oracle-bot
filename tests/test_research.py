@@ -381,6 +381,41 @@ class ResearchAdd(ResearchBase):
         self.assertIn("рядок 4 пропущено", out)
         self.assertEqual(len(self.manual_rows()), 1)
 
+    def test_rematch_next_week_inside_file_is_written(self):
+        """Сторінка ITF датує матч понеділком тижня: реванш на сусідньому тижні того самого курорту — рівно 7 днів
+        (Mincheva — Osafune, W15 Hong Kong, 11.12.2026). Дубль — та сама пара в межах 10 днів і той самий матч: та сама
+        переможниця й той самий рахунок, або той самий день (той самий турнір)."""
+        out = self.added([row(loser=FAV_A, date=ago(14)),
+                          row(loser=FAV_A, date=ago(7), score="6-0 6-1"),              # реванш: інший рахунок
+                          row(winner=FAV_A, loser=NEW, date=ago(21)),                  # реванш: інша переможниця
+                          row(loser="Blinkova A.", date=ago(12)),                      # той самий матч, що рядок 2
+                          row(winner=FAV_A, loser=NEW, date=ago(21), score="6-4 6-4")])  # той самий день, що рядок 4
+        self.assertIn("рядок 5 пропущено: той самий матч у межах 10 днів, як у рядку 2", out)
+        self.assertIn("рядок 6 пропущено: той самий матч у межах 10 днів, як у рядку 4", out)
+        self.assertEqual(sorted((r["winner_name"], r["tourney_date"], r["score"]) for r in self.manual_rows()),
+                         sorted([(NEW, ago(14).replace("-", ""), "6-1 6-2"), (NEW, ago(7).replace("-", ""), "6-0 6-1"),
+                                 (FAV_A, ago(21).replace("-", ""), "6-1 6-2")]))
+
+    def test_lucky_loser_rematch_in_one_week_is_written(self):
+        """Q2 і R32 одного тижня (той самий понеділок на сторінці ITF, щасливий лузер: Mushika — Allen, W35 Weston,
+        07.12.2026) — два матчі; той самий день і той самий раунд з іншим рахунком — копія."""
+        out = self.added([row(loser=FAV_A, rnd="q2", qual="1"), row(loser=FAV_A, score="7-5 4-1 ret."),
+                          row(winner=FAV_A, loser=NEW, score="6-4 6-4")])
+        self.assertIn("рядок 4 пропущено: той самий матч у межах 10 днів, як у рядку 3", out)
+        self.assertEqual(sorted((r["round"], r["score"]) for r in self.manual_rows()),
+                         [("Q2", "6-1 6-2"), ("R32", "7-5 4-1 RET")])
+
+    def test_rematch_against_base_is_written(self):
+        """Проти бази — те саме правило (flashscore.is_repeat, лише для research-add); нерозібраний рахунок бази —
+        за парою й датою, як раніше."""
+        self.write_data([(ago(30), FAV_B, FAV_A, "6-3 6-3"), (ago(60), FAV_B, FAV_A, "UNK")])
+        out = self.added([row(winner=FAV_B, loser=FAV_A, date=ago(36), score="6-3 6-3"),    # той самий матч
+                          row(winner=FAV_A, loser=FAV_B, date=ago(23), score="6-2 6-2"),    # реванш через тиждень
+                          row(winner=FAV_B, loser=FAV_A, date=ago(30), score="6-0 6-0"),    # той самий день
+                          row(winner=FAV_B, loser=FAV_A, date=ago(55), score="6-4 6-4")])   # рахунок бази не розібрано
+        self.assertIn("вже є в базі Sackmann 3", out)
+        self.assertEqual([(r["winner_name"], r["score"]) for r in self.manual_rows()], [(FAV_A, "6-2 6-2")])
+
     def test_new_names_are_checked_against_data_before_build(self):
         self.added([row()])
         self.refused([row(winner="Newgirl Zed", loser=FAV_B, date=ago(40))], "Zed Newgirl")
@@ -705,18 +740,37 @@ class ResearchAddJunior(ResearchBase):
         self.assertEqual(self.add(rows)[0], 0)
         code, out, err = self.add(rows)
         self.assertEqual(code, 0, err)
-        self.assertIn("рядок 2 пропущено: та сама пара в межах 10 днів уже є в junior/", out)
+        self.assertIn("рядок 2 пропущено: той самий матч у межах 10 днів уже є в junior/", out)
         self.assertIn("Нових юніорських матчів немає", out)
-        code, out, err = self.add([row(winner="KID JUNIOROVA", loser="Heddar H.", date=ago(8)),
+        code, out, err = self.add([row(winner="Heddar H.", loser="KID JUNIOROVA", date=ago(8)),
                                    row(winner=FAV_B, loser="kid juniorova", date=ago(60)),
                                    row(winner=FAV_B, loser=KID, date=ago(62))])
         self.assertEqual(code, 0, err)
         self.assertIn("рядок 2 пропущено", out)
-        self.assertIn("рядок 4 пропущено: та сама пара в межах 10 днів, як у рядку 3", out)
+        self.assertIn("рядок 4 пропущено: той самий матч у межах 10 днів, як у рядку 3", out)
         self.assertIn("«kid juniorova» -> Kid Juniorova — немає в базі", out)
         self.assertEqual([(r["winner_name"], r["loser_name"]) for r in self.junior_rows()],
                          [(FAV_B, KID), (FAV_B, KID)])
         self.assertEqual(len(self.junior_files()), 2)
+
+    def test_rematch_against_junior_is_written(self):
+        """Проти data/junior — те саме правило, що для бази: реванш (інша переможниця чи інший рахунок) пишеться, той
+        самий матч — ні; нерозібраний рахунок у data/junior — за парою й датою, як раніше."""
+        self.assertEqual(self.add([row(winner=FAV_B, loser=KID, date=ago(14))])[0], 0)
+        os.makedirs(self.path("data", "junior"), exist_ok=True)
+        with open(self.path("data", "junior", "wta_junior_old.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(FS_HEADER)
+            w.writerow([ago(40).replace("-", ""), "J300 Old", "J300", "Clay", FAV_B, KID, "UNK", 3, "", "", "R32", ""])
+        code, out, err = self.add([row(winner=KID, loser=FAV_B, date=ago(7)),                 # інша переможниця
+                                   row(winner=FAV_B, loser=KID, date=ago(21), score="6-3 6-3"),  # інший рахунок
+                                   row(winner=FAV_B, loser=KID, date=ago(12)),                # той самий матч
+                                   row(winner=KID, loser=FAV_B, date=ago(42), score="6-4 6-4")])  # рахунок UNK
+        self.assertEqual(code, 0, err)
+        self.assertIn("рядок 4 пропущено: той самий матч у межах 10 днів уже є в junior/", out)
+        self.assertIn("рядок 5 пропущено: той самий матч у межах 10 днів уже є в junior/", out)
+        self.assertEqual(sorted((r["winner_name"], r["score"]) for r in self.junior_rows() if r["score"] != "UNK"),
+                         [(FAV_B, "6-1 6-2"), (FAV_B, "6-3 6-3"), (KID, "6-1 6-2")])
 
     def test_similar_record_is_a_junior_opponent_not_an_error(self):
         self.write_data([(ago(300), "Maria Ivanova", FAV_A, "6-1 6-1")])

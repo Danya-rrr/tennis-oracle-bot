@@ -201,6 +201,28 @@ class ImportFlashscore(ModelCase):
         finally:
             os.remove(extra)
 
+    def test_repeat_rule_compares_score_only_for_manual(self):
+        """is_repeat: by_score (research-add) — дубль лише той самий матч (переможниця й рахунок) або той самий день і
+        раунд не інший (Q2 і R32 того самого тижня — щасливий лузер);
+        нерозібраний рахунок — за датою, як раніше; без by_score (Cito, Apify) — будь-який запис пари в межах 10 днів."""
+        sig = flashscore.score_sig
+        self.assertEqual(sig("7-6(3) 6-4"), sig("7-6(5) 6-4"))                # тай-брейк не важливий
+        self.assertEqual(sig("6-3 4-6 [10-7]"), sig("6-3 4-6 1-0"))          # матч-тай-брейк = (1, 0)
+        self.assertEqual((sig("6-2 1-0 RET"), sig("W/O"), sig("UNK")), ("RET", "W/O", None))
+        seen = [(100, "A", sig("6-1 6-2"), "R32")]
+        rep = flashscore.is_repeat
+        self.assertTrue(rep(seen, 107, "A", sig("6-1 6-2")))                  # той самий матч
+        self.assertFalse(rep(seen, 107, "A", sig("6-0 6-1")))                 # реванш: інший рахунок
+        self.assertFalse(rep(seen, 107, "B", sig("6-1 6-2")))                 # реванш: інша переможниця
+        self.assertTrue(rep(seen, 100, "B", sig("6-0 6-1"), rnd="R32"))       # той самий день — той самий турнір
+        self.assertTrue(rep(seen, 100, "B", sig("6-0 6-1")))                  # раунд невідомий
+        self.assertFalse(rep(seen, 100, "A", sig("6-0 6-1"), rnd="Q2"))       # щасливий лузер: Q2 і R32 тижня
+        self.assertTrue(rep([(100, "A", sig("6-1 6-2"), "Q")], 100, "A", sig("6-0 6-1"), rnd="Q2"))
+        self.assertFalse(rep(seen, 111, "A", sig("6-1 6-2")))                 # поза вікном
+        self.assertTrue(rep([(100, "A", None, "")], 107, "B", sig("6-0 6-1")))  # нерозібраний рахунок — як раніше
+        self.assertTrue(rep(seen, 107, "A", None))
+        self.assertTrue(rep(seen, 107, "B", sig("6-0 6-1"), by_score=False))
+
     def test_import_passes_winner_slug(self):
         """T-023: slug береться з того боку, що виграв (away -> awayPlayerSlug)."""
         it = item(homePlayer="Zorro Z.", awayPlayer="Sharma A.", winner="away", score="1-6 2-6",
