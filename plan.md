@@ -6,17 +6,19 @@
 
 ## Ближайшее
 - [ ] Квалификация ITF: повторить замер живых прогнозов примерно при 200 матчах с результатом (spec.md §8). Остаток:
-      6 строк ждут решения по именам, 2 не примет `research-add` (ниже, «Ждёт решения»).
+      3 строки ждут решения по именам, 2 не примет `research-add` (ниже, «Ждёт решения»).
 - [ ] Показ прогноза в Telegram: переделать (решение владельца 11.12.2026 — позже). Вопрос внутри: «меньше» без кэфов
       показывать с поправкой `KNOTS` (осторожнее) или без неё (точнее на истории, spec.md §8).
 - [ ] Push: у репозитория нет удалённого (`git remote` пуст). Владелец даёт адрес → `git remote add origin …` → push `master`.
 
 ## Ждёт решения владельца
-- [ ] Имена (11.12.2026, решения владельца записаны в `name_links.csv`: 76 строк). Без решения остались:
-      база — «скорее одна» Iakovleva/Jakovleva, Novikova/Novikava, Pedretti/Peretti; «проверить» Lachinova/Lacinova A.
-      (4 матча в один день), Melnikova, Kyra/Kira Nagy, Hermann/Herrmann, Yasmine/Yasmin Mansouri, Michaela/Michala
-      Kucharova; ITF — Adelina Lacinova, Maria Clara Souza, Anna Caroline Goncalves, Sara Soares Almeida Afonso Ferreira
-      (6 строк ждут), Zi Xuan Yang и Yi Jie Janelle Chen (2 строки не примет research-add); контора — Kate Birchoff.
+- [ ] Имена без решения (записано 81 в `name_links.csv`): база — Alexandra/Aleksandra Melnikova, Kyra/Kira Nagy, Marlene
+      Hermann/Herrmann, Yasmine/Yasmin Mansouri, Michaela/Michala Kucharova; ITF — Maria Clara Souza, Anna Caroline
+      Goncalves, Sara Soares Almeida Afonso Ferreira (3 строки ждут), Zi Xuan Yang и Yi Jie Janelle Chen (2 строки не примет
+      `research-add`); контора — Kate Birchoff.
+- [ ] Точные повторы строк в архиве Sackmann (≈ 1400: день, пара, счёт; в основном файлы квалификации, напр. Akugue — Lachinova
+      18.03.2025): `core` их пропускает (`is_dup`), а Elo учитывает дважды. Отсев при загрузке изменит рейтинги — нужен `validator`.
+- [ ] Юниорские матчи не следуют за `name-link` и слияниями `build` (`junior.load`; spec.md §9) — зона `model`, нужен `validator`.
 - [ ] `docs/EPICS.md`, решения 2–10 (перекалибровка хвоста, признак опыта, LCB, риск снятия, ставки на открытии, CLV,
       юниорские данные, лайв, Pinnacle).
 - [ ] spec.md §9: строки базы с угаданной тезкой (до T-023), копии матчей, которые `merge_copies` не ловит, старые строки WTA

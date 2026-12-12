@@ -772,6 +772,22 @@ class ResearchAddJunior(ResearchBase):
         self.assertEqual(sorted((r["winner_name"], r["score"]) for r in self.junior_rows() if r["score"] != "UNK"),
                          [(FAV_B, "6-1 6-2"), (FAV_B, "6-3 6-3"), (KID, "6-1 6-2")])
 
+    def test_junior_match_is_not_doubled_after_owner_link(self):
+        """Юніорський матч записано під «Maria Ivanowa», потім власник зв'язав її з «Maria Ivanova» (name-link): той
+        самий рядок під новим іменем — повтор, реванш — ні."""
+        path = self.path("name_links.csv")
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        self.write_data([(ago(300), "Maria Ivanova", FAV_A, "6-1 6-1")])
+        self.assertEqual(self.add([row(winner=FAV_B, loser="Maria Ivanowa", date=ago(40))])[0], 0)
+        self.assertEqual(self.junior_rows()[0]["loser_name"], "Maria Ivanowa")
+        L.append_link("Maria Ivanowa", "Maria Ivanova", L.SAME)
+        code, out, err = self.add([row(winner=FAV_B, loser="Maria Ivanova", date=ago(40)),
+                                   row(winner=FAV_B, loser="Maria Ivanowa", date=ago(40)),
+                                   row(winner="Maria Ivanova", loser=FAV_B, date=ago(33))])
+        self.assertEqual(code, 0, err)
+        self.assertEqual([(r["winner_name"], r["loser_name"]) for r in self.junior_rows()],
+                         [(FAV_B, "Maria Ivanowa"), ("Maria Ivanova", FAV_B)], out)
+
     def test_similar_record_is_a_junior_opponent_not_an_error(self):
         self.write_data([(ago(300), "Maria Ivanova", FAV_A, "6-1 6-1")])
         code, out, err = self.add([row(winner=FAV_B, loser="Ivanova Maria")])

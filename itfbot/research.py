@@ -1167,8 +1167,9 @@ def ensure_junior_template() -> bool:
 
 def _junior_seen() -> tuple[list[tuple[int, str, str, object, str]], dict[str, str]]:
     """Уже записані юніорські матчі -> ([(день ordinal, переможниця, суперниця, рахунок score_sig, раунд)],
-    {згорнуте ім'я: перше написання})."""
-    seen, spelled = [], {}
+    {згорнуте ім'я: перше написання}). Матч, записаний до рішення name-link (same), — ще й під іменем бази: інакше
+    повторний імпорт записав би його вдруге («Adelina Lacinova» і «Adelina Lachinova», 12.12.2026)."""
+    seen, spelled, links = [], {}, _nl.load_links_safe()
     for fn in sorted(glob.glob(os.path.join(JUNIOR_DIR, "*.csv"))):
         with open(fn, newline="", encoding="utf-8-sig", errors="replace") as f:
             for r in csv.DictReader(f):
@@ -1179,7 +1180,8 @@ def _junior_seen() -> tuple[list[tuple[int, str, str, object, str]], dict[str, s
                 except ValueError:
                     continue
                 if w and l:
-                    seen.append((day, w, l, score_sig(r.get("score") or ""), (r.get("round") or "").strip()))
+                    for a, b in dict.fromkeys(((w, l), (_nl.same_as(w, links) or w, _nl.same_as(l, links) or l))):
+                        seen.append((day, a, b, score_sig(r.get("score") or ""), (r.get("round") or "").strip()))
                     for name in (w, l):
                         spelled.setdefault(_nm.fold(name), name)
     return seen, spelled
