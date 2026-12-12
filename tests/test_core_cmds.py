@@ -202,9 +202,10 @@ class CoreScanTests(CoreBase):
         self.assertIn("Ставки делаешь только ты", head)
         self.assertNotIn("→", one)                                         # без мінімальних кефів (08.12.2026)
         self.assertNotIn("без поправки", one + head)                       # сиру «менше» у чат не надсилаємо
-        for s in ("Победитель:", "Счёт по сетам:", "Всего геймов: ≈"):      # усі ринки як у конторі
+        for s in ("Победитель:", "Счёт по сетам:", "Всего геймов: "):       # компактно: по одному результату на ринок
             self.assertIn(s, one)
-        self.assertRegex(one, r"\n➡ (ГЛАВНЫЙ ВЫБОР: .+ — \d+ %|Главного выбора нет)")
+        self.assertRegex(one, r"\n➡️ (ГЛАВНЫЙ ВЫБОР: .+|Главного выбора нет)")
+        self.assertNotIn("%", one)                                         # без відсотків (рішення власника 12.12.2026)
         self.assertRegex(one.splitlines()[0], r"^(🟢|🟡|🔵|🔴) \d+/100 · ")   # рейтинг надійності даних з кольором
         code, out, _ = run_cli("core", p, "--no-log", "--telegram")           # без мережі
         self.assertEqual(code, 0)

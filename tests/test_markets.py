@@ -153,27 +153,28 @@ class BinsTests(ModelCase):
         self.assertIn("ПРОГНОЗ З ПОПРАВКОЮ", out)
 
     def test_telegram_match_message_all_markets_without_odds(self):
-        """Рішення власника 08.12.2026: усі ринки як у конторі, без кефів — найімовірніший результат і його P."""
+        """Рішення власника 12.12.2026: компактно, без кефів і відсотків — по одному найімовірнішому результату."""
         import re
         ev = core_match(core_ctx(), FAV_B, FAV_A, "Hard", TODAY.toordinal())
         ev["meta"], ev["wd"] = {"when": "", "t": "W15"}, 2
         msg = TG._match_msg(ev)
-        for s in ("Победитель:", "Счёт по сетам: ", "Сетов: ", "Гандикап по сетам: ", "1-й сет: ", "2-й сет: ",
-                  "Всего геймов: ≈", "Геймы ", "Фора по геймам: ", "Чёт/нечет: "):
+        for s in ("Победитель: ", "Счёт по сетам: ", "Гандикап по сетам: ", "Всего геймов: ", "Геймы "):
             self.assertIn(s, msg)
-        self.assertRegex(msg, r"\n➡ (ГЛАВНЫЙ ВЫБОР: .+ — (\d+|<1|>99) %|Главного выбора нет)")
+        self.assertRegex(msg, r"\n➡️ (ГЛАВНЫЙ ВЫБОР: .+|Главного выбора нет)")
+        for s in ("%", "≈", "чаще"):
+            self.assertNotIn(s, msg)
         self.assertNotIn("→", msg)                                    # мінімальних кефів немає
         self.assertNotRegex(msg, r"\d\.\d\d")                         # і жодного кефа взагалі
         self.assertNotIn("18.5", msg)                                # лінію 18.5 не радимо (рішення 26.11.2026)
         self.assertLessEqual(len(msg), 3800)
         fm = ev["full"][0]
-        sets = re.search(r"Счёт по сетам: (\d:\d) — ", msg)[1]
-        self.assertEqual(sets.replace(":", "-"), max(fm["sets"], key=fm["sets"].get))    # найімовірніший рахунок першим
+        sets = re.search(r"Счёт по сетам: (\d:\d)$", msg, re.M)[1]
+        self.assertEqual(sets.replace(":", "-"), max(fm["sets"], key=fm["sets"].get))    # найімовірніший рахунок
         ev["full"] = None                                            # стара модель: лише тотал і головний вибір
         msg0 = TG._match_msg(ev)
-        self.assertIn("Всего геймов: ≈", msg0)
+        self.assertIn("Всего геймов: ", msg0)
         self.assertNotIn("Победитель", msg0)
-        self.assertIn("➡ ", msg0)
+        self.assertIn("➡️ ", msg0)
 
     def test_telegram_short_block(self):
         ev = core_match(core_ctx(), FAV_B, FAV_A, "Hard", TODAY.toordinal())

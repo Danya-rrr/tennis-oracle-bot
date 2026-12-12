@@ -1,5 +1,5 @@
 """Прогноз без кэфов для Telegram (решение владельца 08.12.2026): главный выбор, рейтинг надёжности данных пары,
-медиана и «чаще a–b» по распределениям core/markets.compute.
+медиана по распределениям core/markets.compute.
 
 Только слой показа: отбор, оценка 0–100, вердикты и правило ставки не меняются. Рейтинг — надёжность ДАННЫХ о паре
 (сколько матчей, насколько свежие, точно ли найдены имена), а не вероятность захода и не оценка ev["score"].
@@ -80,30 +80,55 @@ def _total_under(ev: dict, L: float) -> float | None:
     return sum(v for t, v in T.items() if int(t) < L)
 
 
-def main_pick(ev: dict) -> tuple[str, str, float] | None:
-    """(код, текст, P) первого рынка с P ≥ PICK_P, по порядку: самое низкое «меньше L» из PICK_LOW_LINES (P с поправкой
-    calibration); самая большая фора фаворитки от PICK_HCP_MIN (расклад ev["full"], без calibration); самое низкое
-    «меньше L» из PICK_HIGH_LINES (сырая P из распределения тоталов, затем calibration); победа фаворитки.
-    Линии calibration.NO_ADVICE_LINES не берутся. Ничего не набрало порога — None."""
-    fav = short(ev.get("fav", ""))
+def _under_pick(L: float, p: float | None) -> tuple[str, str, float] | None:
+    """«Меньше L» по сырой P с поправкой calibration, если набран PICK_P; линии NO_ADVICE_LINES не берутся."""
+    if p is None or L in _cal.NO_ADVICE_LINES or _cal.under(p) < PICK_P:
+        return None
+    return f"U{L:g}", f"меньше {L:g}", _cal.under(p)
+
+
+def _low_under(ev: dict) -> tuple[str, str, float] | None:
+    """Самое низкое «меньше L» из PICK_LOW_LINES."""
     raw = {L: p for L, p, _pl, _n in ev.get("lines") or () if p is not None}
-    for L in PICK_LOW_LINES:
-        if L in raw and L not in _cal.NO_ADVICE_LINES and _cal.under(raw[L]) >= PICK_P:
-            return f"U{L:g}", f"меньше {L:g}", _cal.under(raw[L])
+    return next((pk for L in PICK_LOW_LINES if (pk := _under_pick(L, raw.get(L)))), None)
+
+
+def _high_under(ev: dict) -> tuple[str, str, float] | None:
+    """Самое низкое «меньше L» из PICK_HIGH_LINES (сырая P из распределения тоталов)."""
+    return next((pk for L in PICK_HIGH_LINES if (pk := _under_pick(L, _total_under(ev, L)))), None)
+
+
+def handicap_pick(ev: dict) -> tuple[str, str, float] | None:
+    """Самая большая фора фаворитки от PICK_HCP_MIN с P ≥ PICK_P (расклад ev["full"], без calibration)."""
     full = ev.get("full")
-    if full:
-        hcp = full[0]["hcp"]
-        for h in sorted((h for h in hcp if h >= PICK_HCP_MIN), reverse=True):
-            if hcp[h] >= PICK_P:
-                return f"H{h:g}", f"{fav} −{h:g} по геймам", hcp[h]
-    for L in PICK_HIGH_LINES:
-        p = _total_under(ev, L)
-        if p is not None and L not in _cal.NO_ADVICE_LINES and _cal.under(p) >= PICK_P:
-            return f"U{L:g}", f"меньше {L:g}", _cal.under(p)
+    if not full:
+        return None
+    hcp, fav = full[0]["hcp"], short(ev.get("fav", ""))
+    return next(((f"H{h:g}", f"{fav} −{h:g} по геймам", hcp[h])
+                 for h in sorted((h for h in hcp if h >= PICK_HCP_MIN), reverse=True) if hcp[h] >= PICK_P), None)
+
+
+def _win_pick(ev: dict) -> tuple[str, str, float] | None:
+    full = ev.get("full")
     pw = full[0]["pw"] if full else (ev.get("mk") or {}).get("pw")
-    if pw is not None and min(pw, 0.99) >= PICK_P:
-        return "W", f"победа {fav}", min(pw, 0.99)
-    return None
+    if pw is None or min(pw, 0.99) < PICK_P:
+        return None
+    return "W", f"победа {short(ev.get('fav', ''))}", min(pw, 0.99)
+
+
+def main_pick(ev: dict) -> tuple[str, str, float] | None:
+    """(код, текст, P) первого рынка с P ≥ PICK_P, по порядку: самое низкое «меньше L» из PICK_LOW_LINES; фора
+    фаворитки (handicap_pick); самое низкое «меньше L» из PICK_HIGH_LINES; победа фаворитки. Ничего не набрало порога —
+    None. Именно этот выбор пишется в журнал."""
+    return _low_under(ev) or handicap_pick(ev) or _high_under(ev) or _win_pick(ev)
+
+
+def shown_picks(ev: dict) -> list[tuple[str, str, float]]:
+    """Главный выбор для чата: фора и «меньше» (что из них набрало PICK_P); нет ни того ни другого — победа фаворитки.
+    Выбор журнала (main_pick) всегда среди них."""
+    got = [pk for pk in (handicap_pick(ev), _low_under(ev) or _high_under(ev)) if pk]
+    win = None if got else _win_pick(ev)
+    return got or ([win] if win else [])
 
 
 def code_text(code: str) -> str:

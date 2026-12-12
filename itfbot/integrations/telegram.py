@@ -1,7 +1,7 @@
 """Telegram: ежедневные прогнозы и сообщения о сбоях (весь текст для чата — на русском, по решению владельца 24.11.2026)."""
 import datetime, json, os, sys, time, urllib.request, urllib.error, urllib.parse
 
-from ..config import HERE, JUNIOR_W, PICK_P, REL_BLUE_DOG_N, REL_GREEN, REL_YELLOW
+from ..config import HERE, JUNIOR_W, REL_BLUE_DOG_N, REL_GREEN, REL_YELLOW
 from .. import calibration as _cal
 from .. import pick as _pick
 from ..core import markets as _mk
@@ -217,10 +217,10 @@ def _rng(a: int, b: int) -> str:
 
 
 def _games(title: str, h: dict | None) -> list[str]:
-    """'Всего геймов: ≈17 (чаще 15–19)': медиана и самый узкий отрезок с половиной массы. Пустое распределение -> []."""
+    """'Всего геймов: 17' — медиана. Пустое распределение -> []."""
     if not h or not any(v > 0 for v in h.values()):
         return []
-    return [f"{title}: ≈{_pick.median(h)} (чаще {_rng(*_pick.top_range(h))})"]
+    return [f"{title}: {_pick.median(h)}"]
 
 
 def _margin(M: dict | None, fav: str, dog: str) -> list[str]:
@@ -236,42 +236,38 @@ def _margin(M: dict | None, fav: str, dog: str) -> list[str]:
     return [f"Фора по геймам: {who} выигрывает на ≈{abs(m)} ({tail})"]
 
 
-def _set_line(title: str, pw: float, scores: list, fav: str, dog: str) -> str:
-    """'1-й сет: Иванова 84 % (чаще 6:2)': более вероятная победительница сета и её самый вероятный счёт
-    (со стороны победительницы)."""
-    mine = pw >= 0.5
-    who, p = (fav, pw) if mine else (dog, 1.0 - pw)
-    sc = next((k for k, _v in scores if _mk._won(k) == mine), None)       # scores — по убыванию вероятности
-    if sc is None:
-        return f"{title}: {who} {_pct(p)}"
-    a, _, b = sc.partition("-")                                          # счёт со стороны фаворитки
-    return f"{title}: {who} {_pct(p)} (чаще {a}:{b})" if mine else f"{title}: {who} {_pct(p)} (чаще {b}:{a})"
-
-
-def _market_lines(fm: dict, fav: str, dog: str) -> list[str]:
-    """Все рынки расклада: по каждому — самый вероятный исход и его P (со стороны фаворитки или слабой)."""
-    pw, st = fm["pw"], fm["sets"]
-    order = sorted(("2-0", "2-1", "1-2", "0-2"), key=lambda k: -st[k])
-    out = [f"Победитель: {fav if pw >= 0.5 else dog} {_pct(max(pw, 1.0 - pw))}",
-           f"Счёт по сетам: {order[0].replace('-', ':')} — {_pct(st[order[0]])} ("
-           + ", ".join(f"{k.replace('-', ':')} — {_pct(st[k])}" for k in order[1:]) + ")",
-           f"Сетов: {'2' if fm['p3'] <= 0.5 else '3'} — {_pct(max(fm['p3'], 1.0 - fm['p3']))}",
-           f"Гандикап по сетам: {fav} −1.5 — {_pct(st['2-0'])}" if st["2-0"] >= 0.5
-           else f"Гандикап по сетам: {dog} +1.5 — {_pct(1.0 - st['2-0'])}",
-           _set_line("1-й сет", fm["set_w"][0], fm["s1"], fav, dog),
-           _set_line("2-й сет", fm["set_w"][1], fm["s2"], fav, dog)]
-    if fm["set_w"][2] is not None:
-        p3 = fm["set_w"][2]
-        out.append(f"3-й сет, если будет: {fav if p3 >= 0.5 else dog} {_pct(max(p3, 1.0 - p3))}")
+def _market_lines(e: dict, fav: str, dog: str) -> list[str]:
+    """По каждому рынку расклада — один самый вероятный исход, без процентов и промежутков (решение владельца
+    12.12.2026): победитель, счёт и фора по сетам, медианы геймов, фора по геймам из главного выбора (если набрала
+    порог). Модель без расклада по сетам — только тотал."""
+    if not e.get("full"):
+        return _games("Всего геймов", ((e.get("mk") or {}).get("d") or {}).get("T"))
+    fm = e["full"][0]
+    st = fm["sets"]
+    out = [f"Победитель: {fav if fm['pw'] >= 0.5 else dog}",
+           f"Счёт по сетам: {max(('2-0', '2-1', '1-2', '0-2'), key=st.get).replace('-', ':')}",
+           f"Гандикап по сетам: {fav} −1.5" if st["2-0"] >= 0.5 else f"Гандикап по сетам: {dog} +1.5"]
     out += _games("Всего геймов", fm.get("T")) + _games(f"Геймы {fav}", fm.get("GF"))
     out += _games(f"Геймы {dog}", fm.get("GD"))
-    out += _margin(fm.get("M"), fav, dog)
-    out.append(f"Чёт/нечет: {'чёт' if fm['even'] >= 0.5 else 'нечет'} {_pct(max(fm['even'], 1.0 - fm['even']))}")
+    hcp = _pick.handicap_pick(e)
+    if hcp:
+        out.append(f"Гандикап по геймам: {fav} −{hcp[0][1:]}")
     return out
 
 
 def _pick_text(pk) -> str:
-    return f"{pk[1]} — {_pct(pk[2])}" if pk else "нет"
+    """Выбор (pick.shown_picks) словами чата."""
+    code, text, _p = pk
+    if code.startswith("U"):
+        return f"Сумма геймов <{code[1:]}"
+    return f"Победа {text.removeprefix('победа ')}" if code == "W" else text
+
+
+def _pick_lines(e: dict) -> list[str]:
+    picks = [_pick_text(pk) for pk in _pick.shown_picks(e)]
+    if not picks:
+        return ["➡️ Главного выбора нет"]
+    return [f"➡️ ГЛАВНЫЙ ВЫБОР: {picks[0]}"] + [f"           {p}" for p in picks[1:]]
 
 
 def _junior_lines(e: dict) -> list[str]:
@@ -286,21 +282,18 @@ def _junior_lines(e: dict) -> list[str]:
         full = alt.get("full")
         pw = full[0]["pw"] if full else alt["mk"]["pw"]
         T = full[0].get("T") if full else (alt["mk"].get("d") or {}).get("T")
-        parts = [f"победитель {af if pw >= 0.5 else ad} {_pct(max(pw, 1.0 - pw))}"]
+        parts = [f"победитель {af if pw >= 0.5 else ad}"]
         if T:
-            parts.append(f"≈{_pick.median(T)} геймов")
-        parts.append(f"выбор «{_pick_text(_pick.main_pick(alt))}»")
+            parts.append(f"геймов {_pick.median(T)}")
+        parts.append(f"выбор «{', '.join(map(_pick_text, _pick.shown_picks(alt))) or 'нет'}»")
         txt += " Без них: " + ", ".join(parts)
     return [txt]
 
 
-PICK_CAVEAT = "заход ≠ выгода: прибыльность не доказана, сверь с кэфом"      # у главного выбора нет кэфа: P — не ценность
-
-
 def _match_msg(e: dict) -> str:
-    """Сообщение матча (решение владельца 08.12.2026): все рынки, как у конторы, БЕЗ кэфов — что вероятнее всего
-    и с какой вероятностью; рейтинг надёжности данных пары; один главный выбор (pick.main_pick). Строки — из расклада
-    с поправкой T-028 (ev["full"][0]); старая модель без сетов — только тотал и главный выбор."""
+    """Компактное сообщение матча (решение владельца 12.12.2026): рейтинг надёжности данных пары, главный выбор и по
+    одному самому вероятному исходу на рынок, БЕЗ кэфов, процентов и промежутков. Строки — из расклада с поправкой
+    T-028 (ev["full"][0])."""
     m = e["meta"]
     fav, dog = _names(e)
     score, col, why = _pick.reliability(e)
@@ -308,20 +301,12 @@ def _match_msg(e: dict) -> str:
     mf, md = (" 🎓" if e["fav"] in jn else ""), (" 🎓" if e["dog"] in jn else "")
     out = [f"{col} {score}/100 · {_hhmm(e) or _when_ru(m.get('when', ''))} · {str(m.get('t', ''))[:30]}"
            f"{' · квалификация' if e.get('qual') else ''}",
-           f"{fav.upper()} (сильная){mf} — {dog} (слабая){md}"]
-    if e.get("full"):
-        out += _market_lines(e["full"][0], fav, dog)
-    else:
-        out += _games("Всего геймов", ((e.get("mk") or {}).get("d") or {}).get("T"))
-    pk = _pick.main_pick(e)
-    out += ["", f"➡ ГЛАВНЫЙ ВЫБОР: {_pick_text(pk)}" if pk
-            else f"➡ Главного выбора нет: ни один рынок не набрал {PICK_P:.0%}"]
-    if pk:
-        out.append(PICK_CAVEAT)
-    out += _junior_lines(e) + _warns(e)
+           f"{fav.upper()} (сильная){mf} — {dog} (слабая){md}", ""]
+    out += _pick_lines(e) + [""] + _market_lines(e, fav, dog)
+    notes = _junior_lines(e) + _warns(e)
     if col != _pick.GREEN and why:
-        out.append("ℹ Рейтинг снижен: " + "; ".join(why))
-    return "\n".join(out)
+        notes.append("ℹ Рейтинг снижен: " + "; ".join(why))
+    return "\n".join(out + notes)
 
 
 TG_MAX_MATCHES = 15
@@ -383,6 +368,7 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
              f"🔴 ниже {REL_YELLOW}.",
              f"🔵 — у слабой меньше {REL_BLUE_DOG_N} матчей: свой расчёт рейтинга, на истории такие «меньше» заходили "
              "реже прогноза.",
-             "Строки матча — вероятности отдельных рынков, а не один связный сценарий.",
+             "Строки матча — отдельные рынки, а не один связный сценарий.",
+             "Заход не значит выгода: прибыльность не доказана, сверь с кэфом.",
              "⚠ — проверь перед ставкой. Ставки делаешь только ты."]
     return ["\n".join(head)] + [_match_msg(e) for e in sel]

@@ -1,6 +1,6 @@
 """Прогноз без кефів (itfbot/pick.py, рішення власника 08.12.2026): медіана й найвужчий проміжок, головний вибір,
 рейтинг надійності даних, повідомлення матчу, колонки журналу й розбір, юніорські матчі в оцінці розкладу. Мережі немає."""
-import argparse, csv, datetime, os, random, re, shutil, unittest
+import argparse, csv, datetime, os, random, shutil, unittest
 from unittest import mock
 
 import helpers
@@ -259,30 +259,47 @@ class MatchMessage(unittest.TestCase):
         msg = T._match_msg(full_ev())
         lines = msg.splitlines()
         self.assertTrue(lines[0].startswith("🟢 89/100 · 12:00 · W35 Town"), lines[0])
-        for row in ("Победитель: Strong >99 %",
-                    "Счёт по сетам: 2:0 — 75 % (2:1 — 25 %, 1:2 — <1 %, 0:2 — <1 %)",
-                    "Сетов: 2 — 75 %", "Гандикап по сетам: Strong −1.5 — 75 %",
-                    "1-й сет: Strong 75 % (чаще 6:2)", "2-й сет: Strong >99 % (чаще 6:3)",
-                    "3-й сет, если будет: Strong >99 %",
-                    "Всего геймов: ≈17 (чаще 17)", "Геймы Strong: ≈12 (чаще 12)", "Геймы Weak: ≈5 (чаще 5)",
-                    "Фора по геймам: Strong выигрывает на ≈6 (чаще 6–7)", "Чёт/нечет: чёт 50 %"):
-            self.assertIn(row, lines)
-        self.assertRegex(msg, r"\n\n➡ (ГЛАВНЫЙ ВЫБОР: .+ — .+ %|Главного выбора нет: ни один рынок не набрал 70%)")
+        self.assertEqual(lines[1:3], ["STRONG (сильная) — Weak (слабая)", ""])
+        rows = ["Победитель: Strong", "Счёт по сетам: 2:0", "Гандикап по сетам: Strong −1.5", "Всего геймов: 17",
+                "Геймы Strong: 12", "Геймы Weak: 5"]
+        start = lines.index(rows[0])
+        self.assertEqual(lines[start:start + len(rows)], rows)
+        self.assertEqual(lines[start + len(rows)], "Гандикап по геймам: Strong −" + PK.handicap_pick(full_ev())[0][1:])
+        self.assertTrue(lines[3].startswith("➡️ ГЛАВНЫЙ ВЫБОР: "), lines[3])
+        for gone in ("%", "чаще", "≈", "Сетов:", "1-й сет", "2-й сет", "3-й сет", "Чёт/нечет"):
+            self.assertNotIn(gone, msg)
         self.assertNotIn("→", msg)
         self.assertNotRegex(msg, r"\d\.\d\d")
         self.assertNotIn("18.5", msg)                                # лінію 18.5 не радимо (рішення 26.11.2026)
         self.assertLessEqual(len(msg), 3800)
-        for m, a, b in re.findall(r"≈(\d+) \(чаще (\d+)(?:–(\d+))?\)", msg):          # «чаще» містить медіану
-            self.assertTrue(int(a) <= int(m) <= int(b or a), (m, a, b))
 
-    def test_weaker_side_shown_when_more_likely_and_no_third_set_line(self):
+    def test_weaker_side_shown_when_more_likely(self):
         e = full_ev(S={"3-6": 0.75, "6-2": 0.25}, P={"2-0": 0.2, "0-2": 0.8}, S2={"2-6": 0.8, "6-1": 0.2}, pw=0.2)
         msg = T._match_msg(e)
-        for row in ("Победитель: Weak 80 %", "1-й сет: Weak 75 % (чаще 6:3)", "2-й сет: Weak 80 % (чаще 6:2)",
-                    "Гандикап по сетам: Weak +1.5 — 80 %",
-                    "Счёт по сетам: 0:2 — 80 % (2:0 — 20 %, 2:1 — <1 %, 1:2 — <1 %)"):
+        for row in ("Победитель: Weak", "Гандикап по сетам: Weak +1.5", "Счёт по сетам: 0:2"):
             self.assertIn(row, msg.splitlines())
-        self.assertNotIn("3-й сет", msg)                             # трьох сетів не було: set_w[2] = None
+
+    def test_main_choice_shows_two_lines(self):
+        e = tg_ev("12:00", 0.80)                                     # «меньше 16.5» набирает поріг і
+        fm = MK.compute(dist())                                      # фора −5.5 теж
+        e["full"] = (fm, fm)
+        self.assertEqual(T._match_msg(e).splitlines()[3:6],
+                         ["➡️ ГЛАВНЫЙ ВЫБОР: Strong −5.5 по геймам", "           Сумма геймов <16.5", ""])
+        self.assertEqual(PK.main_pick(e)[0], "U16.5")                # у журнал — один, за старим порядком
+
+    def test_main_choice_single_line_and_wording(self):
+        e = full_ev()
+        hcp, under = PK.handicap_pick(e), PK.main_pick(e)
+        got = PK.shown_picks(e)
+        self.assertIn(under, got)                                    # вибір журналу завжди серед показаних
+        self.assertEqual(got[0], hcp)
+        want = [f"➡️ ГЛАВНЫЙ ВЫБОР: {T._pick_text(got[0])}"] + [f"           {T._pick_text(p)}" for p in got[1:]]
+        self.assertEqual(T._match_msg(e).splitlines()[3:3 + len(want)], want)
+        self.assertEqual(T._pick_text(("U16.5", "меньше 16.5", 0.8)), "Сумма геймов <16.5")
+        self.assertEqual(T._pick_text(("W", "победа Strong", 0.8)), "Победа Strong")
+        none = tg_ev("12:00", 0.20)
+        none["mk"]["pw"] = 0.55
+        self.assertIn("➡️ Главного выбора нет", T._match_msg(none).splitlines())
 
     def test_margin_wording(self):
         self.assertEqual(T._margin({-3: 0.6, 1: 0.4}, "Strong", "Weak"),

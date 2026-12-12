@@ -982,7 +982,7 @@ class TelegramLayoutTests(helpers.TmpCase):
         self.assertIn("надёжность данных о паре, а не вероятность: 🟢 от 70, 🟡 45–69, 🔴 ниже 45", head)
         self.assertIn("🔵 — у слабой меньше 10 матчей: свой расчёт рейтинга, на истории такие «меньше» заходили "
                       "реже прогноза", head)
-        self.assertIn("вероятности отдельных рынков, а не один связный сценарий", head)
+        self.assertIn("отдельные рынки, а не один связный сценарий", head)
         self.assertIn("Ставки делаешь только ты", head)
         self.assertNotIn("Экспресс", head)                                       # экспрессы — только в консоли
         self.assertNotIn("→", "\n".join([head] + one))
@@ -1026,18 +1026,15 @@ class TelegramLayoutTests(helpers.TmpCase):
             _h, only = self.msgs(evs)
         self.assertIn("11:00", only.splitlines()[0])                             # равный рейтинг — раньше по времени
 
-    def test_pick_carries_profitability_caveat_and_no_pick_does_not(self):
-        from itfbot.integrations.telegram import PICK_CAVEAT
-        _head, one = self.msgs([tg_ev("12:00", 0.80)])
-        lines = one.splitlines()
-        i = next(k for k, ln in enumerate(lines) if ln.startswith("➡ ГЛАВНЫЙ ВЫБОР"))
-        self.assertEqual(lines[i + 1], PICK_CAVEAT)
-        self.assertIn("прибыльность не доказана", PICK_CAVEAT)
+    def test_profitability_caveat_is_in_summary_and_no_pick_is_said(self):
+        head, one = self.msgs([tg_ev("12:00", 0.80)])
+        self.assertIn("прибыльность не доказана", head)
+        self.assertIn("➡️ ГЛАВНЫЙ ВЫБОР: Сумма геймов <16.5", one.splitlines())
         from itfbot import pick as PK
-        with mock.patch.object(PK, "main_pick", return_value=None):
+        with mock.patch.object(PK, "shown_picks", return_value=[]):
             _head, one = self.msgs([tg_ev("12:00", 0.80)])
-        self.assertIn("Главного выбора нет", one)
-        self.assertNotIn(PICK_CAVEAT, one)
+        self.assertIn("➡️ Главного выбора нет", one.splitlines())
+        self.assertNotIn("ГЛАВНЫЙ ВЫБОР", one)
 
     def test_token_file_is_read_with_decode_secret(self):
         """Файл из PowerShell (UTF-16 с BOM) и пробелы/кавычки не портят токен."""
@@ -1062,22 +1059,24 @@ class TelegramLayoutTests(helpers.TmpCase):
         _head, one = self.msgs([e])
         lines = one.splitlines()
         self.assertEqual(lines[1], "STRONG (сильная) — Weak (слабая)")
-        self.assertIn("Всего геймов: ≈16 (чаще 14–16)", lines)
-        self.assertIn(f"➡ ГЛАВНЫЙ ВЫБОР: меньше 16.5 — {round(100 * cal.under(0.80))} %", lines)    # 14.5, 15.5 < 70 %
+        self.assertIn("Всего геймов: 16", lines)
+        self.assertIn("➡️ ГЛАВНЫЙ ВЫБОР: Сумма геймов <16.5", lines)            # 14.5, 15.5 < 70 %
+        self.assertNotIn("%", one)
         self.assertNotIn("Победитель", one)
         self.assertNotIn("ℹ", one)                                               # 🟢 — причин не пишем
         self.assertNotIn("18.5", one)                                            # лінію 18.5 не радимо (26.11.2026)
 
     def test_junior_matches_marked_and_shown_without_them(self):
         e = tg_ev("12:00", 0.80)
-        e["junior"], e["alt"] = {"Bea Weak": 12}, tg_ev("12:00", 0.86)
+        e["junior"], e["alt"] = {"Bea Weak": 12}, tg_ev("12:00", 0.10)           # без юниорских «меньше» не набирает
         _head, one = self.msgs([e])
         lines = one.splitlines()
         self.assertEqual(lines[1], "STRONG (сильная) — Weak (слабая) 🎓")
         jl = next(ln for ln in lines if ln.startswith("🎓"))
         self.assertIn("с юниорскими матчами Weak (12, вес 0.4)", jl)
-        self.assertIn(f"Без них: победитель Strong 97 %, выбор «меньше 16.5 — {round(100 * cal.under(0.86))} %»", jl)
-        self.assertNotEqual(round(100 * cal.under(0.86)), round(100 * cal.under(0.80)))       # інший розрахунок
+        self.assertIn("Без них: победитель Strong, выбор «Победа Strong»", jl)         # інший розрахунок
+        self.assertIn("➡️ ГЛАВНЫЙ ВЫБОР: Сумма геймов <16.5", lines)
+        self.assertNotIn("%", one)
         self.assertTrue(lines[0].startswith("🟢 79/100 "), lines[0])              # 89 − штраф REL_PENALTY["junior"]
 
     def test_same_surname_keeps_full_names(self):
