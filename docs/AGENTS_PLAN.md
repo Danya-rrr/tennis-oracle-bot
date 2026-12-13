@@ -53,7 +53,7 @@
 - Запреты: `--telegram`, `auto`; запись состояния только через `util.atomic_write` / `atomic_new_csv`.
 
 ### validator
-- Код: `backtests`, `backtest_core`, `cutoff`, `tails`, `glicko`, `reliability`,
+- Код: `backtests`, `backtest_core`, `known`, `cutoff`, `tails`, `glicko`, `reliability`,
   `tools/{odds_backtest,audit_calibration,calib_fit,markets_calib,market_drift,market_ref_fit}.py`.
 - Тесты: `test_backtests`, `test_leakage`, `test_odds_backtest`, `test_tails`, `test_reliability`, `test_market_drift`.
 - Правила: walk-forward без случайного разбиения; параметры не подбираются на тестовом отрезке;

@@ -73,6 +73,8 @@ def main():
     ap.add_argument("--fit-to", type=int, default=20260701)
     ap.add_argument("--test-to", type=int, default=20261201)
     a = ap.parse_args()
+    if not a.train_before <= a.fit_from < a.fit_to < a.test_to:
+        sys.exit("Дати мають іти так: --train-before <= --fit-from < --fit-to < --test-to")
     wo = []
     matches = load_history(wo)
     itf_only = sum(1 for m in matches if m["tour"] == "W" and m["itf"]) >= 50000

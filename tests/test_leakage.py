@@ -271,6 +271,11 @@ class EmbargoWindow(CommandCase):
                    {"_core_fit": self.results, "core_bins_build": self.results},
                    {"score": lambda calls: calls[0][0][0]})          # перший виклик — пари підбору
 
+    def test_markets_calib_rejects_fit_inside_training(self):
+        with self.assertRaisesRegex(SystemExit, "--train-before <= --fit-from"):
+            self.tool("markets_calib", "--train-before", self.D1, "--fit-from", 20230101, "--fit-to", self.D2,
+                      "--test-to", 20250101)
+
 
 class UndatedRows(CommandCase):
     """Рядок із датою, якої немає в календарі, бектести пропускають і кажуть скільки: результат той самий, що без нього."""
