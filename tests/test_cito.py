@@ -24,6 +24,10 @@ def page(items, has_next=False, total_pages=1):
 
 
 class ToFs(unittest.TestCase):
+    def test_quarterfinal_is_main_draw(self) -> None:
+        for rd, qual in (("QF", False), ("Quarterfinal", False), ("Q2", True)):
+            self.assertEqual(_to_fs(row("A A", "B B", "m", rnd=rd))["isQualification"], qual)
+
     def test_completed_match(self):
         x = _to_fs(row("Anna A", "Bea B", "m1"))
         self.assertEqual((x["homePlayer"], x["awayPlayer"], x["winner"], x["score"], x["matchId"]), ("Anna A", "Bea B", "home", "6-1 6-2", "cito:m1"))
@@ -43,6 +47,12 @@ class ToFs(unittest.TestCase):
 
 
 class Pull(ModelCase):
+    def test_reserve_applies_between_weeks(self) -> None:
+        with mock.patch.object(cito, "_get", return_value=(page([]), cito.CITO_CREDIT_RESERVE)) as req:
+            self.assertEqual(cito_pull(YDAY - datetime.timedelta(days=7), YDAY, quiet=True), (0, 1, False))
+        self.assertEqual(req.call_count, 1)
+        self.assertEqual(cito._state()["done"], (YDAY - datetime.timedelta(days=1)).isoformat())
+
     def setUp(self):
         for f in glob.glob(self.path("data", "*_fs_*.csv")) + glob.glob(self.path("data", "cito_raw_*")) + \
                 [self.path("data", ".fs_seen"), self.path("data", ".cito_state.json"), self.path(".cito_key")]:
