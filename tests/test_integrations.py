@@ -350,6 +350,42 @@ class OddsPapiStateFiles(OddsPapiBase):
 
 
 class OddsPapiClient(OddsPapiBase):
+    def test_untrusted_api_bases_never_receive_secrets(self) -> None:
+        from unittest import mock
+        from itfbot.integrations import cito
+
+        endpoints = [
+            (apify, "APIFY_BASE", SystemExit, lambda: apify._apify_call("GET", "runs", "SECRETKEY")),
+            (apify, "APIFY_BASE", SystemExit, lambda: apify._apify_run({}, "SECRETKEY", 1)),
+            (cito, "CITO_BASE", cito.CitoError, lambda: cito._get("/test", {}, "SECRETKEY")),
+            (oddspapi, "OP_BASE", OddsApiError, lambda: oddspapi._op_account_fetch()),
+            (oddspapi, "OP_BASE", OddsApiError, lambda: _op_get("historical-odds")),
+        ]
+        with FakeNet(lambda *a: {}) as net:
+            for mod, key, error, call in endpoints:
+                bad = getattr(mod, key).replace("https://", "https://foreign.invalid/")
+                with mock.patch.object(mod, key, bad), self.assertRaises(error) as exc:
+                    call()
+                self.assertNotIn("SECRETKEY", str(exc.exception))
+        self.assertEqual(net.calls + net.account_calls, [])
+
+    def test_secrets_are_not_forwarded_on_redirect(self) -> None:
+        from unittest import mock
+        from itfbot.integrations import cito
+
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("offline")) as send, \
+                mock.patch("time.sleep"):
+            with self.assertRaises(cito.CitoError):
+                cito._get("/test", {}, "SECRETKEY")
+            with self.assertRaises(SystemExit):
+                apify._apify_call("GET", "runs", "SECRETKEY")
+            with self.assertRaises(SystemExit):
+                apify._apify_run({}, "SECRETKEY", 1)
+        for call in send.call_args_list:
+            req = call.args[0]
+            self.assertNotIn("SECRETKEY", str(req.headers))
+            self.assertIn("SECRETKEY", str(req.unredirected_hdrs))
+
     def test_no_key(self):
         os.remove(oddspapi.OP_KEY_FILE)
         with self.assertRaises(OddsApiError):

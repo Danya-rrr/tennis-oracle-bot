@@ -42,7 +42,7 @@ class FakeNet:
     def __call__(self, req, timeout=None):
         url = getattr(req, "full_url", req)
         data = getattr(req, "data", None)
-        headers = dict(getattr(req, "headers", {}) or {})
+        headers = dict(req.header_items()) if hasattr(req, "header_items") else dict(getattr(req, "headers", {}) or {})
         if self.account is not None and "/v4/account?" in str(url):
             self.account_calls.append(url)
             return FakeResp(account_body(*self.account))

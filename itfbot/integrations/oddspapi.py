@@ -1,5 +1,5 @@
 """OddsPapi: кефи букмекерів для кандидатів, recheck."""
-import csv, datetime, http.client, json, os, re, sys, urllib.request, urllib.error, urllib.parse
+import csv, datetime, http.client, json, math, os, re, sys, urllib.request, urllib.error, urllib.parse
 
 from ..betting import devig, margin
 from .. import matchgate as _gate
@@ -12,7 +12,7 @@ from ..scope import classify_draw
 from .. import junior as _junior
 from .. import pick as _pick
 from .telegram import _reliable, tg_send
-from ..util import _surf_norm, atomic_write, format_warning
+from ..util import _surf_norm, atomic_write, format_warning, redact
 from ..util import decode_secret as _op_decode_key
 
 
@@ -20,7 +20,8 @@ from ..util import decode_secret as _op_decode_key
 # Ключ: файл .oddspapi_key поруч із ботом або змінна ODDSPAPI_KEY. Запити йдуть лише для матчів, які вже пройшли відбір,
 # щоб не витрачати ліміт. PZBuk в OddsPapi немає. Ролі контор (config.py, B1): кефи ставки лише з DECISION_BOOK (superbet.pl), справедлива ціна лише з
 # FAIR_PRICE_BOOK (pinnacle), eFortuna виключена з рішень. Запасних контор НЕМАЄ: якщо Superbet не дає кефів, рішення пропускається.
-OP_BASE = os.environ.get("ODDSPAPI_BASE", "https://api.oddspapi.io/v4").rstrip("/")
+_OP_URL = "https://api.oddspapi.io/v4"
+OP_BASE = os.environ.get("ODDSPAPI_BASE", _OP_URL).rstrip("/")
 OP_KEY_FILE = os.path.join(HERE, ".oddspapi_key")
 OP_MARKETS_FILE = os.path.join(HERE, "oddspapi_markets.json")
 OP_USAGE_FILE = os.path.join(HERE, "oddspapi_usage.json")
@@ -134,11 +135,13 @@ def _safe_cap(s):
     return max(cap, 0)
 
 
-def _op_account_fetch():
+def _op_account_fetch() -> dict:
     """Безкоштовний /v4/account (у квоту не рахується). -> {limit, used, plan, live_odds_books, superbet_live}. Будь-яка неточність -> QuotaUnavailable.
     Поля взято з фактичної відповіді: subscriptions[].is_active, request_limit, request_count, plan, bookmakers.<slug>.has_live_odds."""
     import time as _t
     import urllib.parse as _up
+    if OP_BASE != _OP_URL:
+        raise QuotaUnavailable("недопустима адреса ODDSPAPI_BASE")
     key = _op_key()
     if not key:
         raise QuotaUnavailable(f"немає ключа: запиши його у файл {os.path.basename(OP_KEY_FILE)} поруч із ботом")
@@ -151,7 +154,7 @@ def _op_account_fetch():
         raise QuotaUnavailable(f"квоту неможливо перевірити (/v4/account: HTTP {e.code}); платний запит не надіслано")
     except (urllib.error.URLError, OSError) as e:
         # той самий текст, що й раніше для платного запиту без зв'язку: мережі немає, запит не надіслано
-        raise QuotaUnavailable("немає зв'язку: " + str(getattr(e, "reason", e)).replace(key, "***"))
+        raise QuotaUnavailable("немає зв'язку: " + redact(getattr(e, "reason", e), key))
     _t.sleep(OP_PAUSE)
     try:
         d = json.loads(raw)
@@ -280,19 +283,21 @@ def _op_budget_today():
     return max(0, min(cap - used_m, per_day - used_d))
 
 
-def _op_set_cap(a):
+def _op_set_cap(a: object) -> None:
     global OP_MONTH_CAP
     v = getattr(a, "oddspapi_month_cap", None)
-    if v:
-        OP_MONTH_CAP = int(v)
+    if v is not None:
+        OP_MONTH_CAP = max(0, int(v))
 
 
-def _op_get(path, **params):
+def _op_get(path: str, *, _budget: dict | None = None, **params: object) -> object:
     """Один запит до OddsPapi. Ключ ніколи не потрапляє в текст помилки.
     Платний шлях (усе, крім OP_FREE_PATHS) іде лише через _quota_reserve -> запит -> _quota_finish. Прапорець _free ігнорується: безкоштовність
     визначає шлях. Тайм-аут/обрив не повторюється автоматично (невідомо, чи провайдер урахував запит); 429 REQUEST_LIMIT_EXCEEDED не повторюється."""
     import time as _t
     import urllib.parse as _up
+    if OP_BASE != _OP_URL:
+        raise OddsApiError("недопустима адреса ODDSPAPI_BASE")
     params.pop("_free", None)
     free = path in OP_FREE_PATHS
     key = _op_key()
@@ -303,7 +308,12 @@ def _op_get(path, **params):
     req = urllib.request.Request(OP_BASE + "/" + path + "?" + _up.urlencode(q),
                                  headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) itf-bot/0.6", "Accept": "application/json"})
     for attempt in range(3):
+        if _budget is not None and _budget["left"] <= 0:
+            raise OddsApiError("вичерпано ліміт запитів на кефи за запуск")
         tok = None if free else _quota_reserve(path)
+        if _budget is not None:
+            _budget["left"] -= 1
+            _budget["asked"] += 1
         outcome = "uncertain"                       # якщо щось незвичне перерве виконання, запит лишається врахованим як «невідомий»
         try:
             try:
@@ -311,12 +321,12 @@ def _op_get(path, **params):
                     raw = r.read().decode("utf-8", "replace")
                 outcome = "ok"
             except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", "replace").replace(key, "***")[:200]
+                body = redact(e.read().decode("utf-8", "replace"), key)[:200]
                 limit_hit = "REQUEST_LIMIT_EXCEEDED" in body
                 outcome = "limit" if limit_hit else "error"
                 if limit_hit:
                     raise OddsApiError("квоту провайдера вичерпано (HTTP 429 REQUEST_LIMIT_EXCEEDED); платні запити заблоковано до 1-го числа")
-                if e.code == 429 and attempt < 2:
+                if e.code == 429 and attempt < 2 and (_budget is None or _budget["left"] > 0):
                     _t.sleep(7.0)
                     continue
                 if e.code in (401, 403):
@@ -324,7 +334,7 @@ def _op_get(path, **params):
                 raise OddsApiError(f"HTTP {e.code} {body}")
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:   # HTTPException: обрив під час читання (IncompleteRead)
                 outcome = "uncertain"
-                raise OddsApiError("немає зв'язку: " + str(getattr(e, "reason", e)).replace(key, "***"))
+                raise OddsApiError("немає зв'язку: " + redact(getattr(e, "reason", e), key))
         finally:
             if tok is not None:
                 _quota_finish(tok, outcome)
@@ -451,9 +461,14 @@ def _op_day(f):
     return None
 
 
-def oddspapi_prepare(day_from, day_to, a):
+def oddspapi_prepare(day_from: int, day_to: int, a: object) -> dict | None:
     """Один запит на список матчів (і, раз на тиждень, один на каталог ринків). -> стан для oddspapi_quotes або None."""
     _op_set_cap(a)
+    limit = getattr(a, "oddspapi_max", None)
+    limit = OP_MAX if limit is None else int(limit)
+    if limit <= 0 or OP_MONTH_CAP <= 0:
+        print("OddsPapi: нульовий бюджет, запитів не витрачено.")
+        return None
     books, notes = decision_books(getattr(a, "oddspapi_books", None))
     for n_ in notes:
         print(f"⚠ OddsPapi: {n_}")
@@ -502,11 +517,11 @@ def oddspapi_prepare(day_from, day_to, a):
     if not any(v["fam"] == "tot" for v in mk.values()):
         print("⚠ OddsPapi: у каталозі ринків не знайдено тоталу геймів. Продовжую без кефів.")
         return None
-    return {"mk": mk, "fx": fx, "books": books, "left": min(int(getattr(a, "oddspapi_max", None) or OP_MAX), _op_budget_today()),
+    return {"mk": mk, "fx": fx, "books": books, "left": min(limit, _op_budget_today()),
             "asked": 0, "found": 0, "low": 0, "nofix": 0, "skipped": 0, "err": "", "amb": 0, "rej": 0, "verified": 0, "review": []}
 
 
-def _op_price(market, oid):
+def _op_price(market: dict, oid: object) -> float | None:
     try:
         node = market["outcomes"][str(oid)]["players"]["0"]
     except (KeyError, TypeError):
@@ -519,7 +534,7 @@ def _op_price(market, oid):
         p = float(node.get("price"))
     except (TypeError, ValueError):
         return None
-    return p if p > 1.0 else None
+    return p if math.isfinite(p) and p > 1.0 else None
 
 
 def _xref_view(op):
@@ -614,13 +629,11 @@ def _op_fair(under, over):
     return fair
 
 
-def _op_board(op, f, swap):
+def _op_board(op: dict, f: dict, swap: bool) -> dict | None:
     """Один запит кефів на матч f. Кефи ставки беруться ЛИШЕ з DECISION_BOOK (op["books"] = [superbet.pl]); якщо вона не дає тоталів, кефів ставки немає
     (запасної контори немає, прихованого перемикання немає). Pinnacle розбирається окремо як справедлива ціна (g["fair"], g["refs"])."""
-    op["left"] -= 1
-    op["asked"] += 1
     try:
-        odds = _op_get("odds", fixtureId=f["id"])
+        odds = _op_get("odds", fixtureId=f["id"], _budget=op)
     except OddsApiError as e:
         op["err"] = str(e)
         return None

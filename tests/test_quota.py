@@ -280,6 +280,26 @@ class Concurrency(QuotaBase):
 
 
 class AllPathsShareOneGuard(QuotaBase):
+    def test_explicit_zero_never_opens_connection(self) -> None:
+        for per_run, monthly in ((0, 240), (1, 0), (-1, 240)):
+            args = argparse.Namespace(oddspapi_max=per_run, oddspapi_month_cap=monthly)
+            with self.net() as net:
+                self.assertIsNone(OP.oddspapi_prepare(739000, 739000, args))
+            self.assertEqual(net.calls, [])
+            self.assertEqual(OP.OP_MONTH_CAP, monthly)
+
+    def test_rate_limit_retry_counts_against_run_limit(self) -> None:
+        def slow(url: str) -> None:
+            raise http_error(url, 429, "slow down")
+
+        self.paid = slow
+        for limit in (0, 1, 2):
+            op = {"left": limit, "asked": 0}
+            with self.net() as net:
+                self.assertIsNone(OP._op_board(op, {"id": "test"}, False))
+            self.assertEqual((len(paid_calls(net)), op["asked"], op["left"]), (limit, limit, 0))
+            self.assertTrue(all("_budget" not in url for url in paid_calls(net)))
+
     def test_15_auto_core_card_path_cannot_bypass(self):
         """auto -> core_scan_cmd і core/card --oddspapi -> oddspapi_prepare / oddspapi_quotes -> _op_board -> _op_get."""
         self.api["used"] = 240
