@@ -178,6 +178,7 @@ class JournalTests(helpers.TmpCase):
         rows, filled, left = P.fill_results()
         self.assertEqual((filled, left), (1, 0))
         r, = P.read()
+        self.assertTrue(r["result_id"])
         self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("15", "1", "6-1 6-2"))
         self.assertEqual(P.record([fake_ev(YDAY, 0.30, None)]), (0, 0))                                   # з результатом — не змінюється
         txt = P.review_text(P.read(), YDAY.isoformat())
@@ -660,6 +661,23 @@ class JournalLeaksTests(helpers.TmpCase):
         # заповнений рядок за сьогодні (позицію розрахували вручну) тримає матч і при include_today=False
         self.assertEqual(resmatch.assign([mk("2026-11-08")], cands, today="2026-11-09", include_today=False,
                                          settled=[mk("2026-11-09")]), {})
+
+    def test_settled_before_nearer_row_and_new_rematch(self) -> None:
+        from itfbot.journals import resmatch
+        old = dict(match_day="2026-11-24", p1="A One", p2="B Two", total_games="15")
+        new = dict(old, match_day="2026-11-25", total_games="")
+        m = dict(w="A One", l="B Two", date=20261125, total=15)
+        later = dict(m, date=20261124, total=17)
+
+        def lookup(matches: list[dict]) -> dict:
+            return resmatch.assign([new], lambda r: matches, today="2026-12-01", settled=[old])
+
+        self.assertEqual(lookup([m]), {})
+        self.assertEqual(lookup([m, later]), {0: later})
+        old["result_id"] = resmatch.result_id(m)
+        same_score = dict(later, total=15)
+        self.assertEqual(lookup([same_score, dict(m), m]), {0: same_score})
+        self.assertEqual(lookup([dict(m, w="Alias", _raw=(m["w"], m["l"]))]), {})
 
     def test_settled_near_bounds(self):
         from itfbot.journals import resmatch

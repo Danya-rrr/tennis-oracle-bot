@@ -46,7 +46,7 @@ COLS = (["match_day", "start", "tournament", "surface", "qual", "p1", "p2", "fav
          "p_win", "mean_games"]
         + [f"u{L:g}" for L in CORE_LINES] + [f"m{L:g}" for L in CORE_LINES] + [f"k{L:g}" for L in CORE_LINES]
         + ["quotes", "cal", "model", "late", "first_ts", "last_ts", "total_games", "fav_won", "result", "close", "checked_ts"]
-        + FM_COLS + PICK_COLS)
+        + FM_COLS + PICK_COLS + ["result_id"])
 
 
 def read():
@@ -305,6 +305,7 @@ def fill_results(rows=None, today=None):
             fav_first = fav_w is not False
             r.update(total_games=str(m["total"]), fav_won="" if fav_w is None else str(int(fav_w)),
                      result=" ".join(f"{x}-{y}" if fav_first else f"{y}-{x}" for x, y in m["sets"]) if m["sets"] else f"{m['gw']}-{m['gl']}")
+        r["result_id"] = _resmatch.result_id(m)
         r["checked_ts"] = ts
         filled += 1
     closed = fill_close(rows)
