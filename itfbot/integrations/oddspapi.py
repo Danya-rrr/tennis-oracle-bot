@@ -12,7 +12,7 @@ from ..scope import classify_draw
 from .. import junior as _junior
 from .. import pick as _pick
 from .telegram import _reliable, tg_send
-from ..util import _surf_norm, atomic_write, format_warning, redact
+from ..util import _surf_norm, atomic_write, format_warning, journal_locked, redact
 from ..util import decode_secret as _op_decode_key
 
 
@@ -26,6 +26,7 @@ OP_KEY_FILE = os.path.join(HERE, ".oddspapi_key")
 OP_MARKETS_FILE = os.path.join(HERE, "oddspapi_markets.json")
 OP_USAGE_FILE = os.path.join(HERE, "oddspapi_usage.json")
 OP_LOG = os.path.join(HERE, "odds_oddspapi.csv")
+OP_REFS_LOG = os.path.join(HERE, "odds_oddspapi_refs.csv")  # окремі знімки лише Pinnacle без контори рішення
 OP_WATCH_FILE = os.path.join(HERE, "oddspapi_watch.json")
 OP_FIX_FILE = os.path.join(HERE, "oddspapi_fixtures.json")
 OP_TENNIS, OP_BOOKS, OP_MAX, OP_PAUSE = 12, DECISION_BOOK, 25, 1.2
@@ -646,64 +647,65 @@ def _op_board(op: dict, f: dict, swap: bool) -> dict | None:
     refs = {slug: r for slug in OP_REF_BOOKS if slug not in full for r in [_op_book_full(op["mk"], books, slug)] if r}     # справедлива ціна; кефів ставки з неї немає
     fair = _op_fair(refs[FAIR_PRICE_BOOK][0], refs[FAIR_PRICE_BOOK][2]) if FAIR_PRICE_BOOK in refs else {}
     found = [(slug, full[slug][0], full[slug][1]) for slug in op["books"] if slug in full]
-    if not found:
-        return {"quoted": [], "odds12": None, "book": "", "all": {}, "fix": f, "swap": swap, "others": {}, "refs": refs, "fair": fair}
-    slug, under, ml = found[0]
+    slug, under, ml = found[0] if found else ("", {}, None)
     low = sorted((L, under[L]) for L in CORE_LINES if L in under)
-    op["found"] += 1
-    op["low"] += bool(low)
+    if found:
+        op["found"] += 1
+        op["low"] += bool(low)
     g = {"quoted": [("U", L, o) for L, o in low], "odds12": ((ml[1], ml[0]) if swap else ml) if ml else None,
-         "book": slug, "all": under, "fix": f, "swap": swap, "ml_raw": ml,
-         "others": {},
-         "over": full[slug][2], "rows": {s_: v_ for s_, v_ in full.items()}, "refs": refs, "fair": fair}
+         "book": slug, "all": under, "fix": f, "swap": swap, "ml_raw": ml, "others": {},
+         "over": full[slug][2] if found else {}, "rows": full, "refs": refs, "fair": fair}
+    if not found and not refs:
+        return g
     try:
         _op_log(g)
     except OSError as e:                      # журнал кефів зайнятий (Excel) чи диск повний: кефи вже отримано, працюємо далі
-        print(f"⚠ Кефи OddsPapi не записано в {os.path.basename(OP_LOG)} ({e})", file=sys.stderr)
+        log = OP_LOG if found else OP_REFS_LOG
+        print(f"⚠ Кефи OddsPapi не записано в {os.path.basename(log)} ({e})", file=sys.stderr)
     return g
 
 
 OP_LOG_COLS = ["ts", "fixture", "day", "p1", "p2", "book", "odds1", "odds2", "under_lines", "over_lines", "start_utc", "draw"]
 
 
-def _op_log_header():
+def _op_log_header(path: str | None = None) -> bool:
     """Файл журналу зі старою шапкою (без нових колонок) оновлюється на місці: старі рядки лишаються, нові колонки в них порожні.
     Якщо шапка чужа, старий файл відкладається під іншою назвою, а не псується."""
-    if not os.path.exists(OP_LOG):
+    path = path or OP_LOG
+    if not os.path.exists(path) or not os.path.getsize(path):
         return True
-    with open(OP_LOG, encoding="utf-8") as f:
-        first = f.readline().rstrip("\r\n")
+    with open(path, encoding="utf-8") as f:
+        cols = f.readline().rstrip("\r\n").split(",")
+        if cols == OP_LOG_COLS:
+            return False
         rest = f.read()
-    cols = first.split(",")
-    if cols == OP_LOG_COLS:
-        return False
     if cols == OP_LOG_COLS[:len(cols)]:
-        tmp = OP_LOG + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="") as f:
+        with atomic_write(path, "w", encoding="utf-8", newline="") as f:
             f.write(",".join(OP_LOG_COLS) + "\n" + rest)
-        os.replace(tmp, OP_LOG)
         return False
-    os.replace(OP_LOG, OP_LOG + "." + datetime.datetime.now().strftime("%Y%m%d%H%M%S") + ".bak")
+    os.replace(path, path + "." + datetime.datetime.now().strftime("%Y%m%d%H%M%S%f") + ".bak")
     return True
 
 
-def _op_log(g):
+@journal_locked("OP_LOG")
+def _op_log(g: dict) -> None:
     """Кожен отриманий кеф із часом спостереження (UTC, секунди), часом старту матчу (UTC) і класом сітки: щоб бачити рух кефів і брати закриття.
     Обидва боки тоталу пишуться окремо (under_lines / over_lines). Довідкова контора (Pinnacle) пишеться окремим рядком і з польськими не змішується."""
-    new = _op_log_header()
+    path = OP_LOG if g["book"] else OP_REFS_LOG
+    new = _op_log_header(path)
     f_ = g["fix"]
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     start_utc = datetime.datetime.fromtimestamp(f_["ts"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if f_.get("ts") else ""
     day = _dstr(f_["day"]) if f_["day"] else ""
     draw = f_.get("draw") or "UNKNOWN"
     fmt = lambda d: " ".join(f"{L:g}@{o:g}" for L, o in sorted((d or {}).items()))
-    rows = [(g["book"], g["ml_raw"], g["all"], g.get("over"))]
+    rows = [(g["book"], g["ml_raw"], g["all"], g.get("over"))] if g["book"] else []
     if g.get("rows"):
         rows += [(s_, v_[1], v_[0], v_[2]) for s_, v_ in g["rows"].items() if s_ != g["book"]]
     else:
         rows += [(s_, None, u_, None) for s_, u_ in (g.get("others") or {}).items()]
     rows += [(s_, v_[1], v_[0], v_[2]) for s_, v_ in (g.get("refs") or {}).items()]
-    with open(OP_LOG, "a", newline="", encoding="utf-8") as f:
+    with open(path, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if new:
             w.writerow(OP_LOG_COLS)
@@ -763,9 +765,11 @@ def _start_ts(it):
         return None
 
 
-def _op_watch_item(g, it, h, w_, n1, n2, s1, s2, q, day, when, ev):
+def _op_watch_item(g: dict, it: dict, h: str, w_: str, n1: str, n2: str, s1: str, s2: str, q: bool,
+                   day: int, when: str, ev: dict) -> dict:
     f = g["fix"]
     return {"fid": f["id"], "p1": f["p1"], "p2": f["p2"], "fday": f["day"], "swap": bool(g.get("swap")),
+            "fts": f.get("ts"), "draw": f.get("draw"),
             "h": h, "w": w_, "n1": n1, "n2": n2, "s1": s1, "s2": s2, "q": bool(q), "qk": item_stage(it)[1], "surf": _surf_norm(it.get("surface")),
             "day": day, "start": _start_ts(it) or f.get("ts"), "when": when, "t": str(it.get("tournament", "")), "score": round(ev["score"], 1),
             "best": bool(ev["best"]), "book": g.get("book", ""), "lines": {f"{k:g}": v for k, v in (g.get("all") or {}).items()},
@@ -781,7 +785,8 @@ def _op_watch_load():
         return {}
 
 
-def _op_watch_save(new=None, d=None):
+@journal_locked("OP_WATCH_FILE")
+def _op_watch_save(new: list[dict] | None = None, d: dict | None = None) -> None:
     """Додає кандидатів у файл спостереження; старі (позавчорашні) прибирає. Повторна перевірка вже перевіреного не скидається."""
     d = _op_watch_load() if d is None else d
     for w in new or []:
@@ -790,6 +795,12 @@ def _op_watch_save(new=None, d=None):
             w["rechecked"] = old.get("rechecked", "")
             w["fails"] = old.get("fails", 0)
             w["best"] = w["best"] or old.get("best", False)
+            if old.get("pending_tg"):
+                pending = old["pending_tg"]
+                until = pending["until"]
+                if w.get("start") and old.get("start"):
+                    until = min(until, w["start"] - (old["start"] - until))
+                w["pending_tg"] = dict(pending, until=until)
         d[str(w["fid"])] = w
     today = datetime.date.today().toordinal()
     d = {k: v for k, v in d.items() if v.get("day", today) >= today - 1}
@@ -822,12 +833,43 @@ def _recheck_bet_text(b: dict, book: str, stake: float | None) -> str:
     return s + "\nПрибыльность правила не подтверждена."
 
 
-def recheck_cmd(a):
+def _deliver_rechecks(d: dict, watches: list[dict]) -> None:
+    """Повторюємо лише доставку вже оплаченої перевірки. Кожне повідомлення підтверджуємо окремо."""
+    import time
+
+    for w in watches:
+        pending = w.get("pending_tg")
+        if not pending:
+            continue
+        if time.time() < pending["until"]:
+            ok, reason = tg_send("ITF bot · коэффициенты перед стартом\n\n" + pending["text"]
+                                 + "\n\nПроверь коэффициент в своей конторе. Ставки делаешь только ты."
+                                 + " Прибыльность правила не подтверждена.")
+            if not ok:
+                print(f"⚠ Telegram: {redact(reason)}. Повторю доставку за наступного recheck --telegram.",
+                      file=sys.stderr)
+                continue
+        del w["pending_tg"]
+        _op_watch_save(d=d)
+
+
+def _watch_fixture(w: dict) -> dict:
+    """Старі записи не мають полів фікстури fts і draw. Для них беремо відомий час і стадію розкладу."""
+    draw = w.get("draw") or classify_draw(w.get("q") if w.get("qk", True) else None)[0]
+    return {"id": w["fid"], "p1": w["p1"], "p2": w["p2"], "day": w.get("fday"),
+            "ts": w.get("fts") or w.get("start"), "draw": draw}
+
+
+@journal_locked("OP_WATCH_FILE")
+def recheck_cmd(a: object) -> None:
     """Кандидати з ранкового відбору, що стартують у найближчі години: ще один запит кефів і вердикт.
     Якщо кеф дійшов до «від», пише СТАВКА (і в Telegram з --telegram). Нічого не ставить."""
     import time as _t
     _op_set_cap(a)
     d = _op_watch_load()
+    telegram = getattr(a, "telegram", False)
+    if telegram:
+        _deliver_rechecks(d, list(d.values()))
     now = _t.time()
     due = [w for w in d.values() if not w.get("rechecked") and w.get("start")
            and 600 < w["start"] - now <= a.hours * 3600]               # і ті, що вранці дали СТАВКУ: перед рішенням EV рахується заново
@@ -863,7 +905,7 @@ def recheck_cmd(a):
         if op["left"] <= 0:
             op["skipped"] += 1
             continue
-        g = _op_board(op, {"id": w["fid"], "p1": w["p1"], "p2": w["p2"], "day": w.get("fday")}, w.get("swap", False))
+        g = _op_board(op, _watch_fixture(w), w.get("swap", False))
         if g is None:                       # запит не вдався (T-014, рішення власника 09.12.2026): повтор у наступному recheck,
             w["fails"] = int(w.get("fails") or 0) + 1                      # але не більше OP_RECHECK_TRIES спроб
             if w["fails"] >= OP_RECHECK_TRIES:
@@ -887,11 +929,11 @@ def recheck_cmd(a):
         was_best = bool(w.get("best"))
         w["best"] = bool(ev["best"])
         chat = _reliable(ev, _pick.reliability(ev))      # в чат — те же условия, что утром (12.12.2026); консоль — все
+        tg_txt = ""
         if was_best and not ev["best"]:
             txt = f"✘ СИГНАЛ СКАСОВАНО: вранішня ставка більше не проходить перевірку ({ev['verdict']})"
             print("      " + txt)                      # скасування — у чат за будь-якого кольору (09.12.2026)
             tg_txt = f"✘ СИГНАЛ ОТМЕНЁН: утренняя ставка больше не проходит проверку ({_ru_verdict(ev['verdict'])})"
-            msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{tg_txt}")
         if ev["best"]:
             b = ev["best"]
             txt = (f"✔ СТАВКА: {_mkt_name(b['kind'], b['key'])} @{b['odds']:.2f} ({g['book']}), "
@@ -899,15 +941,18 @@ def recheck_cmd(a):
                    f"(песимістично {100 * b['el']:+.0f}%)" + (f", ставка {ev['stake']:.0f} zł" if ev.get("stake") else ""))
             print("      " + txt)
             if chat:
-                msgs.append(f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n"
-                            f"{_recheck_bet_text(b, g['book'], ev.get('stake'))}")
+                tg_txt = _recheck_bet_text(b, g["book"], ev.get("stake"))
             else:
                 held += 1
                 print("      у чат не надсилається: прогноз ненадійний (pick.chat_ok)")
+        if tg_txt:
+            msgs.append(w)
+            if telegram:
+                text = f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{tg_txt}"
+                w["pending_tg"] = {"text": text, "until": w["start"] - (600 if ev["best"] else 0)}
     _op_watch_save(d=d)
     _op_report(op)
-    if msgs and getattr(a, "telegram", False):
-        tg_send("ITF bot · коэффициенты перед стартом\n\n" + "\n\n".join(msgs)
-                + "\n\nПроверь коэффициент в своей конторе. Ставки делаешь только ты. Прибыльность правила не подтверждена.")
+    if telegram:
+        _deliver_rechecks(d, msgs)
     if not msgs and not held:
         print("Нових ставок за правилом немає.")

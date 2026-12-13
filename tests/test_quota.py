@@ -250,6 +250,24 @@ class Outcomes(QuotaBase):
 
 
 class Concurrency(QuotaBase):
+    def test_parallel_watch_updates_keep_both_fixtures(self) -> None:
+        code = textwrap.dedent(f"""
+            import sys, time
+            sys.path.insert(0, {ROOT!r})
+            from itfbot.integrations import oddspapi as OP
+            OP.OP_WATCH_FILE = {OP.OP_WATCH_FILE!r}
+            load = OP._op_watch_load
+            def delayed_load():
+                current = load()
+                time.sleep(0.5)
+                return current
+            OP._op_watch_load = delayed_load
+            OP._op_watch_save([{{"fid": sys.argv[1]}}])
+        """)
+        ps = [subprocess.Popen([sys.executable, "-B", "-c", code, name]) for name in ("A", "B")]
+        self.assertEqual([p.wait(timeout=30) for p in ps], [0, 0])
+        self.assertEqual(set(OP._op_watch_load()), {"A", "B"})
+
     def test_11_two_processes_race_for_last_request(self):
         script = textwrap.dedent(f"""
             import sys, time
