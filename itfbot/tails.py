@@ -2,10 +2,11 @@
 сегменту, признак разницы опыта, отбор по нижней границе разрыва (LCB) и риск снятия/неявки. Только измерение: модель,
 вердикты и журналы не меняются.
 
-Защита от утечки. Результат матча известен с known_by: импорт (_fs_, точная дата) — в день матча; строка Sackmann
+Защита от утечки. Результат матча известен с known_by: точная дата — в день матча, ручная неделя ITF — через 13 дней;
+строка Sackmann
 (дата = понедельник недели турнира) — через 6 дней, у «Шлемов» и PM (две недели) — через 13; W/O — через 27, как в
 cutoff.keep_wo. Прогноз — по состоянию только из матчей с known_by < start (start — самый ранний возможный день матча;
-квалификация Sackmann — за 2 дня до даты строки). Ранние круги той же недели Sackmann в прогноз поздних кругов
+квалификация с датой недели — за 2 дня до даты строки). Ранние круги той же недели Sackmann в прогноз поздних кругов
 не входят: это строже рабочего запуска. Каждый прогноз проверяется check_snapshot (snapshot_at < start),
 нарушение — исключение.
 Оговорка: known_by — правило по уровню, а не классы cutoff.CLASS_L (даты TML не по понедельникам, турниры с несколькими
@@ -28,6 +29,8 @@ from dataclasses import dataclass
 
 from . import reliability as rl
 from . import config
+from .cutoff import CLASS_L, import_class
+from .dataquality import QUAL_ROUNDS
 from .journals import predictions as _pred
 from .glicko import RET_W, SCALE, Glicko2
 from .ratings import Elo
@@ -93,9 +96,13 @@ def events(ms: Iterable[dict], wo: Iterable[tuple]) -> list[Event]:
         if m["tour"] != "W":
             continue
         d = _ord(m["date"])
-        qual = (m.get("rd") or "").startswith("Q")
-        start = d if m["fs"] else d - (QUAL_EARLY if qual else 0)
-        lag = 0 if m["fs"] else SACK_LAG_2W if m.get("lvl") in ("G", "PM") else SACK_LAG
+        qual = m.get("rd") in QUAL_ROUNDS
+        if m["fs"]:
+            cls = import_class(m.get("src", ""), m.get("date_precision"))
+            lag = 0 if cls == "X" else CLASS_L[cls]
+        else:
+            lag = SACK_LAG_2W if m.get("lvl") in ("G", "PM") else SACK_LAG
+        start = d - (QUAL_EARLY if qual and lag else 0)
         out.append(Event(start, d + lag, m["w"], m["l"], m["surface"], bool(m["ret"]), False,
                          qual, bool(m.get("itf")), _week(d)))
     for date, w, l, tour in wo:
@@ -418,6 +425,9 @@ def backtest_tails_cmd(a: argparse.Namespace) -> None:
 
     def keep(e: Event) -> bool:
         if e.start < fit_from or not e.itf:
+            return False
+        # На границе отрезков исход ещё неизвестен для подбора. В историю он попадёт через apply_known.
+        if e.start < eval_from <= e.known_by:
             return False
         if e.start >= eval_from and was_seen(e, seen):
             dropped[0] += 1

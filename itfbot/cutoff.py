@@ -1,7 +1,7 @@
 """Відсічка навчання без витоку майбутнього: які рядки бази можна брати в модель «станом на дату» (tools/odds_backtest.py).
 
 У базі Sackmann дата рядка — тиждень турніру, а не день матчу, тому для кожного рядка береться L — останній можливий день
-результату. Клас рядка: X — точна дата (імпорт `_fs_`); W1 / W2 — тижневий турнір на один чи два тижні; D — сумнівне
+результату. Клас рядка: X — точна дата імпорту; W1 / W2 — тижневий турнір на один чи два тижні; D — сумнівне
 (найширший запас). Турнір входить у навчання цілком і лише якщо L < until (until — перший заборонений день).
 Жіночі (`wta*`) й інші файли мають окремі таблиці турнірів: однаковий tourney_id у них — різні турніри.
 """
@@ -23,6 +23,13 @@ def src_kind(fname):
     if re.match(r"^wta_matches_(qual_itf_)?\d{4}\.csv$", f):
         return "sackmann"
     return "other"
+
+
+def import_class(src: str, precision: str | None) -> str:
+    """У старих ручних імпортах ITF дата може бути понеділком турніру навіть для півфіналу."""
+    if "_fs_manual_" in src.lower() and precision != "day":
+        return "W1"
+    return "X"
 
 
 def _date(d):
@@ -92,6 +99,8 @@ def read_rows(data_dir=None, women=True):
             ok_date = False
         cls = row_class(kind, (r.get("tourney_level") or "").strip(), r.get("draw_size"), date,
                         tid_multi_dates=len(tid_dates.get((kind, tid), ())) > 1, has_tid=bool(tid)) if ok_date else "D"
+        if ok_date and kind == "fs":
+            cls = import_class(name, r.get("date_precision"))
         rows.append({"src": name, "src_kind": kind, "tid": tid, "date": date, "date_ok": ok_date, "cls": cls,
                      "wo": any(t in (r.get("score") or "") for t in _WO_TOKENS)})
     return rows
@@ -132,7 +141,7 @@ def until_filter(until, data_dir=None):
             stats["undated"] += 1
             continue
         if r["src_kind"] == "fs":
-            L, cls = row_L("X", r["date"]), "X"
+            L, cls = row_L(r["cls"], r["date"]), r["cls"]
         elif r["tid"]:
             L, cls = t_L[r["tid"]], t_cls[r["tid"]]
         else:
@@ -143,13 +152,14 @@ def until_filter(until, data_dir=None):
         else:
             stats["buffer"] += 1
 
-    def keep(m):
+    def keep(m: dict) -> bool:
         try:
             d = _date(m["date"])
         except (ValueError, TypeError):
             return False
         if m.get("fs"):
-            return d.toordinal() + CLASS_L["X"] < u
+            cls = import_class(m.get("src", ""), m.get("date_precision"))
+            return d.toordinal() + CLASS_L[cls] < u
         tid = m.get("tid") or ""
         table = other_L if m.get("tour") == "M" else t_L
         if tid and tid in table:

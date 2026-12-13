@@ -134,6 +134,29 @@ class RowClass(unittest.TestCase):
 
 
 class UntilFilter(TmpCase):
+    def test_manual_week_not_known_on_thursday(self) -> None:
+        self.write("wta_matches_fs_manual_20261213.csv",
+                   [_row(20260928, "Alice One", "Eve Two", rd="QF"),
+                    _row(20260928, "Cara Three", "Alice One", rd="SF")])
+        names, cut = self.kept(_day(20261001))
+        self.assertEqual(names, [])
+        self.assertEqual(cut["rows"]["buffer"], 2)
+        self.check_boundary(["Alice One", "Cara Three"], 20260928, 13)
+
+    def test_fs_precision_agrees_with_raw_counts(self) -> None:
+        src = "wta_matches_fs_manual_20261213.csv"
+        with open(self.path("data", src), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, [*COLS, "date_precision"])
+            w.writeheader()
+            for precision in ("day", "week", "", "?"):
+                w.writerow(dict(_row(20260928, "Alice One", "Eva Two"), date_precision=precision))
+        cut = cutoff.until_filter("2026-10-01")
+        self.assertEqual(cut["rows"]["included"], 1)
+        m = {"src": src, "fs": True, "date": 20260928}
+        for precision in ("day", "week", "", "?"):
+            self.assertEqual(cut["keep"](dict(m, date_precision=precision)), precision == "day")
+
+
     def write(self, name, rows):
         with open(self.path("data", name), "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, COLS)
