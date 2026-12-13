@@ -54,6 +54,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
 import argparse, datetime, os, sys, time
 
 from .analysis import analyze_cmd
+from .books import finite, nonnegative, odds_value, positive, tax_rate
 from .auto import auto_cmd, forecast_cmd
 from .backtest_core import backtest_core_cmd
 from .backtests import backtest, backtest_totals, simulate_cmd, tune_cmd
@@ -84,8 +85,8 @@ from .util import start_from, utf8_stdio
 # ---------- спільні групи аргументів ----------
 def _build_args(p):
     """Параметри перебудови моделі: ті самі значення в build, auto, cito, fill."""
-    p.add_argument("--tendency-k", type=float, default=64.0, dest="tendency_k")
-    p.add_argument("--shift-scale", type=float, default=0.75, dest="shift_scale")
+    p.add_argument("--tendency-k", type=finite, default=64.0, dest="tendency_k")
+    p.add_argument("--shift-scale", type=finite, default=0.75, dest="shift_scale")
 
 
 def _oddspapi_args(p, max_default=OP_MAX, switch=True):
@@ -98,8 +99,8 @@ def _oddspapi_args(p, max_default=OP_MAX, switch=True):
 
 
 def _threshold_args(p):
-    p.add_argument("--min-share", type=float, default=CORE_MIN_SHARE, dest="min_share")
-    p.add_argument("--min-score", type=float, default=CORE_MIN_SCORE, dest="min_score")
+    p.add_argument("--min-share", type=finite, default=CORE_MIN_SHARE, dest="min_share")
+    p.add_argument("--min-score", type=finite, default=CORE_MIN_SCORE, dest="min_score")
 
 
 def _from_type(txt: str) -> float:
@@ -120,8 +121,8 @@ def _from_arg(p: argparse.ArgumentParser) -> None:
 
 
 def _money_args(p):
-    p.add_argument("--bankroll", type=float)
-    p.add_argument("--tax", type=float, default=DEFAULT_TAX)
+    p.add_argument("--bankroll", type=positive)
+    p.add_argument("--tax", type=tax_rate, default=DEFAULT_TAX)
 
 
 def _command(sub, name, fn, **kw):
@@ -144,10 +145,10 @@ def _add_auto(sub):
     p.add_argument("--schedule-source", choices=["apify", "oddspapi"], default="apify", dest="schedule_source",
                    help="apify = повний розклад Flashscore ($0.004 за матч; якщо Apify недоступний, сам переходить на OddsPapi); "
                         "oddspapi = 1 безкоштовний запит, але не всі турніри")
-    p.add_argument("--fill-usd", type=float, default=0.0, dest="fill_usd",
+    p.add_argument("--fill-usd", type=nonnegative, default=0.0, dest="fill_usd",
                    help="підтягнути свіжі матчі гравчинь із пар з розривом, потім із застарілими даними, "
                         "не більше стільки $ за запуск (напр. 1.0); з --research добираються пробіли пар з першого проходу")
-    p.add_argument("--fill-min-share", type=float, dest="fill_min_share",
+    p.add_argument("--fill-min-share", type=finite, dest="fill_min_share",
                    help="підтягувати лише пари, де фаворитці очікувано не менше цієї частки геймів "
                         f"(за замовч. {FILL_MIN_SHARE}); з --research не діє")
     p.add_argument("--fill-stale-days", type=int, dest="fill_stale_days",
@@ -163,8 +164,8 @@ def _add_auto(sub):
                         "«сильна — слабка» з обома гравчинями (research.csv, Telegram) БЕЗ прогнозів і журналів; "
                         "далі ручні матчі в research_add*.csv і команда forecast. Несумісний з --research і --oddspapi")
     _build_args(p)
-    p.add_argument("--min-share", type=float, default=0.64, dest="min_share")
-    p.add_argument("--min-score", type=float, default=CORE_MIN_SCORE, dest="min_score")
+    p.add_argument("--min-share", type=finite, default=0.64, dest="min_share")
+    p.add_argument("--min-score", type=finite, default=CORE_MIN_SCORE, dest="min_score")
     p.add_argument("--show-unknown", type=int, default=10, dest="show_unknown")
     p.add_argument("--cards", type=int, default=3, help="скільки повних карток показати")
     _money_args(p)
@@ -210,7 +211,7 @@ def _add_card(sub):
     p.add_argument("--date", default="", help="день матчу РРРР-ММ-ДД (за замовч. сьогодні)")
     p.add_argument("--qual", action="store_true", help="матч кваліфікації")
     p.add_argument("--tournament", default="", help="назва турніру, напр. \"W15 Antalya\": рівень W15…W100 модель враховує")
-    p.add_argument("--odds1", type=float, help="кеф на перемогу першої"); p.add_argument("--odds2", type=float, help="кеф на перемогу другої")
+    p.add_argument("--odds1", type=odds_value, help="кеф на перемогу першої"); p.add_argument("--odds2", type=odds_value, help="кеф на перемогу другої")
     p.add_argument("--lines", default="", help='тотали менше: "15.5=2.11 14.5=1.90"')
     p.add_argument("--hcp", default="", help='фора фаворитки по геймах: "8.5=2.11 9.5=1.90"')
     p.add_argument("--s1", default="", help='точний рахунок 1-го сету: "6-0=2.66"')
@@ -227,13 +228,13 @@ def _add_analyze(sub):
     p = _command(sub, "analyze", analyze_cmd, help="аналітичне заключення по матчу без ставок: перевага, достовірність, умови відмови")
     p.add_argument("p1"); p.add_argument("p2"); p.add_argument("--surface", default="")
     p.add_argument("--date", default="", help="день матчу РРРР-ММ-ДД (за замовч. сьогодні)")
-    p.add_argument("--qual", action="store_true"); p.add_argument("--odds1", type=float); p.add_argument("--odds2", type=float)
+    p.add_argument("--qual", action="store_true"); p.add_argument("--odds1", type=odds_value); p.add_argument("--odds2", type=odds_value)
     p.add_argument("--lines", default="", help='тотали менше: "15.5=2.11 16=1.80"')
     p.add_argument("--hcp", default="", help='фора фаворитки: "8.5=2.11"')
     p.add_argument("--over", default="", help='кефи на «більше» для тих самих ліній: "15.5=1.65": дає ринкову ймовірність без маржі (інформація)')
     p.add_argument("--s1", default="", help='рахунок 1-го сету: "6-0=2.66"')
     _money_args(p)
-    p.add_argument("--odds-age-min", type=float, dest="odds_age_min", help="скільки хвилин тому отримано кефи (без цього ставка заборонена)")
+    p.add_argument("--odds-age-min", type=nonnegative, dest="odds_age_min", help="скільки хвилин тому отримано кефи (без цього ставка заборонена)")
     p.add_argument("--dq-strict", action="store_true", dest="dq_strict", help="CAUTION за якістю даних теж забороняє ставку (за замовч. лише INSUFFICIENT_DATA)")
     p.add_argument("--start", help="початок матчу UTC, 2026-11-14T09:00:00: після старту ставка заборонена")
     p.add_argument("--json", action="store_true")
@@ -243,7 +244,7 @@ def _add_analyze(sub):
 
 def _add_recheck(sub):
     p = _command(sub, "recheck", recheck_cmd, help="ще раз запитати кефи для кандидатів, що скоро стартують")
-    p.add_argument("--hours", type=float, default=3.0, help="перевіряти матчі, що стартують у найближчі N годин")
+    p.add_argument("--hours", type=nonnegative, default=3.0, help="перевіряти матчі, що стартують у найближчі N годин")
     _oddspapi_args(p, max_default=6, switch=False)
     _money_args(p)
     _threshold_args(p)
@@ -254,7 +255,7 @@ def _add_research(sub):
     p = _command(sub, "research", research_cmd, help="пари вище середнього і пробіли даних про гравчинь (без мережі)")
     p.add_argument("file", nargs="?", help="JSON розкладу; за замовчуванням schedule.json від останнього auto")
     _threshold_args(p)
-    p.add_argument("--usd", type=float, default=1.0, help="бюджет для кошторису платного добору, $ (нічого не запускає)")
+    p.add_argument("--usd", type=nonnegative, default=1.0, help="бюджет для кошторису платного добору, $ (нічого не запускає)")
     p.add_argument("--fresh-days", type=int, default=FRESH_DAYS, dest="fresh_days",
                    help="не пропонувати гравчинь, яких підтягували за стільки днів")
     p = _command(sub, "research-add", research_add_cmd, help="додати в базу матчі з ручного CSV")
@@ -276,28 +277,28 @@ def _add_journals(sub):
     p.add_argument("--day", help="РРРР-ММ-ДД, за замовч. учора"); p.add_argument("--all", action="store_true", help="усі матчі, не лише кандидати")
     p.add_argument("--telegram", action="store_true")
     p = _command(sub, "core-review", core_review_cmd, help="прогноз проти факту за журналом Core Engine")
-    p.add_argument("--tax", type=float, default=DEFAULT_TAX)
+    p.add_argument("--tax", type=tax_rate, default=DEFAULT_TAX)
     p = _command(sub, "pos", pos_cmd, help="записати реальну позицію: тотал, фора або рахунок 1-го сету")
     p.add_argument("p1"); p.add_argument("p2")
     p.add_argument("--market", required=True, help="u15.5 = тотал менше 15.5; h8.5 = фора фаворитки −8.5; s6-0 = 1-й сет 6:0")
-    p.add_argument("--odds", type=float, required=True); p.add_argument("--stake", type=float, required=True)
+    p.add_argument("--odds", type=odds_value, required=True); p.add_argument("--stake", type=positive, required=True)
     p.add_argument("--date", default="", help="день матчу РРРР-ММ-ДД (за замовч. сьогодні; ? = невідомо)")
     p.add_argument("--surface", default=""); p.add_argument("--qual", action="store_true"); p.add_argument("--tournament", default="")
     p.add_argument("--book", default="PZBuk")
     _money_args(p)
     p.add_argument("--result", choices=["W", "L", "V", "w", "l", "v"], help="якщо позиція вже розрахована")
-    p.add_argument("--payout", type=float, help="фактична виплата з купона")
+    p.add_argument("--payout", type=nonnegative, help="фактична виплата з купона")
     p.add_argument("--note", default=""); p.add_argument("--results1"); p.add_argument("--results2")
     p = _command(sub, "pos-result", pos_result_cmd, help="закрити позицію за фактом матчу")
     p.add_argument("id", nargs="?", type=int); p.add_argument("--auto", action="store_true", help="розрахувати всі відкриті за результатами з бази")
-    p.add_argument("--total", type=float, help="усього геймів у матчі")
-    p.add_argument("--margin", type=float, help="на скільки геймів фаворитка виграла (мінус, якщо програла)")
+    p.add_argument("--total", type=nonnegative, help="усього геймів у матчі")
+    p.add_argument("--margin", type=finite, help="на скільки геймів фаворитка виграла (мінус, якщо програла)")
     p.add_argument("--set1", help="рахунок 1-го сету з боку фаворитки, напр. 6-1")
     p.add_argument("--won", action="store_true"); p.add_argument("--lost", action="store_true"); p.add_argument("--void", action="store_true")
-    p.add_argument("--payout", type=float, help="фактична виплата з купона"); p.add_argument("--close", type=float, help="кеф закриття (для CLV)")
+    p.add_argument("--payout", type=nonnegative, help="фактична виплата з купона"); p.add_argument("--close", type=odds_value, help="кеф закриття (для CLV)")
     p.add_argument("--force", action="store_true", help="переписати вже розраховану позицію")
     p = _command(sub, "pos-review", pos_review_cmd, help="підсумок позицій: гроші, точність моделі, ризик")
-    p.add_argument("--bankroll", type=float)
+    p.add_argument("--bankroll", type=positive)
 
 
 # ---------- база й модель ----------
@@ -317,9 +318,9 @@ def _add_data(sub):
     _build_args(p)
     p = _command(sub, "fill", fill_cmd, help="свіжі матчі гравчинь (Apify sports-odds-lab, $0.005 за матч, разом із кефами на тотал); без --yes лише кошторис")
     p.add_argument("names", nargs="*", help="імена як у розкладі: \"Bosio V.\" \"Konishi Silva J.\"; без імен - пари з розривом із schedule.json")
-    p.add_argument("--file", help="JSON розкладу (за замовч. schedule.json)"); p.add_argument("--usd", type=float, default=1.0, help="стеля витрат за запуск, $")
+    p.add_argument("--file", help="JSON розкладу (за замовч. schedule.json)"); p.add_argument("--usd", type=nonnegative, default=1.0, help="стеля витрат за запуск, $")
     p.add_argument("--years", nargs="+", help="сезони, за замовч. поточний"); p.add_argument("--fresh-days", type=int, default=21, dest="fresh_days")
-    p.add_argument("--min-share", type=float, default=FILL_MIN_SHARE, dest="min_share", help="без імен: лише пари, де фаворитці очікувано не менше цієї частки геймів")
+    p.add_argument("--min-share", type=finite, default=FILL_MIN_SHARE, dest="min_share", help="без імен: лише пари, де фаворитці очікувано не менше цієї частки геймів")
     p.add_argument("--stale-days", type=int, default=FILL_STALE_DAYS, dest="stale_days",
                    help=f"без імен: на залишок бюджету гравчині із застарілими (старші за N днів) чи тонкими даними (за замовч. {FILL_STALE_DAYS}; 0 = вимкнути)")
     p.add_argument("--yes", action="store_true"); p.add_argument("--no-build", action="store_true", dest="no_build")
@@ -346,31 +347,32 @@ def _add_checks(sub):
     p.add_argument("--tune-from", type=int, dest="tune_from", help="початок відрізка для підбору порогів, YYYYMMDD")
     p.add_argument("--eval-from", type=int, dest="eval_from", help="початок незалежного тесту, YYYYMMDD")
     _threshold_args(p)
-    p.add_argument("--tax", type=float, default=DEFAULT_TAX)
+    p.add_argument("--tax", type=tax_rate, default=DEFAULT_TAX)
     p = _command(sub, "backtest-tails", backtest_tails_cmd,
                  help="P(перемога фаворитки) на хвостах: Elo і Glicko-2, перекалібровка, досвід, LCB, ризик зняття (лише замір)")
     p.add_argument("--fit-from", type=int, default=20220101, dest="fit_from", help="початок відрізка підбору, YYYYMMDD")
     p.add_argument("--eval-from", type=int, default=20250101, dest="eval_from", help="початок перевірки, YYYYMMDD")
-    p.add_argument("--tail-p", type=float, default=0.70, dest="tail_p", help="хвіст: P фаворитки не нижче")
+    p.add_argument("--tail-p", type=finite, default=0.70, dest="tail_p", help="хвіст: P фаворитки не нижче")
     p.add_argument("--tail-n", type=int, default=10, dest="tail_n", help="хвіст: у слабшої менше стількох матчів")
-    p.add_argument("--z", type=float, default=1.0, help="нижня межа розриву: μ − z·σ")
+    p.add_argument("--z", type=finite, default=1.0, help="нижня межа розриву: μ − z·σ")
     p.add_argument("--keep-seen", action="store_true", dest="keep_seen",
                    help="не прибирати з перевірки пари з predictions.csv і core_log.csv")
     for name, fn in (("backtest", backtest), ("backtest-totals", backtest_totals)):
         p = _command(sub, name, lambda a, fn=fn: fn(a.test_fraction), help="walk-forward перевірка на історії")
-        p.add_argument("--test-fraction", type=float, default=0.2)
+        p.add_argument("--test-fraction", type=finite, default=0.2)
     for name, fn in (("simulate", simulate_cmd), ("tune", tune_cmd)):
         p = _command(sub, name, fn, help="симуляція ставок на тотали / підбір параметрів на історії")
         p.add_argument("--eval-from", type=int, dest="eval_from", help="дата початку тесту YYYYMMDD, напр. 20240101")
-        p.add_argument("--test-fraction", type=float, default=0.2, dest="test_fraction")
-        p.add_argument("--margin", type=float, default=0.06); p.add_argument("--tax", type=float, default=DEFAULT_TAX)
-        p.add_argument("--thr", type=float, default=0.03, help="мінімальний edge для ставки")
-        p.add_argument("--tendency-k", type=float, default=TENDENCY_K, dest="tendency_k")
-        p.add_argument("--shift-scale", type=float, default=1.0, dest="shift_scale")
+        p.add_argument("--test-fraction", type=finite, default=0.2, dest="test_fraction")
+        p.add_argument("--margin", type=finite, default=0.06); p.add_argument("--tax", type=tax_rate, default=DEFAULT_TAX)
+        p.add_argument("--thr", type=finite, default=0.03, help="мінімальний edge для ставки")
+        p.add_argument("--tendency-k", type=finite, default=TENDENCY_K, dest="tendency_k")
+        p.add_argument("--shift-scale", type=finite, default=1.0, dest="shift_scale")
         p.add_argument("--book", choices=["base", "elo"], default="elo", help="який 'букмекер' для порівняння")
         p.add_argument("--offsets", default="-1,0,1", help="зсуви ліній від основної; 0 = тільки основна лінія")
         p.add_argument("--ks", default="32,64,128"); p.add_argument("--scales", default="0.5,0.75,1.0")
     p = _command(sub, "preflight", preflight_cmd, help="готовність до запуску: ключі (лише наявність), база, модель, журнали")
+    p.add_argument("--strict", action="store_true", help="ненульовий код за наявності проблем")
     p.add_argument("--probe-odds", action="store_true", dest="probe_odds"); p.add_argument("--probe-tg", action="store_true", dest="probe_tg")
     p = _command(sub, "odds-test", odds_test_cmd, help="перевірка ключа OddsPapi")
     p.add_argument("--oddspapi-books", default=OP_BOOKS, dest="oddspapi_books")

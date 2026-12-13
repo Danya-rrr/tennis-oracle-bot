@@ -163,6 +163,30 @@ class CoreScanTests(CoreBase):
         self.assertEqual((r["odds_fav"], r["odds_dog"]), ("1.1", "7"))          # у файлі Heddar (фаворитка) першою: кефи не переплутані
         self.assertEqual(r["quotes"], "U15.5@2 U16.5@1.7")
 
+    def test_bad_prices_never_reach_log(self) -> None:
+        p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
+        for bad in ("0", "1", "nan", "inf", "-inf"):
+            with self.subTest(bad=bad):
+                with open(self.path("odds.csv"), "w", encoding="utf-8-sig") as f:
+                    f.write(f"p1,p2,u15.5\nHeddar,Blinkova,{bad}\n")
+                self.assertNotEqual(run_cli("core", p, "--odds", self.path("odds.csv"))[0], 0)
+                self.assertNotEqual(run_cli("card", FAV_A, FAV_B, "--lines", f"15.5={bad}")[0], 0)
+        self.assertFalse(self.log())
+
+    def test_csv_match_is_one_to_one(self) -> None:
+        pair = core_cmds.Pair({"tournament": "W15 San Diego"}, "Smith A.", "Li X.", "Anna Smith", "Xia Li",
+                              "ok", "ok", False, "", TODAY.toordinal(), None)
+        row = dict(p1="Li X.", p2="Smith A.", odds1=4.5, odds2=1.1, date=TODAY.isoformat())
+        self.assertEqual(core_cmds._csv_prices([pair], [row])[0].odds12, (1.1, 4.5))
+        for bad in (dict(p1="Li Y."), dict(p2="Smith B."), dict(tournament="W15 San Antonio"),
+                    dict(date="2001-01-01")):
+            self.assertFalse(core_cmds._csv_prices([pair], [dict(row, **bad)]))
+        for pairs, rows in (([pair, pair], [row]), ([pair], [row, row])):
+            prices = core_cmds._csv_prices(pairs, rows)
+            self.assertEqual(len(prices), len(pairs))
+            for offer in prices.values():
+                self.assertEqual((offer.odds12, offer.quoted, offer.src), (None, [], "amb"))
+
     def test_odds_file_missing(self):
         p = self.write_schedule([sched_item("Blinkova A.", "Heddar H.")])
         self.assertNotEqual(run_cli("core", p, "--odds", self.path("nope.csv"))[0], 0)

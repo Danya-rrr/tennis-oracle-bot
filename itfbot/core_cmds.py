@@ -23,19 +23,20 @@ from .journals.core_log import core_log
 from .journals import predictions as _pred
 from . import calibration as _cal
 from .journals.positions import DAY_CAP_PCT
-from .util import _fnum, _item_when, _surf_norm, _tokset, _truthy, load_items, redact
+from .util import _item_when, _surf_norm, _toks, _truthy, load_items, redact, same_player
 from . import books as _books
 
 
-def _utc_start(txt):
-    """'2026-11-14T09:00:00' або '2026-11-14T09:00' (UTC) -> секунди; лише дата або сміття -> None."""
+def _utc_start(txt: object) -> float | None:
+    """Час ISO 8601 зі зміщенням або UTC за замовчуванням. Дата без часу не задає старту."""
     t = str(txt or "").strip()
-    for fmt, n in (("%Y-%m-%dT%H:%M:%S", 19), ("%Y-%m-%dT%H:%M", 16)):
-        try:
-            return datetime.datetime.strptime(t[:n], fmt).replace(tzinfo=datetime.timezone.utc).timestamp()
-        except ValueError:
-            continue
-    return None
+    if not re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", t):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(t)
+        return (dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _match_info(names, tournament, stage_flag=False, stage_texts=(), match_id=None, ts=None):
@@ -43,7 +44,7 @@ def _match_info(names, tournament, stage_flag=False, stage_texts=(), match_id=No
     return {"names": names, "tournament": tournament, "stage_flag": stage_flag, "stage_texts": list(stage_texts), "key": _gate.schedule_key(match_id, names, ts)}
 
 
-def _parse_kv(txt):
+def _parse_kv(txt: str | None) -> list[tuple[str, float]]:
     """'15.5=2.11 14.5=1.90' -> [('15.5', 2.11), ('14.5', 1.9)]; роздільник між парами: пробіл або ';'."""
     out = []
     for tok in re.split(r"[;\s]+", (txt or "").strip()):
@@ -54,17 +55,17 @@ def _parse_kv(txt):
             sys.exit(f"Не розумію '{tok}'. Формат: 15.5=2.11 14.5=1.90")
         k, v = tok.split(sep, 1)
         try:
-            out.append((k.strip().lstrip("uU<-+−"), float(v.replace(",", "."))))
+            out.append((k.strip().lstrip("uU<-+−"), _books.odds_value(v)))
         except ValueError:
             sys.exit(f"Не розумію кеф у '{tok}'. Формат: 15.5=2.11")
     return out
 
 
-def _quoted(lines, hcp, s1):
+def _quoted(lines: str | None, hcp: str | None, s1: str | None) -> list[tuple]:
     q = []
     try:
-        q += [("U", float(k.replace(",", ".")), o) for k, o in _parse_kv(lines)]
-        q += [("H", float(k.replace(",", ".")), o) for k, o in _parse_kv(hcp)]
+        q += [("U", _books.positive(k), o) for k, o in _parse_kv(lines)]
+        q += [("H", _books.positive(k), o) for k, o in _parse_kv(hcp)]
     except ValueError:
         sys.exit("Лінія має бути числом: --lines \"15.5=2.11\", --hcp \"8.5=2.11\"")
     q += [("S", k.replace(":", "-"), o) for k, o in _parse_kv(s1)]
@@ -78,23 +79,27 @@ def quotes_or_exit(texts):
         sys.exit(f"--quote: {e}")
 
 
-def card_cmd(a):
+def card_cmd(a: argparse.Namespace) -> None:
     """Картка одного матчу: профілі, оцінка, тотали з мінімальними кефами; з кефами - вердикт і ставка.
     --quote (кілька контор): та сама оцінка для кефів кожної контори з її податком і порівняння (itfbot/books.py)."""
     quotes = quotes_or_exit(getattr(a, "quote", None))
     ctx = _core_ctx_or_exit()
     C = ctx["C"]
     _core_index(ctx)
+    ts_d = _utc_start(a.date)
     if a.date:
         try:
             day = datetime.date(int(a.date[:4]), int(a.date[5:7]), int(a.date[8:10])).toordinal()
         except ValueError:
             sys.exit("Дата у форматі РРРР-ММ-ДД, напр. 2026-11-13")
-        ts_d = _utc_start(a.date)
+        if len(a.date) > 10 and ts_d is None:
+            sys.exit("Некоректний час старту в --date")
         if ts_d is not None:                           # час у --date — UTC; день матчу — за місцевим часом, як у розкладі (T-008)
             day = datetime.datetime.fromtimestamp(ts_d).date().toordinal()
     else:
         day = datetime.date.today().toordinal()
+    if ts_d is None or ts_d <= time.time():
+        print("⚠ Час старту невідомий або минув. Перевір, чи матч ще не почався.")
     surf = _surf_norm(a.surface)
     got, manual = [], False
     for q, res in ((a.p1, a.results1), (a.p2, a.results2)):
@@ -155,19 +160,6 @@ def card_cmd(a):
         except OSError as e:                              # файл відкритий в Excel: картка вже надрукована
             print(f"\n⚠ {os.path.basename(CORE_LOG)} не записано: {redact(e)}. Закрий файл і повтори card.")
     print("Нагадування: частоти взято з минулих матчів. Травм, погоди й мотивації модель не знає; очікуваний результат є оцінкою моделі, а не доведеною перевагою.")
-
-
-def _odds_for(rows, t1, t2):
-    """Рядок кефів з файлу для пари (за прізвищами). Повертає (рядок, чи гравчині в зворотному порядку)."""
-    for r in rows:
-        a_, b_ = _tokset(r.get("p1", "")), _tokset(r.get("p2", ""))
-        if not a_ or not b_:
-            continue
-        if a_ <= t1 and b_ <= t2:
-            return r, False
-        if a_ <= t2 and b_ <= t1:
-            return r, True
-    return None, False
 
 
 def _resolve_sched(name: str, ctx: dict, slug: str | None = None) -> tuple[str, str]:
@@ -267,8 +259,22 @@ def _load_odds_rows(a: argparse.Namespace) -> list[dict]:
         return []
     if not os.path.exists(a.odds):
         sys.exit(f"Файлу кефів {a.odds} немає")
-    with open(a.odds, newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+    with open(a.odds, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        cols = reader.fieldnames or []
+        if not {"p1", "p2"} <= set(cols) or len(cols) != len(set(cols)):
+            sys.exit("CSV кефів: потрібні p1, p2 і унікальні назви стовпців")
+        rows = list(reader)
+    for i, row in enumerate(rows, 2):
+        if None in row or not all((row.get(k) or "").strip() for k in ("p1", "p2")):
+            sys.exit(f"CSV кефів: помилковий рядок {i}")
+        for k in ("odds1", "odds2", *(f"u{line:g}" for line in CORE_LINES)):
+            if (row.get(k) or "").strip():
+                try:
+                    row[k] = _books.odds_value(row[k])
+                except ValueError:
+                    sys.exit(f"CSV кефів: рядок {i}, {k} — потрібен скінченний кеф понад 1")
+    return rows
 
 
 def _before_from(it: dict, a: argparse.Namespace) -> bool:
@@ -305,19 +311,63 @@ def _pair(ctx: dict, it: dict, ts: float | None) -> Pair | None:
     return Pair(it, h, w, n1, n2, s1, s2, qual, when, day, ts, known)
 
 
-def _file_prices(p: Pair, odds_rows: list[dict]) -> Prices:
-    if not odds_rows:
-        return Prices(None, [])
-    r, swap = _odds_for(odds_rows, _tokset(p.h) | _tokset(p.n1), _tokset(p.w) | _tokset(p.n2))
-    if not r:
-        return Prices(None, [])
-    o1, o2 = _fnum(r.get("odds1")), _fnum(r.get("odds2"))
-    quoted = []
-    for L in CORE_LINES:
-        o = _fnum(r.get(f"u{L:g}"))
-        if o:
-            quoted.append(("U", L, o))
-    return Prices((o2, o1) if swap else (o1, o2), quoted)
+def _odds_for(rows: list[dict], t1: set[str], t2: set[str]) -> tuple[dict | None, bool]:
+    """Сумісність для пар без ініціалів. Розклад використовує повні імена у _csv_matches."""
+    matches = []
+    for r in rows:
+        a, b = _toks(r.get("p1", "")), _toks(r.get("p2", ""))
+        if a[1] or b[1] or not a[0] or not b[0]:
+            continue
+        if a[0] <= t1 and b[0] <= t2:
+            matches.append((r, False))
+        if a[0] <= t2 and b[0] <= t1:
+            matches.append((r, True))
+    return matches[0] if len(matches) == 1 else (None, False)
+
+
+def _csv_player(name: str, scheduled: str, full: str) -> bool:
+    words, initials = _toks(name)
+    if not words:
+        return False
+    if len(words) == 1 and not initials:
+        return words <= _toks(scheduled)[0] or words <= _toks(full)[0]
+    other = _toks(scheduled)[1]
+    if initials and other and initials.isdisjoint(other):
+        return False
+    return same_player(name, scheduled) or same_player(name, full)
+
+
+def _csv_matches(r: dict, p: Pair) -> list[bool]:
+    """Допустимі орієнтації. Дату та турнір перевіряємо, якщо їх вказано у файлі."""
+    for key in ("date", "match_day"):
+        day = (r.get(key) or "").strip()
+        if day and day != datetime.date.fromordinal(p.day).isoformat():
+            return []
+    town = (r.get("tournament") or "").strip()
+    if town and town.casefold().split() != str(p.item.get("tournament") or "").casefold().split():
+        return []
+    return [swap for swap in (False, True)
+            if _csv_player(r["p2" if swap else "p1"], p.h, p.n1)
+            and _csv_player(r["p1" if swap else "p2"], p.w, p.n2)]
+
+
+def _csv_prices(pairs: list[Pair], rows: list[dict]) -> dict[int, Prices]:
+    """Один рядок на один матч і навпаки. Неоднозначність блокує і платний добір."""
+    found: dict[int, list[tuple]] = defaultdict(list)
+    for r in rows:
+        matches = [(i, s) for i, pair in enumerate(pairs) for s in _csv_matches(r, pair)]
+        for i, swap in matches:
+            found[i].append((r, swap, len(matches)))
+    out = {}
+    for i, offers in found.items():
+        r, swap, n = offers[0]
+        if len(offers) != 1 or n != 1:
+            out[i] = Prices(None, [], "amb")
+            continue
+        a, b = r.get("odds1") or None, r.get("odds2") or None
+        quoted = [("U", L, r[f"u{L:g}"]) for L in CORE_LINES if r.get(f"u{L:g}")]
+        out[i] = Prices(((b, a) if swap else (a, b)) if a or b else None, quoted)
+    return out
 
 
 def _juniors(ctx: dict) -> dict:
@@ -360,6 +410,7 @@ def _api_prices(ctx: dict, p: Pair, prices: Prices, op: dict, a: argparse.Namesp
 
 def _scan_items(ctx: dict, items: list[dict], odds_rows: list[dict], op: dict | None, a: argparse.Namespace) -> Scan:
     scan = Scan(defaultdict(int), [], [])
+    pairs = []
     for it in items:
         scan.stats["усього"] += 1
         if _truthy(it.get("isDoubles")):
@@ -376,8 +427,14 @@ def _scan_items(ctx: dict, items: list[dict], odds_rows: list[dict], op: dict | 
         p = _pair(ctx, it, ts)
         if p is None:
             continue
-        prices = _file_prices(p, odds_rows)
-        if op and not prices.quoted:
+        pairs.append(p)
+    offers = _csv_prices(pairs, odds_rows)
+    for i, p in enumerate(pairs):
+        it, ts = p.item, p.ts
+        prices = offers.get(i, Prices(None, []))
+        if prices.src == "amb":
+            scan.stats["неоднозначні кефи CSV"] += 1
+        elif op and not prices.quoted:
             prices = _api_prices(ctx, p, prices, op, a)
         meta = {"when": p.when, "t": str(it.get("tournament", "")), "src": prices.src, "ts": ts}
         ev = _evaluate(ctx, p, prices, a, meta)
@@ -454,6 +511,8 @@ def _print_prediction(i: int, e: dict, tax: float) -> None:
     star = "★" if e["wd"] in PRIO_DAYS else " "
     qual = " [КВАЛ]" if e["qual"] else ""
     print(f"{i:>2}. {star} {e['score']:>3.0f} | {m['when']} | {str(m['t'])[:24]}{qual} | {e['fav']} — {e['dog']}")
+    if m.get("ts") is None or m["ts"] <= time.time():
+        print("        ⚠ Час старту невідомий або минув. Перевір, чи матч ще не почався.")
     note = " | ⚠ суперниці немає в базі, перевір її на Flashscore" if _junior.adult_dog_n(e) == 0 else ""
     print(f"        ≈{e['share']:.0%} геймів у фаворитки, виграє ≈{min(e['mk']['pw'], 0.99):.0%}, "
           f"у середньому {e['mk']['mean']:.1f} геймів"

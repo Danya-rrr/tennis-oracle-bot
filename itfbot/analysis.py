@@ -6,14 +6,15 @@
 З 09.12.2026 (рішення власника) рішення й межі рахуються за P з поправкою calibration, як СТАВКА в core_match; ринки без
 поправки (фора, рахунок сету, цілі лінії, «менше 18.5») ставкою не стають.
 """
-import datetime, json, math, statistics, sys, time
+import argparse, datetime, json, math, statistics, sys, time
 
 from . import calibration as _cal
 from .config import CORE_MIN_EDGE, MAX_KELLY_FRACTION, MAX_STAKE_PCT, PUSH_REFUND_FULL, WIN_TAX_FROM
 from .core.distributions import _mkt_name
 from .core.match import _core_ctx_or_exit, _core_index, core_match, core_resolve_any
 from .core.state import _dstr
-from .core_cmds import _quoted, name_hint
+from .core_cmds import _quoted, _utc_start, name_hint
+from . import books as _books
 from .journals.core_log import _read_core_log
 from .util import _surf_norm
 
@@ -27,10 +28,10 @@ CLASS_HAIRCUT = 0.06              # залишок для фаворитки з 
 DOG_HAIRCUT_STEPS = ((3, 0.10), (30, 0.03))      # (менше N матчів слабшої, поправка); від 30 матчів поправки немає
 
 
-def devig(odds_a, odds_b, method="power"):
+def devig(odds_a: float, odds_b: float, method: str = "power") -> tuple[float, float, float]:
     """Чесні імовірності з двох кефів. 'proportional' пропорційно, 'power' степеневий (менше завищує аутсайдера).
     Повертає (p_a, p_b, маржа). Маржа = Σ1/odds − 1."""
-    if not odds_a or not odds_b or odds_a <= 1.0 or odds_b <= 1.0:
+    if not odds_a or not odds_b or not all(math.isfinite(x) and x > 1 for x in (odds_a, odds_b)):
         raise ValueError("кефи мають бути більші за 1")
     qa, qb = 1.0 / odds_a, 1.0 / odds_b
     s = qa + qb
@@ -215,11 +216,17 @@ def _alt_lines(ev: dict, haircut: float, n_eff: float, old: dict | None) -> list
             pa, p, need = min(pa, o["p_win_adjusted"]), min(p, o["p_win"]), max(need, o["min_odds"])
         pla = max(pa - z * math.sqrt(max(pa * (1.0 - pa), 1e-9) / n_eff), 0.0)
         mb = max((1.0 + CORE_MIN_EDGE) / (pa * (1.0 - ev["tax"])), 1.0 / (pla * (1.0 - ev["tax"])), need) if pa > 0 and pla > 0 else None
+        if o:
+            prev = o["min_odds_to_bet"]
+            mb = max(mb, prev) if mb and prev else None
         out.append({"line": line, "p_win": p, "p_win_adjusted": pa, "min_odds": need, "min_odds_to_bet": mb, "p_source": source})
     return out
 
 
-def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_ODDS_AGE_S, prior=None, haircut=None, level=None, over=None, dq=None, dq_strict=False, fair=None):
+def analyze_match(ev: dict, odds_age_s: float | None = None, start_ts: float | None = None,
+                  now: float | None = None, max_age_s: float = MAX_ODDS_AGE_S, prior: list | None = None,
+                  haircut: float | None = None, level: int | None = None, over: dict | None = None,
+                  dq: dict | None = None, dq_strict: bool = False, fair: dict | None = None) -> dict:
     """ev — результат core_match (з quoted-кефами). -> словник із висновком по матчу і по кожному запропонованому ринку.
     Основа ймовірності — та сама, що в рішенні core_match (рішення власника 09.12.2026): на «менше» .5 з поправкою —
     P з поправкою calibration (bets[i]["pc"]), тож ev, нижня межа й поріг «від» на одній основі. Ринки без поправки
@@ -235,6 +242,18 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
     Якщо в пару домішано пріор слабкої (ev["no_prior"]), по кожному ринку й лінії береться суворіше з двох: ймовірність з
     пріором (без ступенів за слабку) або без нього з усіма поправками; ставка можлива лише коли її пропускає й висновок
     без пріора. Отже висновок ніколи не м'якший, ніж без пріора."""
+    _books.tax_rate(ev["tax"])
+    if ev.get("bankroll") is not None:
+        _books.positive(ev["bankroll"])
+    if odds_age_s is not None:
+        _books.nonnegative(odds_age_s)
+    if start_ts is not None:
+        _books.finite(start_ts)
+    for bet in ev["bets"]:
+        _books.odds_value(bet["odds"])
+    for line, price in (over or {}).items():
+        _books.positive(line)
+        _books.odds_value(price)
     old = None
     if ev.get("no_prior"):
         old = analyze_match(_without_prior(ev), odds_age_s, start_ts, now, max_age_s, prior, haircut, level, over, dq,
@@ -294,8 +313,9 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
         reasons = list(gates)
         if not b.get("cal"):                       # фора, сет, цілі лінії, 18.5 (і запис без поля cal): не ставка
             reasons.append(b.get("cal_why") or "поправки calibration немає: ринок ставкою не стає")
-        if b["e"] < CORE_MIN_EDGE:
-            reasons.append(f"очікуваний результат {b['e']:+.1%} нижчий за поріг {CORE_MIN_EDGE:.0%}")
+        ev_adj = p * eff + pp * r_push - 1.0
+        if ev_adj < CORE_MIN_EDGE and not math.isclose(ev_adj, CORE_MIN_EDGE, rel_tol=0, abs_tol=1e-14):
+            reasons.append(f"очікуваний результат після поправок {ev_adj:+.1%} нижчий за поріг {CORE_MIN_EDGE:.0%}")
         if b["el"] < 0:
             reasons.append(f"песимістична оцінка від'ємна ({b['el']:+.1%})")
         if ev_low <= 0:
@@ -306,6 +326,12 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
         need_low = (1.0 - pp * r_push) / (p_low * (1.0 - tax)) if p_low > 0 else None
         floor = b.get("floor", b["need"] or 0.0)                              # поріг двигуна (EV і песимістична оцінка)
         min_bet = max(need_edge, need_low, floor) if need_edge and need_low else None
+        if o:
+            prev = o["min_odds_to_bet"]
+            min_bet = max(min_bet, prev) if min_bet and prev else None
+        margin_ok = min_bet is not None and b["odds"] >= min_bet
+        if not margin_ok and not reasons:
+            reasons.append("кеф не досягає порога після поправок")
         # Розбіжність з ринком — за сирою моделлю, як до 09.12.2026: поправка calibration знижує P, і та сама межа
         # MARKET_GAP_PP за P з поправкою пропускала б більші розриви (поріг не змінювався рішенням власника).
         mv = _market_view(b, over, p_raw_adj, pp, fair)
@@ -319,17 +345,17 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
             "p_win": b["p"], "p_push": pp, "p_loss": p_loss, "p_win_lower": p_low,
             "book_implied": 1.0 / b["odds"], "fair_odds": (1.0 - pp) / b["p"] if b["p"] > 0 else None,
             "ev": b["e"], "ev_pessimistic": b["el"], "ev_lower_bound": ev_low,
-            # B-EV (15.11.2026; основа з 09.12.2026): ev == ev_model = EV(p_model), за ним діє поріг CORE_MIN_EDGE.
+            # ev == ev_model для сумісності. У строгому висновку поріг CORE_MIN_EDGE діє за ev_adjusted.
             # p_model — ймовірність рішення core_match: з поправкою calibration на «менше» .5 з поправкою, сира на решті
             # ринків (ті ставкою не стають). p_raw — сира P моделі. ev_adjusted = EV(p_win_adjusted): та сама основа
             # після поправок analyze (рівень, дані), з неї складена межа похибки ev_lower_bound.
-            "p_model": b["p"], "ev_model": b["e"], "ev_adjusted": p * eff + pp * r_push - 1.0,
+            "p_model": b["p"], "ev_model": b["e"], "ev_adjusted": ev_adj,
             "p_raw": b["p_raw"], "p_raw_adjusted": p_raw_adj, "calibrated": bool(b.get("cal")),
             "cal_why": b.get("cal_why") or "",
             "profit_if_win_per_unit": net, "breakeven_win_prob": b["be"], "min_odds": b["need"],
             "kelly_fraction": f, "decision": "BET" if not reasons else "NO_BET", "reasons": reasons,
             "min_odds_to_bet": min_bet, "p_win_adjusted": p, "market_view": mv,
-            "odds_margin_ok": min_bet is not None and b["odds"] >= min_bet,
+            "odds_margin_ok": margin_ok,
             "eligible": not reasons,                 # до правила «одна ставка на матч»
             "p_source": source, "p_adjusted_with_prior": with_prior if o else None,
             "p_adjusted_no_prior": o["p_win_adjusted"] if o else None,
@@ -357,6 +383,7 @@ def analyze_match(ev, odds_age_s=None, start_ts=None, now=None, max_age_s=MAX_OD
                   "score": ev["score"], "engine_verdict": ev["verdict"], "p_favourite_wins": ev["mk"]["pw"], "market_p_favourite": ev["pb"]},
         "reliability": {"level": rel, "reasons": why}, "markets": markets,
         "decision": "BET" if best else "NO_BET", "chosen": best, "stake": stake,
+        "start_warning": "Час старту невідомий. Перевір, чи матч ще не почався." if start_ts is None else "",
         "data_quality": dq, "match_level_reasons": gates, "conflicts": conflict, "alternative_lines": alt,
         "winner_market": _winner_market(ev), "invalidation": _invalidation(best, markets, start_ts, now, max_age_s, odds_age_s),
         "best_alternative": _best_alt(markets, best),
@@ -375,8 +402,8 @@ def _market_lines(x: dict, match_reasons: list) -> list[str]:
         win = f"{x['p_win']:.1%} з поправкою (модель {x['p_raw']:.1%})" if cal else f"{x['p_win']:.1%}"
         ref = "" if cal else " (довідково: ставкою не стає)"
         out = [f"{head} | виграш {win}, повернення {x['p_push']:.1%}, програш {x['p_loss']:.1%} | "
-               f"EV {x['ev']:+.1%} (песим. {x['ev_pessimistic']:+.1%}, "
-               f"з похибкою вибірки {x['ev_lower_bound']:+.1%}) | беззбитковий кеф {x['min_odds']:.2f}{ref}"]
+               f"EV після поправок {x['ev_adjusted']:+.1%} (двигун {x['ev']:+.1%}, песим. {x['ev_pessimistic']:+.1%}, "
+               f"з похибкою вибірки {x['ev_lower_bound']:+.1%}) | поріг двигуна {x['min_odds']:.2f}{ref}"]
     else:
         out = [f"{head} | EV {x['ev']:+.1%}"]
     out += [f"      · {r}" for r in x["reasons"] if r not in match_reasons]
@@ -391,13 +418,15 @@ def _market_lines(x: dict, match_reasons: list) -> list[str]:
     if x.get("min_odds_to_bet") and cal:
         ok = "кеф вище порога" if x["odds_margin_ok"] else "кеф нижче порога"
         out.append(f"      · ставка прийнятна з кефа {x['min_odds_to_bet']:.2f} "
-                   f"(беззбитковий {x['min_odds']:.2f}); {ok}")
+                   f"(поріг двигуна {x['min_odds']:.2f}); {ok}")
     return out
 
 
-def render(a):
+def render(a: dict) -> str:
     """Короткий текст висновку."""
     out = [f"{a['match']} | {a['day']} | {a['surface'] or 'покриття ?'} | фаворитка: {a['favourite']}"]
+    if a.get("start_warning"):
+        out.append(f"⚠ {a['start_warning']}")
     out += [f"⚠ {h}" for h in a.get("name_hints") or ()]
     m = a["model"]
     sample = f"схожих матчів ≈{m['similar_matches']:.0f}" if not m["dog_prior"] else \
@@ -429,13 +458,15 @@ def render(a):
                    "Ставка неможлива без ціни.")
         for l in a["alternative_lines"]:
             src = f" (оцінка {SOURCE_UA[l['p_source']]})" if l.get("p_source") else ""
-            out.append(f"  менше {l['line']:g}: {l['p_win']:.0%}, брати від {l['min_odds']:.2f}{src}")
+            mb = l["min_odds_to_bet"]
+            label = f"для ставки від {mb:.2f}" if mb else "ставка неможлива"
+            out.append(f"  менше {l['line']:g}: {l['p_win_adjusted']:.0%} після поправок, {label}{src}")
     if a.get("best_alternative") and a["decision"] == "BET":
         al = a["best_alternative"]
         out.append(f"Найкращий інший ринок: {al['market']} @{al['odds']:.2f}, нижня межа EV {al['ev_lower_bound']:+.1%} ({al['decision']})")
     for l in a["alternative_lines"]:
-        if not any(abs(l["line"] - x["key"]) < 1e-9 for x in a["markets"] if x["kind"] == "U"):
-            out.append(f"  інша лінія: менше {l['line']:g} — {l['p_win']:.0%}, беззбитковий кеф {l['min_odds']:.2f}" + (f", для ставки від {l['min_odds_to_bet']:.2f}" if l.get("min_odds_to_bet") else ""))
+        if a["markets"] and not any(abs(l["line"] - x["key"]) < 1e-9 for x in a["markets"] if x["kind"] == "U"):
+            out.append(f"  інша лінія: менше {l['line']:g} — {l['p_win']:.0%}, поріг двигуна {l['min_odds']:.2f}" + (f", для ставки від {l['min_odds_to_bet']:.2f}" if l.get("min_odds_to_bet") else ""))
     if a["stake"]:
         out.append(f"Розмір ставки: {a['stake']:.0f} zł (чверть Келлі за нижньою межею, не більше {MAX_STAKE_PCT:.0%} банку)")
     for c in a["conflicts"]:
@@ -446,30 +477,36 @@ def render(a):
     return "\n".join(x for x in out if x)
 
 
-def parse_over(txt):
+def parse_over(txt: str | None) -> dict[float, float]:
     """'16.5=1.80 15.5=1.60' -> {16.5: 1.8, 15.5: 1.6}"""
     out = {}
     for tok in (txt or "").replace(",", ".").split():
         try:
             k, v = tok.split("=")
-            out[float(k)] = float(v)
+            out[_books.positive(k)] = _books.odds_value(v)
         except ValueError:
             sys.exit(f"--over: очікую 'лінія=кеф', отримано '{tok}'")
     return out
 
 
-def run_analysis(a, quoted=None, tax=None):
+def run_analysis(a: argparse.Namespace, quoted: list | None = None, tax: float | None = None) -> tuple[dict, dict]:
     """Ядро analyze: -> (ev, висновок). Журнали не змінює.
     quoted/tax — кефи й податок однієї контори з analyze --quote (за замовчуванням --lines/--hcp/--s1 і --tax)."""
     ctx = _core_ctx_or_exit()
     _core_index(ctx)
-    if a.date:
-        try:
-            day = datetime.date(int(a.date[:4]), int(a.date[5:7]), int(a.date[8:10])).toordinal()
-        except ValueError:
-            sys.exit("Дата у форматі РРРР-ММ-ДД")
-    else:
-        day = datetime.date.today().toordinal()
+    start = _utc_start(a.start)
+    if a.start and start is None:
+        sys.exit("--start: потрібен час ISO 8601, напр. 2026-11-14T09:00:00Z")
+    try:
+        date = datetime.date.fromisoformat(a.date) if a.date else datetime.date.today()
+    except ValueError:
+        sys.exit("Дата у форматі РРРР-ММ-ДД")
+    if start is not None:
+        local = datetime.date.fromtimestamp(start)
+        if a.date and local != date:
+            sys.exit("--date не збігається з місцевим днем --start")
+        date = local
+    day = date.toordinal()
     names, hints = [], []
     for q in (a.p1, a.p2):
         nm, st, cands = core_resolve_any(q, ctx)
@@ -486,12 +523,6 @@ def run_analysis(a, quoted=None, tax=None):
     prior = [r for r in _read_core_log() if r.get("match_day") == datetime.date.fromordinal(day).isoformat()
              and frozenset((r.get("p1"), r.get("p2"))) == frozenset((ev["n1"], ev["n2"]))]
     age = a.odds_age_min * 60 if a.odds_age_min is not None else None
-    start = None
-    if a.start:
-        try:
-            start = datetime.datetime.strptime(a.start[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()
-        except ValueError:
-            sys.exit("--start у форматі 2026-11-14T09:00:00 (UTC)")
     from . import dataquality as DQ
     dqd = ctx["dq"].decide_match(ev["fav"], ev["dog"], int(datetime.date.fromordinal(day).strftime("%Y%m%d")), a.level) if ctx.get("dq") else DQ.unassessed()
     res = analyze_match(ev, age, start, prior=prior, level=a.level, over=parse_over(getattr(a, "over", "")), dq=dqd, dq_strict=getattr(a, "dq_strict", False), fair=getattr(a, "fair", None))
@@ -500,22 +531,27 @@ def run_analysis(a, quoted=None, tax=None):
     return ev, res
 
 
-def analyze_cmd(a):
+def analyze_cmd(a: argparse.Namespace) -> None:
     """Спостереження без ставок: оцінка матчу, порівняння з кефами, висновок. Журнали не змінює.
     --quote (кілька контор): висновок для кожної контори з її податком, порівняння й повний висновок для найкращої (itfbot/books.py)."""
-    from . import books as _books
     from .core_cmds import quotes_or_exit
     quotes = quotes_or_exit(getattr(a, "quote", None))
     if quotes:
         runs = [(q,) + run_analysis(a, q["quoted"], q["tax"]) for q in quotes]
         cmp = _books.compare([(q, ev) for q, ev, _ in runs])
-        best = (cmp["best_bet"] or {}).get("book") or runs[0][0]["book"]
-        q_b, _, res_b = next(r for r in runs if r[0]["book"] == best)
+        engine = (cmp["best_bet"] or {}).get("book")
+        passed = [r for r in runs if r[2]["decision"] == "BET"]
+        fallback = next((r for r in runs if r[0]["book"] == engine), runs[0])
+        q_b, _, res_b = max(passed, key=lambda r: r[2]["chosen"]["ev_lower_bound"], default=fallback)
+        best = q_b["book"] if passed else None
         if a.json:
-            print(json.dumps({"compare": {"rows": cmp["rows"], "best_book": (cmp["best_bet"] or {}).get("book")},
+            print(json.dumps({"compare": {"rows": cmp["rows"], "best_book": best, "engine_best_book": engine},
                               "books": {q["book"]: res for q, _, res in runs}}, ensure_ascii=False, indent=1, default=str))
         else:
+            print("Вибір двигуна до строгих перевірок:")
             print(_books.render(cmp))
+            for q, _, res in runs:
+                print(f"Строгий висновок {q['name']}: {res['decision']}")
             if any(ev.get("no_prior") for _, ev, _ in runs):
                 print("Таблиця вище — рішення движка з пріором маловідомої слабкої; висновок нижче бере суворішу оцінку.")
             print(f"\nВИСНОВОК ДЛЯ {q_b['name'].upper()} (податок {q_b['tax']:.0%}):")

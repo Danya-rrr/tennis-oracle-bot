@@ -119,6 +119,42 @@ class AnalyzeMatch(ModelCase):
         з поправкою."""
         return mock.patch("itfbot.analysis.reliability", return_value=("висока", []))
 
+    def test_adjusted_edge_and_minimum_with_and_without_prior(self) -> None:
+        from itfbot.config import CORE_MIN_EDGE
+
+        def run(odds: float, prior: bool) -> dict:
+            ev = self.ev([("U", 15.5, odds)])
+            ev["mk"]["n_eff"] = 100000
+            p = (1 + CORE_MIN_EDGE) / (3.16 * 0.88) + 0.03
+            ev["bets"][0].update(pc=p, plc=p, need=2.95, e=p * odds * 0.88 - 1, el=0.01)
+            ev.update(dog_prior=None, no_prior=None)
+            if prior:
+                ev["no_prior"] = {"bets": [dict(ev["bets"][0])]}
+                ev["bets"][0]["pc"] = p + 0.02
+            with self.open_gates():
+                return analyze_match(ev, odds_age_s=60, haircut=0.03)
+
+        for prior in (True, False):
+            for odds in (2.96, 3.1599, 3.16, 3.1601):
+                with self.subTest(prior=prior, odds=odds):
+                    res = run(odds, prior)
+                    m, = res["markets"]
+                    self.assertAlmostEqual(m["min_odds_to_bet"], 3.16)
+                    self.assertEqual(res["decision"], "BET" if odds >= 3.16 else "NO_BET")
+                    self.assertEqual(m["odds_margin_ok"], res["decision"] == "BET")
+                    self.assertIn("після поправок", render(res))
+                    self.assertTrue(res["start_warning"])
+
+    def test_invalid_inputs_cannot_reach_decision(self) -> None:
+        ev = self.ev([("U", 15.5, 2.96)])
+        for bad in (float("nan"), float("inf"), -1):
+            with self.assertRaises(ValueError):
+                analyze_match(ev, odds_age_s=bad)
+            with self.assertRaises(ValueError):
+                analyze_match(dict(ev, tax=bad), odds_age_s=0)
+            with self.assertRaises(ValueError):
+                analyze_match(dict(ev, bets=[dict(ev["bets"][0], odds=bad)]), odds_age_s=0)
+
     def test_no_odds_age_means_no_bet(self):
         with self.open_gates():
             a = analyze_match(self.ev([("U", 16.5, 5.0)]), odds_age_s=None)
@@ -310,6 +346,32 @@ class AnalyzeMatch(ModelCase):
 
 
 class AnalyzeCli(ModelCase):
+    def test_start_local_day_and_strict_book(self) -> None:
+        start = "2030-07-02T00:15:00+09:00"
+        ts = datetime.datetime.fromisoformat(start).timestamp()
+        args = ("analyze", FAV_A, FAV_B, "--surface", "Hard", "--start", start,
+                "--quote", "sb 15.5=2.96", "--quote", "betclic 16.5=9.0")
+        code, out, err = run_cli(*args, "--json")
+        self.assertEqual(code, 0, err)
+        d = json.loads(out)
+        self.assertIsNone(d["compare"]["best_book"])  # вік кефів невідомий
+        self.assertIn("engine_best_book", d["compare"])
+        for res in d["books"].values():
+            self.assertEqual(res["start_ts"], ts)
+            self.assertEqual(res["day_ord"], datetime.date.fromtimestamp(ts).toordinal())
+        from itfbot.dataquality import unassessed
+        with AnalyzeMatch.open_gates(), mock.patch("itfbot.dataquality.Live.decide_match", return_value=unassessed()):
+            code, out, err = run_cli(*args, "--odds-age-min", "1", "--json")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["compare"]["best_book"], "betclic.pl")
+            self.assertIn("Строгий висновок Betclic: BET", run_cli(*args, "--odds-age-min", "1")[1])
+
+    def test_reject_invalid_cli_numbers(self) -> None:
+        for option, value in (("--odds1", "nan"), ("--tax", "0.5"), ("--bankroll", "0"),
+                              ("--odds-age-min", "-1"), ("--over", "15.5=inf"), ("--quote", "sb 15.5=nan")):
+            with self.subTest(option=option):
+                self.assertNotEqual(run_cli("analyze", FAV_A, FAV_B, option, value)[0], 0)
+
     def test_cli_json_and_no_side_effects(self):
         before = set(os.listdir(self.tmp))
         code, out, err = run_cli("analyze", FAV_A, FAV_B, "--surface", "Hard", "--lines", "16.5=1.9", "--odds-age-min", "1", "--json")
