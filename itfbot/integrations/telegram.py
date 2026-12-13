@@ -357,12 +357,31 @@ def _names_ru(named: dict[str, list[tuple[str, str, int]]] | None) -> list[str]:
     return out
 
 
+def _waiting_ru(waiting: list[tuple[dict, list[tuple[str, int, int]]]] | None, today: int) -> list[str]:
+    """Строки сводки о парах, которые прошли бы отбор, но у игрока мало матчей в базе (core_cmds.few_matches): кого
+    внести, сколько матчей есть и нужно, пара, начало. Список уже без начавшихся матчей; пустой — []."""
+    if not waiting:
+        return []
+    out = ["⏳ Подходят, но не хватает матчей — внести (это не прогноз):"]
+    for e, few in waiting:
+        sched = e.get("sched") or {}
+        who = "; ".join(f"{sched.get(nm, nm)}{f' (в базе «{nm}»)' if n and sched.get(nm, nm) != nm else ''} — {n} м., "
+                        f"нужно {need}" for nm, n, need in few)
+        when = _hhmm(e) if e["day"] == today and _hhmm(e) else _when_ru(e["meta"].get("when", ""))
+        fav, dog = (sched.get(e[k], e[k]) for k in ("fav", "dog"))
+        late = "" if e["meta"].get("ts") is not None else " (время неизвестно)"
+        out.append(f"• {who} · {fav} — {dog} · {when}{late}")
+    return out
+
+
 def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, tax: float, today: int,
                  names: dict[str, list[tuple[str, str, int]]] | None = None,
-                 selected: list[dict] | None = None) -> list[str]:
+                 selected: list[dict] | None = None,
+                 waiting: list[tuple[dict, list[tuple[str, int, int]]]] | None = None) -> list[str]:
     """Сводка дня (первое сообщение) + по сообщению на матч в порядке начала. -> [текст, ...].
     n_weak, n_out, tax остаются в подписи для вызова из core_cmds: в сообщениях без кэфов они не нужны.
-    names — имена под вопросом (core_cmds.name_hints): строки в сводке, только если они есть."""
+    names — имена под вопросом (core_cmds.name_hints): строки в сводке, только если они есть.
+    waiting — пары, которым не хватает только матчей (_waiting_ru): то же."""
     late = today - ctx["day"]
     sel, rel, n_bad = _tg_select(top)
     if selected is not None:
@@ -377,11 +396,12 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
     gaps = _db_gaps(ctx)
     if gaps:
         head.append(f"⚠ В базе почти нет матчей за {gaps}")
-    head += _names_ru(names)
+    head += _names_ru(names) + _waiting_ru(waiting, today)
     if n_bad:
         head.append(f"Не отправлены как ненадёжные: {n_bad} (видно в консоли)")
     if not sel:
         head.append("Надёжных прогнозов по этому расписанию нет." if n_bad
+                    else "Прогнозов по этому расписанию нет." if waiting
                     else "Подходящих пар «сильная против слабой» нет — по этому расписанию прогнозов нет.")
         return ["\n".join(head)]
     head.append("")
