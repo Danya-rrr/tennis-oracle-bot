@@ -29,6 +29,34 @@ def _season(seed: int, n: int = 600) -> list[tails.Event]:
 
 
 class TestLeakageGuard(unittest.TestCase):
+    def test_dates_and_stage_of_manual_imports(self) -> None:
+        m = dict(tour="W", w="A", l="B", surface="Hard", ret=False, itf=True, date=20260928,
+                 src="wta_matches_fs_manual_20261213.csv", fs=True)
+        day = tails._ord(20260928)
+        for rd in ("Q", "Q1", "Q2", "Q3", "Q4", "QF", "SF", "F"):
+            qual = rd in {"Q", "Q1", "Q2", "Q3", "Q4"}
+            for precision in (None, "week", "day"):
+                e, = tails.events([dict(m, rd=rd, date_precision=precision)], [])
+                self.assertEqual(e.qual, qual)
+                self.assertEqual(e.start, day - (2 if qual and precision != "day" else 0))
+                self.assertEqual(e.known_by, day + (0 if precision == "day" else 13))
+        exact, = tails.events([dict(m, rd="QF", src="wta_matches_fs_20260928.csv")], [])
+        self.assertEqual((exact.start, exact.known_by, exact.qual), (day, day, False))
+
+    def test_fit_does_not_use_outcome_at_or_after_eval(self) -> None:
+        from unittest.mock import patch
+        a = argparse.Namespace(fit_from=20260901, eval_from=20261001, keep_seen=True)
+        m = dict(tour="W", w="A", l="B", surface="Hard", ret=False, itf=True, rd="QF", fs=False)
+        ms = [dict(m, date=d) for d in (20260924, 20260925, 20260928, 20261001)]
+        with patch("itfbot.data.load_training", return_value=ms), patch.object(tails, "section_calibration") as fit, \
+                patch.object(tails, "section_experience"), patch.object(tails, "section_lcb"), \
+                patch.object(tails, "section_ret"), contextlib.redirect_stdout(io.StringIO()):
+            tails.backtest_tails_cmd(a)
+        train, test, _ = fit.call_args.args
+        self.assertEqual([x.start for x in train], [tails._ord(20260924)])
+        self.assertEqual([x.start for x in test], [tails._ord(20261001)])
+
+
     def test_check_snapshot(self):
         tails.check_snapshot(9, 10)
         with self.assertRaises(tails.LeakageError):
