@@ -26,7 +26,7 @@ POS_FILE = os.path.join(HERE, "positions.csv")
 CAL_BET_FROM = "2026-12-09"
 POS_COLS = ["id", "ts", "match_day", "tournament", "qual", "surface", "p1", "p2", "fav", "dog", "kind", "key", "odds", "stake", "tax", "book",
             "status", "verdict", "score", "conf", "share", "model_p", "model_pl", "need_odds", "edge", "close_odds",
-            "outcome", "payout", "profit", "total_games", "fav_margin", "set1", "note"]
+            "outcome", "payout", "profit", "total_games", "fav_margin", "set1", "note", "result_id"]
 
 
 def _read_pos():
@@ -236,6 +236,7 @@ def _auto_settle(need: list[dict], rows: list[dict]) -> int:
             r["set1"] = f"{x}-{y}" if fav_w else f"{y}-{x}"
         won = _pos_won(r["kind"], r["key"], m["total"], r["fav_margin"] or None, r["set1"])
         if won is not None:
+            r["result_id"] = _resmatch.result_id(m)
             _pos_settle(r, won)
             done += 1
             print(f"   #{r['id']}: {r['p1']} — {r['p2']} | {_pos_name(r)} → {r['outcome']} ({float(r['profit']):+.2f} zł), геймів {m['total']}")

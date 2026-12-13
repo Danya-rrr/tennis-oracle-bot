@@ -172,12 +172,27 @@ class JournalTests(helpers.TmpCase):
         P.fill_results()                                                                                    # інший шлях запису
         self.assertEqual([r["note"] for r in P.read()], ["ручна", "ручна"])
 
+    def test_review_keeps_unknown_and_late_out_of_early_counts(self) -> None:
+        now = datetime.datetime.combine(TODAY, datetime.time())
+        P.record([fake_ev(TODAY, ts=now.timestamp() + 1),
+                  fake_ev(TODAY, ts=now.timestamp(), n1="Xena Yellow"),
+                  fake_ev(TODAY, ts=None, n1="Zoey Brown")], now=now)
+        rows = [dict(r, total_games="15", result="6-1 6-2", fav_won="1") for r in P.read()]
+        self.assertEqual(list(map(P.timing, rows)), ["early", "late", "unknown"])
+        self.assertEqual(P.timing(dict(start="Пт 01.01", late="")), "unknown")
+        txt = P.review_text(rows, TODAY.isoformat())
+        self.assertIn("До старта · 1 с результатом", txt)
+        self.assertIn("Время старта неизвестно · 1 с результатом", txt)
+        self.assertIn("После времени старта · 1 с результатом", txt)
+        self.assertNotIn("матчей с результатом 3", txt)
+
     def test_fill_results_oriented_to_favourite_and_frozen_after(self):
         self.db_with_result(YDAY, FAV_B, FAV_A, "6-1 6-2")
         P.record([fake_ev(YDAY, 0.75, None)])
         rows, filled, left = P.fill_results()
         self.assertEqual((filled, left), (1, 0))
         r, = P.read()
+        self.assertTrue(r["result_id"])
         self.assertEqual((r["total_games"], r["fav_won"], r["result"]), ("15", "1", "6-1 6-2"))
         self.assertEqual(P.record([fake_ev(YDAY, 0.30, None)]), (0, 0))                                   # з результатом — не змінюється
         txt = P.review_text(P.read(), YDAY.isoformat())
@@ -661,6 +676,23 @@ class JournalLeaksTests(helpers.TmpCase):
         self.assertEqual(resmatch.assign([mk("2026-11-08")], cands, today="2026-11-09", include_today=False,
                                          settled=[mk("2026-11-09")]), {})
 
+    def test_settled_before_nearer_row_and_new_rematch(self) -> None:
+        from itfbot.journals import resmatch
+        old = dict(match_day="2026-11-24", p1="A One", p2="B Two", total_games="15")
+        new = dict(old, match_day="2026-11-25", total_games="")
+        m = dict(w="A One", l="B Two", date=20261125, total=15)
+        later = dict(m, date=20261124, total=17)
+
+        def lookup(matches: list[dict]) -> dict:
+            return resmatch.assign([new], lambda r: matches, today="2026-12-01", settled=[old])
+
+        self.assertEqual(lookup([m]), {})
+        self.assertEqual(lookup([m, later]), {0: later})
+        old["result_id"] = resmatch.result_id(m)
+        same_score = dict(later, total=15)
+        self.assertEqual(lookup([same_score, dict(m), m]), {0: same_score})
+        self.assertEqual(lookup([dict(m, w="Alias", _raw=(m["w"], m["l"]))]), {})
+
     def test_settled_near_bounds(self):
         from itfbot.journals import resmatch
         mk = lambda d, t="": {"match_day": d, "p1": "A One", "p2": "B Two", "total_games": t}
@@ -963,6 +995,51 @@ class TelegramLayoutTests(helpers.TmpCase):
         from itfbot.integrations import telegram as T
         with mock.patch.object(T, "_db_gaps", lambda ctx: ""):
             return T._tg_messages({"усього": 40}, evs, 3, 1, {"day": TODAY.toordinal()}, 0.12, TODAY.toordinal())
+
+    def test_delivered_versions_survive_updates_and_partial_failure(self) -> None:
+        from itfbot.integrations import telegram as T
+        start = (datetime.datetime.now() + datetime.timedelta(hours=1)).timestamp()
+        events = [fake_ev(TODAY, ts=start, n1=n) for n in ("Ada Alpha", "Bea Beta", "Cara Gamma")]
+        P.record(events)
+        msgs = ["Сводка", "Карточка 1", "Карточка 2", "Карточка 3"]
+
+        def report(i: int, status: str) -> None:
+            if i:
+                self.assertTrue(P.log_delivery(events[i - 1], msgs[i], status))
+
+        sent = [(True, ""), (True, ""), (False, "сбой")]
+        picks = [("U16.5", "", 0.72), ("H5.5", "", 0.73)]
+        with mock.patch.object(T, "tg_send", side_effect=sent), mock.patch.object(T, "TG_PAUSE", 0), \
+                mock.patch.object(P._pick, "shown_picks", return_value=picks):
+            self.assertFalse(T.tg_send_many(msgs, report)[0])
+        P.record([dict(events[0], lines=[], score=10)])
+        rows = P.read()
+        ds = [json.loads(r["deliveries"])[0] for r in rows]
+        self.assertEqual([d["status"] for d in ds], ["sent", "failed", "skipped"])
+        self.assertEqual(ds[0]["day"], TODAY.isoformat())
+        self.assertEqual(len(ds[0]["version"]), 64)
+        self.assertEqual(ds[0]["picks"], [["U16.5", 0.72], ["H5.5", 0.73]])
+        rows[0].update(result="6-1 6-2", total_games="15", fav_won="1")
+        flipped = dict(rows[0], fav=rows[0]["dog"], dog=rows[0]["fav"], result="1-6 2-6", fav_won="0")
+        card, = P.published_cards([flipped])
+        self.assertEqual((card["result"], card["fav_won"]), ("6-1 6-2", "1"))
+        self.assertEqual((card["snapshot"]["junior_n"], card["snapshot"]["qual"]), (0, False))
+        txt = P.review_text(rows, TODAY.isoformat(), chat=True)
+        self.assertIn("зашло 2 из 2", txt)
+        self.assertIn("Ada Alpha", txt)
+        self.assertNotIn("Bea Beta", txt)
+        self.assertNotIn("Cara Gamma", txt)
+
+    def test_limit_and_unrounded_two_nil(self) -> None:
+        from itfbot.integrations import telegram as T
+        evs = [tg_ev(f"{h:02d}:00", 0.8) for h in range(1, 18)]
+        evs[0]["full"] = ({"sets": {"2-0": 0.4999}, "hcp": {}, "pw": 0.9},) * 2
+        selected, _, _ = T._tg_select(evs)
+        self.assertEqual(selected, evs[1:16])
+        self.assertIn(TODAY.isoformat(), T._match_msg(selected[0]))
+        with mock.patch.object(T, "_tg_conf", return_value=("fake", "1")), \
+                mock.patch.object(T, "_tg_call", return_value={"ok": False}):
+            self.assertFalse(T.tg_send("Проверка")[0])
 
     def test_only_reliable_pairs_go_to_chat_in_start_order(self):
         """Рішення власника 12.12.2026 замінює «усі відібрані» (08.12.2026): неточний прогноз у чат не йде."""

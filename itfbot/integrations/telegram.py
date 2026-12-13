@@ -1,5 +1,6 @@
 """Telegram: ежедневные прогнозы и сообщения о сбоях (весь текст для чата — на русском, по решению владельца 24.11.2026)."""
 import datetime, json, os, sys, time, urllib.request, urllib.error, urllib.parse
+from collections.abc import Callable
 
 from ..config import HERE, JUNIOR_W, REL_BLUE_DOG_N, REL_GREEN
 from .. import calibration as _cal
@@ -42,7 +43,7 @@ def _tg_call(tok, method, params):
         return json.loads(r.read().decode("utf-8"))
 
 
-def tg_send(text):
+def tg_send(text: str) -> tuple[bool, str]:
     """Отправляет текст в Telegram (частями до 3 800 символов). -> (удалось ли, пояснение). Никогда не бросает исключение."""
     tok, chat = _tg_conf()
     if not tok or not chat:
@@ -68,7 +69,7 @@ def tg_send(text):
         for p in parts:
             prm = {"chat_id": chat, "text": p, "disable_web_page_preview": "true"}
             try:
-                _tg_call(tok, "sendMessage", prm)
+                reply = _tg_call(tok, "sendMessage", prm)
             except urllib.error.HTTPError as e:
                 if e.code != 429:                    # 429 = «слишком часто»: подождать, сколько просит Telegram, и повторить один раз
                     raise
@@ -77,7 +78,9 @@ def tg_send(text):
                 except (ValueError, AttributeError):
                     wait = 5
                 time.sleep(min(max(wait, 1), 60))
-                _tg_call(tok, "sendMessage", prm)
+                reply = _tg_call(tok, "sendMessage", prm)
+            if not isinstance(reply, dict) or reply.get("ok") is not True:
+                return False, "Telegram не подтвердил отправку сообщения"
     except urllib.error.HTTPError as e:
         return False, redact(f"Telegram ответил ошибкой {e.code}: {e.read().decode('utf-8', 'ignore')[:200]}", tok)
     except Exception as e:                       # сеть, тайм-аут: отчёт в консоли уже есть, запуск не должен падать из-за Telegram
@@ -112,7 +115,7 @@ def tg_test_cmd(a):
         sys.exit(1)
 
 
-def tg_send_many(msgs):
+def tg_send_many(msgs: list[str], report: Callable[[int, str], None] | None = None) -> tuple[bool, str]:
     """Каждый текст — отдельным сообщением, с паузой (в группе Telegram пропускает ≈ 20 сообщений в минуту).
     -> (удалось ли всё, пояснение). Никогда не бросает исключение."""
     sent = 0
@@ -120,7 +123,12 @@ def tg_send_many(msgs):
         if i and TG_PAUSE:
             time.sleep(TG_PAUSE)
         ok, why = tg_send(m)
+        if report:
+            report(i, "sent" if ok else "failed")
         if not ok:
+            if report:
+                for j in range(i + 1, len(msgs)):
+                    report(j, "skipped")
             return False, f"{why} (отправлено {sent} из {len(msgs)})"
         sent += 1
     return True, f"отправлено в Telegram (сообщений: {sent})"
@@ -300,10 +308,12 @@ def _match_msg(e: dict) -> str:
     jn = e.get("junior") or {}
     mf, md = (" 🎓" if e["fav"] in jn else ""), (" 🎓" if e["dog"] in jn else "")
     out = [f"{col} {score}/100 · {_hhmm(e) or _when_ru(m.get('when', ''))} · {str(m.get('t', ''))[:30]}"
-           f"{' · квалификация' if e.get('qual') else ''}",
+           f"{' · квалификация' if e.get('qual') else ''} · {datetime.date.fromordinal(e['day']).isoformat()}",
            f"{fav.upper()} (сильная){mf} — {dog} (слабая){md}", ""]
     out += _pick_lines(e) + [""] + _market_lines(e, fav, dog)
     notes = _junior_lines(e) + _warns(e)
+    if m.get("ts") is None or m["ts"] <= time.time():
+        notes.append("⚠ Время старта неизвестно или уже прошло. Проверь, не начался ли матч.")
     if col != _pick.GREEN and why:
         notes.append("ℹ Рейтинг снижен: " + "; ".join(why))
     return "\n".join(out + notes)
@@ -348,14 +358,17 @@ def _names_ru(named: dict[str, list[tuple[str, str, int]]] | None) -> list[str]:
 
 
 def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, tax: float, today: int,
-                 names: dict[str, list[tuple[str, str, int]]] | None = None) -> list[str]:
+                 names: dict[str, list[tuple[str, str, int]]] | None = None,
+                 selected: list[dict] | None = None) -> list[str]:
     """Сводка дня (первое сообщение) + по сообщению на матч в порядке начала. -> [текст, ...].
     n_weak, n_out, tax остаются в подписи для вызова из core_cmds: в сообщениях без кэфов они не нужны.
     names — имена под вопросом (core_cmds.name_hints): строки в сводке, только если они есть."""
     late = today - ctx["day"]
     sel, rel, n_bad = _tg_select(top)
+    if selected is not None:
+        selected.extend(sel)
     n_over = len(top) - n_bad - len(sel)
-    head = [f"🎾 ITF · прогнозы на {DAY_RU[datetime.date.fromordinal(today).weekday()]} {_dstr(today)[:5]}",
+    head = [f"🎾 ITF · прогнозы от {DAY_RU[datetime.date.fromordinal(today).weekday()]} {_dstr(today)[:5]}",
             f"В расписании {st.get('усього', 0)} матчей, в прогнозе {len(sel)}"
             + (f" (начало раньше --from: {st['раніше --from']}, не оценивались)" if st.get("раніше --from") else "")]
     if late > 10:
@@ -371,7 +384,9 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
                     else "Подходящих пар «сильная против слабой» нет — по этому расписанию прогнозов нет.")
         return ["\n".join(head)]
     head.append("")
-    head += [f"{rel[id(e)][1]} {rel[id(e)][0]} {_hhmm(e) or '—'} {_short(e['fav'])} — {_short(e['dog'])}" for e in sel]
+    for e in sel:
+        date = f" · {_dstr(e['day'])}" if e["day"] != today else ""
+        head.append(f"{rel[id(e)][1]} {rel[id(e)][0]} {_hhmm(e) or '—'} {_short(e['fav'])} — {_short(e['dog'])}{date}")
     if n_over:
         head.append(f"… и ещё {n_over} надёжных ниже по рейтингу (в консоли и журнале)")
     head += ["",

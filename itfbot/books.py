@@ -9,6 +9,7 @@
 податок цієї контори (за замовчуванням із config.USER_BOOKS). Імовірність моделі однакова для всіх контор, тож перевага залежить лише
 від кефа після податку: найкраща контора для лінії — та, де кеф × (1 − податок) найбільший. Кожна ціна підписана своєю конторою:
 жодна контора не підставляється замість іншої."""
+import math
 import re
 
 from .config import USER_BOOKS
@@ -20,6 +21,41 @@ ALIASES = {"superbet": "superbet.pl", "sb": "superbet.pl", "efortuna": "efortuna
 
 class QuoteError(ValueError):
     pass
+
+
+def finite(value: str | float) -> float:
+    x = float(str(value).replace(",", "."))
+    if not math.isfinite(x):
+        raise QuoteError("потрібне скінченне число")
+    return x
+
+
+def positive(value: str | float) -> float:
+    x = finite(value)
+    if x <= 0:
+        raise QuoteError("потрібне додатне число")
+    return x
+
+
+def nonnegative(value: str | float) -> float:
+    x = finite(value)
+    if x < 0:
+        raise QuoteError("від’ємне значення неприпустиме")
+    return x
+
+
+def odds_value(value: str | float) -> float:
+    x = finite(value)
+    if x <= 1:
+        raise QuoteError("кеф має бути більшим за 1")
+    return x
+
+
+def tax_rate(value: str | float) -> float:
+    x = finite(value)
+    if not 0 <= x < 0.5:
+        raise QuoteError("податок поза межами 0–0.5")
+    return x
 
 
 def book_slug(name):
@@ -43,7 +79,7 @@ def _kind_line(k):
     return "U", k
 
 
-def parse_quote(text):
+def parse_quote(text: str) -> dict:
     """'betclic 16.5=2.02 h8.5=1.90 tax=0.06' -> {book, name, tax, quoted: [('U', 16.5, 2.02), ('H', 8.5, 1.9)]}."""
     toks = [t for t in re.split(r"[;\s]+", str(text or "").strip()) if t]
     if not toks:
@@ -57,23 +93,16 @@ def parse_quote(text):
         k, v = t.split("=", 1)
         k = k.strip().lower()
         try:
-            val = float(v.replace(",", "."))
+            val = finite(v)
         except ValueError:
             raise QuoteError(f"'{t}': після «=» має бути число")
         if k == "tax":
-            if not 0.0 <= val < 0.5:
-                raise QuoteError(f"податок {val} поза межами 0–0.5")
-            tax = val
+            tax = tax_rate(val)
             continue
         kind, body = _kind_line(k)
         if not re.fullmatch(r"\d+(?:[.,]\d+)?", body):
             raise QuoteError(f"'{t}': лінія має бути додатним числом: 16.5, u16.5, h8.5 або -8.5 (фора слабкої й «+» не підтримуються)")
-        line = float(body.replace(",", "."))
-        if line <= 0:
-            raise QuoteError(f"'{t}': лінія має бути додатною")
-        if val <= 1.0:
-            raise QuoteError(f"'{t}': кеф має бути більшим за 1")
-        quoted.append((kind, line, val))
+        quoted.append((kind, positive(body), odds_value(val)))
     if not quoted:
         raise QuoteError(f"--quote \"{text}\": немає жодної лінії")
     return {"book": slug, "name": name, "tax": tax, "quoted": quoted}
