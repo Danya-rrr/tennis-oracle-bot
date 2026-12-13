@@ -1,6 +1,7 @@
 """tools/odds_backtest.py: бектест правила на справжніх кефах без витоку (зріз моделі до дня матчу), податок контори, розрахунок
 за фактичною кількістю геймів, найкраща з контор власника. Синтетична база в ізоляції; мережі немає."""
-import contextlib, csv, datetime, io, os, sys, unittest
+import contextlib, csv, datetime, io, json, os, sys, unittest
+from pathlib import Path
 from unittest import mock
 
 import helpers
@@ -12,6 +13,7 @@ from itfbot import calibration
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 import calib_fit             # noqa: E402
+import compare_forecasts as compare  # noqa: E402
 import odds_backtest as OB   # noqa: E402
 
 COLS = ["start", "match_id", "tournament", "qual", "p1", "p2", "winner", "total_games", "book", "line", "open_under", "close_under",
@@ -161,6 +163,68 @@ class OddsBacktestTests(helpers.TmpCase):
         with mock.patch.object(calib_fit.cal, "CAL_ID", "iso-2026-06-30"), contextlib.redirect_stdout(out):
             calib_fit.main([path])
         return out.getvalue()
+
+    def test_calib_fit_skips_late_and_unconfirmed_times(self) -> None:
+        path = self.path("predictions.csv")
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["match_day", "late", "start", "total_games", "m16.5", "m17.5", "verdict"])
+            for late, start in (("", "Пт 02.10 00:00"), ("1", "Пт 02.10 23:59"), ("?", "Пт 02.10 12:00"),
+                                ("", "Пт 02.10"), ("", "24:00")):
+                w.writerow(["2026-10-02", late, start, 17, 0.3, 0.6, "КАНДИДАТ"])
+        counts = calib_fit.Counter()
+        self.assertEqual(calib_fit.load(path, counts), [("2026-10-02", 0.3, 0), ("2026-10-02", 0.6, 1)])
+        self.assertEqual([counts[key, "matches"] for key in ("early", "late", "unknown")], [1, 1, 3])
+        self.assertEqual([counts[key, "lines"] for key in ("early", "late", "unknown")], [2, 2, 6])
+        self.assertEqual([counts[key, "candidates"] for key in ("early", "late", "unknown")], [1, 1, 3])
+
+    def test_compare_rejects_leak_duplicate_or_mixed_outcomes(self) -> None:
+        path = Path(self.path("dump.csv"))
+        history = {"m": {"start": "2026-10-01T10:00", "total": 16}}
+        row = dict(match="m", line=16.5, date="2026-10-01", total=16, cut="2026-10-01", p=0.6, under=1)
+        for data in ([row, row], [dict(row, cut="2026-10-02")], [dict(row, total=15)], [dict(row, under=0)]):
+            with path.open("w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=list(row))
+                w.writeheader()
+                w.writerows(data)
+            with self.assertRaises(ValueError):
+                compare.read_dump(path, history, ["2026-10-01"])
+
+    def test_compare_scores_only_shared_lines_by_original_group(self) -> None:
+        row = dict(date="2026-10-01", dog_n="5", p="0.5", under="1")
+        old = {("m", 15.5): row, ("m", 16.5): row}
+        new = {("m", 15.5): dict(row, dog_n="42", p="0.6")}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            compare.paired(old, new, {"m": {"qual": True}})
+        self.assertIn("Δ Brier -0.09000000", out.getvalue())
+        self.assertIn("до изменений <10", out.getvalue())
+        self.assertNotIn("16.5", out.getvalue())
+
+    def test_compare_delivered_versions_only(self) -> None:
+        d = dict(status="sent", version="a", fav="X", day="2026-10-01", start=1790856000, late="",
+                 picks=[["U16.5", 0.6], ["W", 0.8]], junior_n=3, qual=True, rel_color="B")
+        r = dict(fav="X", total_games="15", fav_won="1", pick="U13.5", pick_p="0.2")
+        history = [d, d, dict(d, status="failed", version="b"), dict(d, late="1", version="c")]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            compare.delivered([r, dict(r, deliveries=json.dumps(history))])
+        for key in ("U16.5", "W"):
+            for label in ("цвет B", "квалификация", "с юниорской историей"):
+                self.assertIn(f"{key} · {label} 2026-10-01…2026-10-01 n=1", out.getvalue())
+        self.assertNotIn("U13.5", out.getvalue())
+
+    def test_compare_excludes_calibration_dates_and_verifies_profit(self) -> None:
+        row = dict(match="m", date="2026-10-01", cut="2026-10-01", total=16, line=16.5, book="superbet.pl",
+                   odds=2, profit=0.76)
+        history = {"m": {"start": "2026-10-01T10:00", "total": 16}}
+        bets = {"bets": {"core": [row, dict(row, date="2026-09-30")]}}
+        out = io.StringIO()
+        with mock.patch.object(calibration, "CAL_ID", "iso-2026-09-30"), contextlib.redirect_stdout(out):
+            compare.returns(bets, "core", history)
+            self.assertIn("n=1 из 2", out.getvalue())
+            self.assertIn("ROI +0.76000000", out.getvalue())
+            row["profit"] = 1.0
+            with self.assertRaises(ValueError):
+                compare.returns(bets, "core", history)
 
     def test_calib_fit_marks_current_table_in_sample(self):
         old = [f"2026-06-{d:02d}" for d in range(11, 31)]
