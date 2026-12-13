@@ -2,6 +2,7 @@
 """Аудит якості імовірностей Core Engine на історії: Brier, log loss, калібровка, розрізи, стабільність у часі.
 
 Хронологічно: модель і розподіли навчаються лише на матчах ДО --test-from, оцінюються матчі від --test-from (і до --test-to).
+Ознаки матчу — лише з результатів, відомих до його можливого початку (itfbot/known.py).
 Порогів і параметрів не підбирає. Історичних кефів ITF у базі немає, тому гроші (ROI, CLV) тут НЕ рахуються:
 для кожного ринку показано «беззбитковий кеф» = кеф, нижче якого ставка мінусова при спостережуваній частоті.
 
@@ -14,13 +15,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from itfbot.config import CORE_HCP, CORE_LINES, NO         # noqa: E402
-from itfbot.core.distributions import CoreCollector, _cls, _core_fit, _mkt_p, _mkt_push, core_bins_build, core_dist   # noqa: E402
+from itfbot.core.distributions import _cls, _core_fit, _mkt_p, _mkt_push, core_bins_build, core_dist   # noqa: E402
 from itfbot.core import markets as _markets                 # noqa: E402
-from itfbot.data import load_training                      # noqa: E402
-from itfbot.ratings import walk                            # noqa: E402
+from itfbot.backtests import load_history                  # noqa: E402
+from itfbot.known import EMBARGO, KnownCollector, train_hi, walk   # noqa: E402
 
 
-class MetaCollector(CoreCollector):
+class MetaCollector(KnownCollector):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.meta = []
@@ -66,15 +67,15 @@ def main():
         import itfbot.data as data_mod
         data_mod.DATA_DIR = a.data_dir
     wo = []
-    matches = load_training(wo_out=wo)
+    matches = load_history(wo)
     itf_only = sum(1 for m in matches if m["tour"] == "W" and m["itf"]) >= 50000
-    col = MetaCollector(fit_before=a.test_from, with_scores=False, wo=wo, itf_only=itf_only)
+    col = MetaCollector(fit_before=train_hi(a.test_from), with_scores=False, wo=wo, itf_only=itf_only)
     walk(matches, col.hook)
     K = col.K
     w = _core_fit(col.XtX, col.Xty, list(range(K)))
     if w is None or col.nfit < 3000:
         sys.exit("замало матчів до --test-from")
-    bins = core_bins_build(col, w, hi=a.test_from)
+    bins = core_bins_build(col, w, hi=train_hi(a.test_from))
     cache = {}
     res = defaultdict(list)                                  # ринок -> [(p, push, outcome, meta, дата, клас, частка)]
     for i in range(len(col.D)):
@@ -124,7 +125,8 @@ def main():
             res[f"1-й сет менше {L:g}"].append((fm["s1tot"][L], 0.0, 1.0 if w1 + l1 < L else 0.0, *meta))
         for L in (4.5, 5.5, 6.5):
             res[f"слабка менше {L:g}"].append((fm["gd"][L], 0.0, 1.0 if gd < L else 0.0, *meta))
-    print(f"Аудит калібровки. Навчання: до {a.test_from} ({col.nfit} матчів). Тест: {a.test_from}–{a.test_to if a.test_to < 99999999 else 'кінець бази'}. "
+    print(f"Аудит калібровки. Навчання: дати рядків раніше {train_hi(a.test_from)} ({col.nfit} матчів; "
+          f"{EMBARGO} днів перед тестом пропущено). Тест: {a.test_from}–{a.test_to if a.test_to < 99999999 else 'кінець бази'}. "
           f"Лише ITF-рівень: {itf_only}. Податок {a.tax:.0%}.")
     print("Вибір порогів і параметрів не проводився. Кефів ITF у базі немає: ROI і CLV тут не рахуються.\n")
     for mk, rows in res.items():

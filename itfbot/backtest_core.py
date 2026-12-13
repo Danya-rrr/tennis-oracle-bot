@@ -1,18 +1,19 @@
-"""Перевірка гіпотези Core Engine на історії (навчання / підбір порогів / тест)."""
+"""Перевірка гіпотези Core Engine на історії (навчання / підбір порогів / тест).
+Ознаки — лише з результатів, відомих до можливого початку матчу (known); перед підбором і тестом — розрив EMBARGO."""
 import argparse, math, sys
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .backtests import load_history
 from .config import CAT_NAMES, CF_NAMES, CORE_LINES, NO, NS, ODDS_HI, ODDS_LO, PRIO_DAYS, TENDENCY_K
 from .core.distributions import (
-    CoreCollector, LM_EVAL_U, LM_GAIN, _cls, _core_fit, _lm_compare, _lm_fit, _lm_rows, _lo_step,
+    LM_EVAL_U, LM_GAIN, _cls, _core_fit, _lm_compare, _lm_fit, _lm_rows, _lo_step,
     core_bins_build, core_dist, core_market,
 )
 from .core.scoring import core_total
 from .core.state import _date_shift, _lin, _me
-from .data import load_training
-from .ratings import walk
+from .known import EMBARGO, KnownCollector, train_hi, walk
 from .util import _ll
 
 VARIANTS = (("тільки Elo", (0, 1)), ("тільки PSR", (2, 3, 4, 14, 15)), ("Elo + PSR", (0, 1, 2, 3, 4, 14, 15)),
@@ -25,11 +26,20 @@ Market = Callable[[list, int, float, int], dict | None]
 @dataclass
 class Setup:
     """Навчена частина: збирач ознак, межі періодів і ваги кожного варіанта моделі."""
-    col: CoreCollector
+    col: KnownCollector
     d1: int                                                          # початок підбору порогів
     d2: int                                                          # початок незалежного тесту
     itf_only: bool
     weights: dict[str, list[float] | None]
+
+    @property
+    def train_hi(self) -> int:
+        return train_hi(self.d1)
+
+    @property
+    def tune_hi(self) -> int:
+        """Результат матчу підбору має бути відомий до тесту."""
+        return train_hi(self.d2)
 
     @property
     def full(self) -> list[float]:
@@ -69,8 +79,8 @@ def backtest_core_cmd(a: argparse.Namespace) -> None:
     setup = _prepare(a)
     _print_header(setup)
     _print_share_errors(setup, *_share_errors(setup))
-    bins = core_bins_build(setup.col, setup.full, hi=setup.d1)
-    elo_bins = core_bins_build(setup.col, setup.elo, hi=setup.d1)
+    bins = core_bins_build(setup.col, setup.full, hi=setup.train_hi)
+    elo_bins = core_bins_build(setup.col, setup.elo, hi=setup.train_hi)
     data = _collect(setup, bins, elo_bins, _market_cache())
     _print_logloss(data)
     tested = [r for r in data.rows if r.test]
@@ -88,9 +98,9 @@ def backtest_core_cmd(a: argparse.Namespace) -> None:
 
 
 def _prepare(a: argparse.Namespace) -> Setup:
-    """База -> ознаки з навчальної частини (до d1) -> ваги всіх варіантів."""
+    """База -> ознаки -> ваги всіх варіантів з навчальної частини (результати, відомі до d1)."""
     wo = []
-    matches = load_training(wo_out=wo)
+    matches = load_history(wo)
     nw = sum(1 for m in matches if m["tour"] == "W")
     if nw < 5000:
         sys.exit(f"Замало жіночих матчів у data/ ({nw}; потрібно від 5 000). Спершу: {_me()} download")
@@ -100,7 +110,7 @@ def _prepare(a: argparse.Namespace) -> Setup:
     if not d1 < d2 <= dmax:
         sys.exit("Дати мають іти так: --tune-from < --eval-from <= остання дата в базі")
     itf_only = sum(1 for m in matches if m["tour"] == "W" and m["itf"]) >= 50000
-    col = CoreCollector(fit_before=d1, with_scores=True, wo=wo, itf_only=itf_only)
+    col = KnownCollector(fit_before=train_hi(d1), with_scores=True, wo=wo, itf_only=itf_only)
     walk(matches, col.hook, k=TENDENCY_K, scale=1.0)
     weights = {nm: _core_fit(col.XtX, col.Xty, list(idx or range(col.K))) for nm, idx in VARIANTS}
     if weights["усі ознаки"] is None or weights["тільки Elo"] is None or col.nfit < 3000:
@@ -131,8 +141,12 @@ def _share_errors(setup: Setup) -> tuple[dict[str, float], int]:
 def _print_header(setup: Setup) -> None:
     col, d1, d2 = setup.col, setup.d1, setup.d2
     print(f"Перевірка Core Engine на історії{' (лише ITF-рівень)' if setup.itf_only else ''}. Рядків: {len(col.D)}")
-    print(f"  навчання: до {d1} ({col.nfit} матчів) | підбір порогів: {d1}–{d2} | незалежний тест: від {d2}")
-    print("  Модель і розподіли беруться ТІЛЬКИ з навчальної частини. Тест вона не бачила.\n")
+    print(f"  навчання: до {d1} ({col.nfit} матчів), фактично дати рядків раніше {setup.train_hi} | "
+          f"підбір порогів: {d1}–{d2}, фактично раніше {setup.tune_hi} | незалежний тест: від {d2}")
+    print(f"  Останні {EMBARGO} днів перед підбором і перед тестом пропущено: результати тих рядків могли бути ще невідомі.")
+    print("  Модель і розподіли беруться ТІЛЬКИ з навчальної частини. Тест вона не бачила.")
+    print("  Ознаки матчу — лише з результатів, відомих до його можливого початку "
+          "(ранні раунди того ж тижня не входять).\n")
 
 
 def _print_share_errors(setup: Setup, se: dict[str, float], nt: int) -> None:
@@ -163,8 +177,9 @@ def _collect(setup: Setup, bins: list, elo_bins: list, market: Market) -> Collec
     col, K = setup.col, setup.col.K
     out = Collected(rows=[], calib=defaultdict(lambda: [0, 0.0, 0]), logloss=defaultdict(float),
                     n_logloss=0, inconsistent=0)
+    tune_hi = setup.tune_hi
     for i in range(len(col.D)):
-        if col.D[i] < setup.d1:
+        if col.D[i] < setup.d1 or tune_hi <= col.D[i] < setup.d2:
             continue
         xs = col.X[i * K:i * K + K]
         s = min(max(0.5 + sum(wk * xk for wk, xk in zip(setup.full, xs)), 0.03), 0.97)
@@ -360,7 +375,7 @@ def _print_threshold(rows: list[Row], search: list[Row], a: argparse.Namespace) 
 
 
 def _print_line_models(setup: Setup, bins: list) -> None:
-    tr9 = _lm_rows(setup.col, setup.full, hi=setup.d1)
+    tr9 = _lm_rows(setup.col, setup.full, hi=setup.train_hi)
     te9 = _lm_rows(setup.col, setup.full, lo=setup.d2, cap=0)
     b9 = _lm_fit(tr9)
     print(f"\n9) Окрема модель на кожну лінію проти частоти в схожих матчах "
