@@ -37,6 +37,20 @@ class OddsLogCsv(TmpCase):
             for r in rows:
                 w.writerow(r)
 
+    def test_reference_only_price_is_logged_without_becoming_a_decision(self) -> None:
+        mk = {"1": {"fam": "tot", "line": 16.5, "under": "u", "other": "o", "guessed": False}}
+        op = {"left": 1, "asked": 0, "mk": mk, "books": ["superbet.pl"], "found": 0, "low": 0}
+        fx = {"id": "test", "p1": "Ann A", "p2": "Bea B", "day": 739000}
+        odds = {"bookmakers": {"pinnacle": OpBookFull().books(1.9, 2.0)["b"]}}
+        with mock.patch.object(OP, "_op_get", return_value=odds):
+            g = OP._op_board(op, fx, False)
+        self.assertEqual((g["quoted"], g["book"], g["odds12"], op["found"]), ([], "", None, 0))
+        self.assertIn(16.5, g["fair"])
+        self.assertFalse(os.path.exists(OP.OP_LOG))
+        with open(OP.OP_REFS_LOG, encoding="utf-8") as fh:
+            row, = csv.DictReader(fh)
+        self.assertEqual((row["book"], row["under_lines"], row["over_lines"]), ("pinnacle", "16.5@1.9", "16.5@2"))
+
     def test_log_header_upgraded_in_place_old_rows_kept(self):
         log = self.path("log.csv")
         self.write(log, self.NEW[:9], [["2026-01-05 10:00", "f0", "2026-01-05", "Ann A", "Bea B", "superbet.pl", "1.5", "2.6", "16.5@1.8"]])

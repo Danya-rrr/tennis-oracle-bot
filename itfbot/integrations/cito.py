@@ -11,7 +11,8 @@ from ..config import CITO_CREDIT_RESERVE, CITO_MAX_DAYS_BACK, CITO_RUN_CREDITS, 
 from ..util import atomic_write, decode_secret, format_warning, redact
 from .flashscore import import_flashscore_cmd
 
-CITO_BASE = os.environ.get("CITO_BASE", "https://api.citoapi.com").rstrip("/")
+_CITO_URL = "https://api.citoapi.com"
+CITO_BASE = os.environ.get("CITO_BASE", _CITO_URL).rstrip("/")
 CITO_KEY_FILE = os.path.join(HERE, ".cito_key")
 CITO_STATE = os.path.join(DATA_DIR, ".cito_state.json")      # {"done": "РРРР-ММ-ДД" — останній повністю завантажений день}
 PAGE = 100
@@ -31,18 +32,21 @@ def cito_key(required=True):
     return k
 
 
-def _get(path, params, key):
+def _get(path: str, params: dict, key: str) -> tuple[dict, int | None]:
     """GET -> (json, залишок кредитів або None). Помилки HTTP і мережі -> CitoError (ключ у тексті не з'являється)."""
+    if CITO_BASE != _CITO_URL or not path.startswith("/"):
+        raise CitoError("недопустима адреса Cito API")
     url = f"{CITO_BASE}{path}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"x-api-key": key, "Accept": "application/json", "User-Agent": "itf-bot"})
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "itf-bot"})
+    req.add_unredirected_header("x-api-key", key)
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             body = r.read()
             hdr = getattr(r, "headers", None) or {}
     except urllib.error.HTTPError as e:
-        raise CitoError(redact(f"HTTP {e.code}: {e.read()[:300].decode('utf-8', 'replace')}"))
+        raise CitoError(redact(f"HTTP {e.code}: {e.read()[:300].decode('utf-8', 'replace')}", key))
     except (urllib.error.URLError, OSError) as e:
-        raise CitoError(redact(f"мережа: {e}"))
+        raise CitoError(redact(f"мережа: {e}", key))
     except UnicodeEncodeError:                       # не-ASCII у ключі (x-api-key): CitoError, а не падіння всього auto
         raise CitoError("ключ Cito містить недопустимі символи (не ASCII): перевір файл .cito_key")
     try:

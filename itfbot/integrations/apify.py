@@ -11,7 +11,8 @@ from ..util import (_ascii, _item_when, _surf_norm, _truthy, atomic_write, decod
                     load_items, redact, same_player)
 
 
-APIFY_BASE = os.environ.get("APIFY_BASE", "https://api.apify.com/v2").rstrip("/")
+_APIFY_URL = "https://api.apify.com/v2"
+APIFY_BASE = os.environ.get("APIFY_BASE", _APIFY_URL).rstrip("/")
 RUN_POLL = float(os.environ.get("ITF_CP_POLL", "15"))
 LAST_RUN = os.path.join(DATA_DIR, ".cp_last_run")             # номер останнього асинхронного запуску
 
@@ -36,12 +37,16 @@ SOL_FIELDS = ("status", "format", "sets", "winner", "player1", "player2", "start
 _AMBIGUOUS_RUN = "\nЗапуск міг уже початись (і платитись): перевір console.apify.com -> Runs, перш ніж запускати знову"
 
 
-def _apify_call(method, path, token, body=None, params=None, timeout=120, idempotent=True):
+def _apify_call(method: str, path: str, token: str, body: dict | None = None, params: dict | None = None,
+                timeout: int = 120, idempotent: bool = True) -> object:
     """idempotent=False (запуск платного актора): повтор лише тоді, коли запит точно не виконано (429, немає з'єднання).
     Після 5xx чи обриву відповіді запуск міг уже початись: повтор запустив би ще один платний запуск."""
+    if APIFY_BASE != _APIFY_URL:
+        sys.exit("Недопустима адреса APIFY_BASE")
     url = APIFY_BASE + "/" + path + ("?" + urllib.parse.urlencode(params) if params else "")
     req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, method=method,
-                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+                                 headers={"Content-Type": "application/json"})
+    req.add_unredirected_header("Authorization", "Bearer " + token)
     for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -61,7 +66,7 @@ def _apify_call(method, path, token, body=None, params=None, timeout=120, idempo
                 import time as _t
                 _t.sleep(5 * (attempt + 1))
                 continue
-            sys.exit(f"Немає зв'язку з Apify: {getattr(e, 'reason', e)}")
+            sys.exit(redact(f"Немає зв'язку з Apify: {getattr(e, 'reason', e)}", token))
 
 
 def _run_left(rid: str) -> str:
@@ -366,11 +371,14 @@ def apify_cap(max_results):
     return max(0.01, math.ceil(usd * 100 - 1e-9) / 100)
 
 
-def _apify_run(inp, token, max_usd):
+def _apify_run(inp: dict, token: str, max_usd: float) -> list:
     """Синхронний запуск актора результатів/розкладу. max_usd — стеля витрат запиту: на ній актор зупиняється (Apify, оплата за подію)."""
+    if APIFY_BASE != _APIFY_URL:
+        sys.exit("Недопустима адреса APIFY_BASE")
     url = f"{APIFY_BASE}/acts/{APIFY_ACTOR}/run-sync-get-dataset-items?clean=true&format=json&maxTotalChargeUsd={max_usd:.2f}"
     req = urllib.request.Request(url, data=json.dumps(inp).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+                                 headers={"Content-Type": "application/json"})
+    req.add_unredirected_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=280) as r:
             res = json.loads(r.read().decode("utf-8"))

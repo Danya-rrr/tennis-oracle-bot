@@ -47,6 +47,56 @@ class Recheck(ModelCase):
             raise AssertionError(url)
         return h
 
+    def test_retry_telegram_without_rebuying_prices(self) -> None:
+        import csv
+        from unittest import mock
+
+        w = self.watch(best=True, draw="MAIN", fts=int(time.time()) + 4200)
+        args = ("recheck", "--min-share", "0.5", "--min-score", "0", "--telegram")
+        with mock.patch.object(oddspapi, "tg_send", return_value=(False, "offline")) as failed, \
+                FakeNet(self.handler(under=1.2)):
+            _, _, err = run_cli(*args)
+        self.assertIn("offline", err)
+        self.assertIn("СИГНАЛ ОТМЕНЁН", failed.call_args.args[0])
+        with open(oddspapi.OP_LOG, encoding="utf-8") as fh:
+            row, = csv.DictReader(fh)
+        expected = datetime.datetime.fromtimestamp(w["fts"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual((row["start_utc"], row["draw"], row["book"]), (expected, "MAIN", "superbet.pl"))
+        self.assertTrue(row["ts"])
+        _op_watch_save([w])
+        with mock.patch.object(oddspapi, "tg_send", return_value=(True, "")) as sent, \
+                FakeNet(lambda *a: self.fail("цены уже получены")) as net:
+            for _ in range(2):
+                self.assertEqual(run_cli(*args, "--oddspapi-max", "0")[0], 0)
+        sent.assert_called_once_with(*failed.call_args.args)
+        self.assertEqual(net.calls + net.account_calls, [])
+        self.assertNotIn("pending_tg", _op_watch_load()["F1"])
+
+    def test_partial_delivery_retries_only_the_failed_message(self) -> None:
+        from unittest import mock
+
+        watches = [{"fid": fid, "pending_tg": {"text": fid, "until": time.time() + 1800}, "rechecked": "yes"}
+                   for fid in ("already sent", "retry me")]
+        _op_watch_save(watches, {})
+        answers = [(True, ""), (False, "offline"), (True, "")]
+        with mock.patch.object(oddspapi, "tg_send", side_effect=answers) as send, \
+                FakeNet(lambda *a: self.fail("цены уже получены")):
+            for _ in range(2):
+                self.assertEqual(run_cli("recheck", "--telegram")[0], 0)
+        self.assertEqual(send.call_count, 3)
+        self.assertIn("already sent", send.call_args_list[0].args[0])
+        self.assertIn("retry me", send.call_args_list[1].args[0])
+        self.assertEqual(send.call_args_list[1], send.call_args_list[2])
+        self.assertTrue(all("pending_tg" not in w for w in _op_watch_load().values()))
+
+    def test_expired_price_notification_is_not_replayed(self) -> None:
+        from unittest import mock
+        self.watch(start_in_h=0.1, rechecked="yes", pending_tg={"text": "old", "until": time.time() - 10})
+        with mock.patch.object(oddspapi, "tg_send") as send, FakeNet(lambda *a: self.fail("повторный запрос")):
+            self.assertEqual(run_cli("recheck", "--telegram")[0], 0)
+        send.assert_not_called()
+        self.assertNotIn("pending_tg", _op_watch_load()["F1"])
+
     def test_nothing_due(self):
         code, out, _ = run_cli("recheck")
         self.assertIn("Немає кандидатів", out)
