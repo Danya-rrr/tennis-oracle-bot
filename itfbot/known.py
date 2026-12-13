@@ -12,7 +12,7 @@ from functools import partial
 
 from .config import TENDENCY_K
 from .core.distributions import CoreCollector
-from .core.state import Core, _date_shift
+from .core.state import P_H, P_LAST, Core, _date_shift
 from .ratings import Elo, Totals
 from .tails import QUAL_EARLY, SACK_LAG_2W, WO_LAG, check_snapshot, span
 
@@ -82,7 +82,22 @@ class KnownCore(Core):
 
     def observe(self, m: dict, day: int) -> None:
         self._seen.add(self._key(m, day))
-        self._push(span(m)[1], partial(super().observe, m, day))
+        self._push(span(m)[1], partial(self._apply, m, day))
+
+    def _apply(self, m: dict, day: int) -> None:
+        """Core.observe рассчитан на неубывающие даты, а строка с датой недели применяется и после более поздних матчей.
+        Последние дни игроков не уменьшаются, история остаётся по дням: из неё выпадает самый старый матч."""
+        late = [(p, self.prof[p][P_LAST], self.prof[p][P_H][0], self.g[p][2] if p in self.g else 0)
+                for p in (m["w"], m["l"]) if p in self.prof and self.prof[p][P_LAST] > day]
+        super().observe(m, day)
+        for p, last, oldest, rated in late:
+            pr = self.prof[p]
+            pr[P_LAST] = last
+            if p in self.g:
+                self.g[p][2] = max(self.g[p][2], rated)
+            h = pr[P_H]
+            dropped = [] if h[0] is oldest else [oldest]
+            pr[P_H] = sorted(dropped + h, key=lambda e: e[0])[len(dropped):]
 
 
 class KnownCollector(CoreCollector):

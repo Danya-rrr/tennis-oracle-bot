@@ -7,11 +7,33 @@ from .config import DEFAULT_TAX, TENDENCY_K
 from .data import load_training
 from .known import walk
 from .ratings import Totals
-from .util import _ll
+from .util import _days, _ll
+
+
+def _has_day(ymd: int) -> bool:
+    try:
+        _days(ymd)
+    except ValueError:
+        return False
+    return True
+
+
+def load_history(wo_out: list | None = None) -> list[dict]:
+    """load_training без рядків, дати яких немає в календарі (20240231): невідомо, які результати відомі до такого матчу.
+    Їх кількість друкується, як у build --until (cutoff: undated)."""
+    wo = [] if wo_out is None else wo_out
+    rows = load_training(wo_out=wo)
+    matches = [m for m in rows if _has_day(m["date"])]
+    played = [x for x in wo if _has_day(x[0])]
+    undated = len(rows) - len(matches) + len(wo) - len(played)
+    wo[:] = played
+    if undated:
+        print(f"Пропущено рядків бази з нерозбірливою датою: {undated}")
+    return matches
 
 
 def backtest(test_fraction):
-    matches = load_training()
+    matches = load_history()
     if len(matches) < 200:
         sys.exit("Замало матчів для бектесту")
     split = int(len(matches) * (1 - test_fraction))
@@ -48,7 +70,7 @@ def backtest(test_fraction):
 
 
 def backtest_totals(test_fraction):
-    matches = load_training()
+    matches = load_history()
     if sum(1 for m in matches if m["total"] is not None) < 300:
         sys.exit("Замало матчів із повним рахунком для бектесту тоталів")
     split = int(len(matches) * (1 - test_fraction))
@@ -164,7 +186,7 @@ def _offsets(a):
 
 
 def simulate_cmd(a):
-    matches = load_training()
+    matches = load_history()
     if sum(1 for m in matches if m["total"] is not None) < 1000:
         sys.exit("Замало матчів. Спершу: download/копіювання даних && build")
     start = _start_index(matches, a.eval_from, a.test_fraction)
@@ -200,7 +222,7 @@ def simulate_cmd(a):
 
 
 def tune_cmd(a):
-    matches = load_training()
+    matches = load_history()
     start = _start_index(matches, a.eval_from, a.test_fraction)
     ks = [float(x) for x in a.ks.split(",")]
     scales = [float(x) for x in a.scales.split(",")]

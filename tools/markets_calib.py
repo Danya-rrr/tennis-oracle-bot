@@ -17,8 +17,8 @@ sys.path.insert(0, ROOT)
 from itfbot.config import NO                                                       # noqa: E402
 from itfbot.core import markets as MK                                              # noqa: E402
 from itfbot.core.distributions import _cls, _core_fit, core_bins_build, core_dist   # noqa: E402
-from itfbot.data import load_training                                              # noqa: E402
-from itfbot.known import KnownCollector, train_hi, walk                            # noqa: E402
+from itfbot.backtests import load_history                                          # noqa: E402
+from itfbot.known import EMBARGO, KnownCollector, train_hi, walk                   # noqa: E402
 
 GRID = tuple(round(0.005 * k, 3) for k in range(13))        # δ = 0 … 0.06
 U_MIN = 0.64
@@ -74,7 +74,7 @@ def main():
     ap.add_argument("--test-to", type=int, default=20261201)
     a = ap.parse_args()
     wo = []
-    matches = load_training(wo_out=wo)
+    matches = load_history(wo)
     itf_only = sum(1 for m in matches if m["tour"] == "W" and m["itf"]) >= 50000
     col = KnownCollector(fit_before=train_hi(a.train_before), wo=wo, itf_only=itf_only)
     walk(matches, col.hook)
@@ -109,8 +109,9 @@ def main():
             cache[key] = MK.compute(core_dist(bins, max(key[0] / 200.0 - delta, 0.5), c))
         return cache[key]
 
-    print(f"Навчання моделі: до {a.train_before} ({col.nfit} матчів). Підбір δ: {a.fit_from}–{a.fit_to} ({len(fit)} пар з розривом); "
-          f"перевірка: {a.fit_to}–{a.test_to} ({len(test)}).")
+    print(f"Навчання моделі: дати рядків раніше {train_hi(a.train_before)} ({col.nfit} матчів). Підбір δ: {a.fit_from}–{fit_hi} "
+          f"({len(fit)} пар з розривом); перевірка: {a.fit_to}–{a.test_to} ({len(test)}). "
+          f"Останні {EMBARGO} днів перед підбором і перевіркою пропущено.")
     res = {dl: (mean_ll(score(fit, get, dl)), mean_ll(score(test, get, dl))) for dl in GRID}
     best = min(GRID, key=lambda dl: res[dl][0])
     print("δ      log loss підбір   log loss перевірка (середнє по ринках, менше = краще)")

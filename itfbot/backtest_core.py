@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .backtests import load_history
 from .config import CAT_NAMES, CF_NAMES, CORE_LINES, NO, NS, ODDS_HI, ODDS_LO, PRIO_DAYS, TENDENCY_K
 from .core.distributions import (
     LM_EVAL_U, LM_GAIN, _cls, _core_fit, _lm_compare, _lm_fit, _lm_rows, _lo_step,
@@ -12,8 +13,7 @@ from .core.distributions import (
 )
 from .core.scoring import core_total
 from .core.state import _date_shift, _lin, _me
-from .data import load_training
-from .known import KnownCollector, train_hi, walk
+from .known import EMBARGO, KnownCollector, train_hi, walk
 from .util import _ll
 
 VARIANTS = (("тільки Elo", (0, 1)), ("тільки PSR", (2, 3, 4, 14, 15)), ("Elo + PSR", (0, 1, 2, 3, 4, 14, 15)),
@@ -35,6 +35,11 @@ class Setup:
     @property
     def train_hi(self) -> int:
         return train_hi(self.d1)
+
+    @property
+    def tune_hi(self) -> int:
+        """Результат матчу підбору має бути відомий до тесту."""
+        return train_hi(self.d2)
 
     @property
     def full(self) -> list[float]:
@@ -95,7 +100,7 @@ def backtest_core_cmd(a: argparse.Namespace) -> None:
 def _prepare(a: argparse.Namespace) -> Setup:
     """База -> ознаки -> ваги всіх варіантів з навчальної частини (результати, відомі до d1)."""
     wo = []
-    matches = load_training(wo_out=wo)
+    matches = load_history(wo)
     nw = sum(1 for m in matches if m["tour"] == "W")
     if nw < 5000:
         sys.exit(f"Замало жіночих матчів у data/ ({nw}; потрібно від 5 000). Спершу: {_me()} download")
@@ -136,7 +141,9 @@ def _share_errors(setup: Setup) -> tuple[dict[str, float], int]:
 def _print_header(setup: Setup) -> None:
     col, d1, d2 = setup.col, setup.d1, setup.d2
     print(f"Перевірка Core Engine на історії{' (лише ITF-рівень)' if setup.itf_only else ''}. Рядків: {len(col.D)}")
-    print(f"  навчання: до {d1} ({col.nfit} матчів) | підбір порогів: {d1}–{d2} | незалежний тест: від {d2}")
+    print(f"  навчання: до {d1} ({col.nfit} матчів), фактично дати рядків раніше {setup.train_hi} | "
+          f"підбір порогів: {d1}–{d2}, фактично раніше {setup.tune_hi} | незалежний тест: від {d2}")
+    print(f"  Останні {EMBARGO} днів перед підбором і перед тестом пропущено: результати тих рядків могли бути ще невідомі.")
     print("  Модель і розподіли беруться ТІЛЬКИ з навчальної частини. Тест вона не бачила.")
     print("  Ознаки матчу — лише з результатів, відомих до його можливого початку "
           "(ранні раунди того ж тижня не входять).\n")
@@ -170,7 +177,7 @@ def _collect(setup: Setup, bins: list, elo_bins: list, market: Market) -> Collec
     col, K = setup.col, setup.col.K
     out = Collected(rows=[], calib=defaultdict(lambda: [0, 0.0, 0]), logloss=defaultdict(float),
                     n_logloss=0, inconsistent=0)
-    tune_hi = train_hi(setup.d2)                                     # результат матчу підбору має бути відомий до тесту
+    tune_hi = setup.tune_hi
     for i in range(len(col.D)):
         if col.D[i] < setup.d1 or tune_hi <= col.D[i] < setup.d2:
             continue

@@ -103,7 +103,27 @@ class CoreFeaturesNoLeak(TmpCase):
         self.assertLess(col.nfit, len(col.D))
 
 
-class SameWeekOutcome(TmpCase):
+class CommandCase(TmpCase):
+    """Запуск команд бота й інструментів tools/ на тимчасовій базі."""
+
+    def cli(self, *argv):
+        code, out, err = run_cli(*argv)
+        self.assertEqual(code, 0, err)
+        return out
+
+    @staticmethod
+    def tool_module(name):
+        with mock.patch.object(sys, "path", [os.path.join(ROOT, "tools"), *sys.path]):
+            return importlib.import_module(name)
+
+    def tool(self, name, *argv):
+        mod, out = self.tool_module(name), io.StringIO()
+        with mock.patch.object(sys, "argv", [name, *map(str, argv)]), contextlib.redirect_stdout(out):
+            mod.main()
+        return out.getvalue()
+
+
+class SameWeekOutcome(CommandCase):
     """Результат того ж турнірного тижня ще не відомий: від нього не залежать бектести й калібровки.
 
     Останній тиждень бази має зняття досвідчених гравчинь проти дебютанток (Q1, у порядку рядків — перші). Самі вони не
@@ -127,19 +147,6 @@ class SameWeekOutcome(TmpCase):
             write_db(self.path("data"), db)
             out.append(run(int(last), len(week)))
         return out
-
-    def cli(self, *argv):
-        code, out, err = run_cli(*argv)
-        self.assertEqual(code, 0, err)
-        return out
-
-    def tool(self, name, *argv):
-        with mock.patch.object(sys, "path", [os.path.join(ROOT, "tools"), *sys.path]):
-            mod = importlib.import_module(name)
-        out = io.StringIO()
-        with mock.patch.object(sys, "argv", [name, *map(str, argv)]), contextlib.redirect_stdout(out):
-            mod.main()
-        return out.getvalue()
 
     def test_backtest(self):
         a, b = self.outputs(lambda last, n: self.cli("backtest", "--test-fraction", "0.01"))
@@ -193,11 +200,112 @@ class SameWeekOutcome(TmpCase):
         self.assertEqual(a, b)
 
 
+class EmbargoWindow(CommandCase):
+    """Результати рядків з [train_hi(d), d) могли бути ще невідомі в день d: ні ваги, ні корзини, ні підбір від них не
+    залежать. Спотворення рядків перед розривом — навпаки, видно (тест чутливий)."""
+    D1, D2 = 20230605, 20240603                                      # понеділки: у вікні два турнірні тижні
+
+    def learned(self, mod, run, pick, spoil=None):
+        """Запуск run на базі, де в рядках з датою з [lo, hi) змінено переможницю й рахунок. -> pick(виклики функцій mod)."""
+        rows = weekly_rows()
+        if spoil:
+            hit = [r for rs in rows.values() for r in rs if spoil[0] <= int(r["tourney_date"]) < spoil[1]]
+            self.assertGreater(len(hit), 20)
+            for r in hit:
+                r["winner_name"], r["loser_name"] = r["loser_name"], r["winner_name"]
+                r["score"] = "7-6 6-7 7-6"
+        write_db(self.path("data"), rows)
+        calls = {}
+
+        def spy(name):
+            real = getattr(mod, name)
+
+            def wrapped(*a, **kw):
+                res = real(*a, **kw)
+                calls.setdefault(name, []).append((a, res))
+                return res
+            return mock.patch.object(mod, name, wrapped)
+        with contextlib.ExitStack() as stack:
+            for name in pick:
+                stack.enter_context(spy(name))
+            run()
+        return {name: copy.deepcopy(fn(calls[name])) for name, fn in pick.items()}
+
+    def check(self, mod, run, fitted, tuned=None):
+        """fitted, tuned: {функція mod: що взяти з її викликів} — навчене до D1 і вибірка підбору з [D1, D2)."""
+        pick = {**fitted, **(tuned or {})}
+        base = self.learned(mod, run, pick)
+        self.assertTrue(all(base.values()))
+        window = self.learned(mod, run, pick, (known.train_hi(self.D1), self.D1))
+        before = self.learned(mod, run, pick, (known.train_hi(self.D1 - 100), known.train_hi(self.D1)))
+        for name in fitted:
+            self.assertEqual(base[name], window[name], f"{name}: видно результати з розриву перед D1")
+            self.assertNotEqual(base[name], before[name], f"{name}: тест нічого не доводить")
+        if tuned:
+            window = self.learned(mod, run, pick, (known.train_hi(self.D2), self.D2))
+            before = self.learned(mod, run, pick, (known.train_hi(self.D2 - 100), known.train_hi(self.D2)))
+            for name in pick:
+                self.assertEqual(base[name], window[name], f"{name}: видно результати з розриву перед D2")
+            for name in tuned:
+                self.assertNotEqual(base[name], before[name], f"{name}: тест нічого не доводить")
+
+    @staticmethod
+    def results(calls):
+        return [res for _, res in calls]
+
+    def test_backtest_core(self):
+        from itfbot import backtest_core
+        self.check(backtest_core,
+                   lambda: self.cli("backtest-core", "--tune-from", str(self.D1), "--eval-from", str(self.D2)),
+                   {"_core_fit": self.results, "core_bins_build": self.results, "_lm_rows": lambda calls: calls[0][1]},
+                   {"_pick_threshold": lambda calls: calls[0][0][0]})
+
+    def test_audit_calibration(self):
+        self.check(self.tool_module("audit_calibration"), lambda: self.tool("audit_calibration", "--test-from", self.D1),
+                   {"_core_fit": self.results, "core_bins_build": self.results})
+
+    def test_markets_calib(self):
+        self.check(self.tool_module("markets_calib"),
+                   lambda: self.tool("markets_calib", "--train-before", self.D1, "--fit-from", self.D1, "--fit-to", self.D2,
+                                     "--test-to", 20250101),
+                   {"_core_fit": self.results, "core_bins_build": self.results},
+                   {"score": lambda calls: calls[0][0][0]})          # перший виклик — пари підбору
+
+
+class UndatedRows(CommandCase):
+    """Рядок із датою, якої немає в календарі, бектести пропускають і кажуть скільки: результат той самий, що без нього."""
+    NOTE = "Пропущено рядків бази з нерозбірливою датою: 2\n"
+
+    def test_every_tool_skips_them(self):
+        runs = {"backtest": lambda: self.cli("backtest", "--test-fraction", "0.01"),
+                "backtest-totals": lambda: self.cli("backtest-totals", "--test-fraction", "0.01"),
+                "simulate": lambda: self.cli("simulate", "--eval-from", "20241201", "--offsets", "0"),
+                "tune": lambda: self.cli("tune", "--eval-from", "20241201", "--offsets", "0", "--ks", "64",
+                                         "--scales", "0.75"),
+                "backtest-core": lambda: self.cli("backtest-core", "--tune-from", "20230605", "--eval-from", "20240603"),
+                "audit_calibration": lambda: self.tool("audit_calibration", "--test-from", 20240603),
+                "markets_calib": lambda: self.tool("markets_calib", "--train-before", 20230605, "--fit-from", 20230605,
+                                                   "--fit-to", 20240603, "--test-to", 20250101)}
+        rows = weekly_rows()
+        write_db(self.path("data"), rows)
+        clean = {name: run() for name, run in runs.items()}
+        a, b = rows[2024][0]["winner_name"], rows[2024][0]["loser_name"]
+        rows[2024] += [_row(20240231, a, b, tid="bad1"), _row(20240631, b, a, "W/O", tid="bad2")]
+        write_db(self.path("data"), rows)
+        for name, run in runs.items():
+            with self.subTest(name):
+                out = run()
+                self.assertIn(self.NOTE, out)
+                self.assertNotIn("нерозбірливою", clean[name])
+                self.assertEqual(out.replace(self.NOTE, ""), clean[name])
+
+
 class KnownWalk(unittest.TestCase):
     @staticmethod
     def m(date, w, l, rd="R32", fs=False, total=16, **kw):
         return {"date": date, "w": w, "l": l, "rd": rd, "fs": fs,
-                "src": "wta_matches_fs_x.csv" if fs else "wta_matches_2024.csv", "date_precision": "day" if fs else "week",
+                "src": "wta_matches_fs_x.csv" if fs else "wta_matches_2024.csv",
+                "date_precision": "day" if fs else "week",
                 "surface": "Hard", "tour": "W", "bo": 3, "total": total, "ret": False, "lvl": "15", "gw": 12,
                 "gl": total - 12, "sets": [(6, 2), (6, total - 14)], "itf": True, **kw}
 
@@ -240,6 +348,40 @@ class KnownWalk(unittest.TestCase):
         known.walk(rows, hook)
         self.assertEqual(state, [None, None, None, (1, 0), (1, 1)])
         self.assertEqual(col.C.dups, 1)                              # повтор рядка знайдено ще до того, як матч відомий
+
+    def week(self, date, w, l, **kw):
+        """Ручний рядок ITF: дата — тиждень, результат відомий через 13 днів, тобто після пізніших матчів з точною датою."""
+        return self.m(date, w, l, rd="Q1", fs=True, src="wta_matches_fs_manual_1.csv", date_precision="week", **kw)
+
+    def core_after(self, rows):
+        C = known.KnownCore()
+        for m in sorted(rows, key=lambda m: known.span(m)[0]):
+            C.observe(m, _day(m["date"]).toordinal())
+        C.apply_known(10 ** 7)
+        return C
+
+    def test_late_known_week_row_keeps_core_dates_in_order(self):
+        """Як Vozniak: Q1 і Q2 тижня 30.11 відомі 13.12, а матчі 02.12 і 09.12 — уже наступного дня."""
+        from itfbot.core.state import P_H, P_LAST, P_N
+        rows = [self.week(20261130, "v", "a"), self.week(20261130, "v", "b"), self.m(20261202, "v", "c", fs=True),
+                self.m(20261209, "d", "v", fs=True)]
+        C = self.core_after(rows)
+        pr, last = C.prof["v"], _day(20261209).toordinal()
+        self.assertEqual([e[1] for e in pr[P_H]], ["a", "b", "c", "d"])
+        self.assertEqual((pr[P_N], pr[P_LAST], C.g["v"][2]), (4, last, last))
+        # зняття не рухає рейтинг: його день лишається днем останнього зіграного матчу
+        C = self.core_after([*rows[:3], self.m(20261209, "d", "v", fs=True, ret=True)])
+        self.assertEqual((C.prof["v"][P_LAST], C.g["v"][2]), (last, _day(20261202).toordinal()))
+
+    def test_core_history_drops_the_oldest_match_not_the_first_applied(self):
+        from itfbot.config import HIST_N
+        from itfbot.core.state import P_H
+        exact = [self.m(int(_ymd(_day(20261201), i)), "v", f"x{i}", fs=True) for i in range(HIST_N)]
+        for week, kept in ((20261130, [f"x{i}" for i in range(HIST_N)]),             # старший за всі: не входить
+                           (20261207, [*(f"x{i}" for i in range(1, 7)), "w", *(f"x{i}" for i in range(7, HIST_N))])):
+            h = self.core_after([*exact, self.week(week, "v", "w")]).prof["v"][P_H]
+            self.assertEqual([e[1] for e in h], kept)
+            self.assertEqual([e[0] for e in h], sorted(e[0] for e in h))
 
     def test_collector_refuses_row_order_of_ratings_walk(self):
         col = known.KnownCollector()
