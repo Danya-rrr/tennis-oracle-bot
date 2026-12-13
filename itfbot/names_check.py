@@ -68,7 +68,7 @@ def histories(matches: list[dict], wanted: set[str]) -> dict[str, Rec]:
     for m in matches:
         if m["tour"] != "W":
             continue
-        tid, qual = ("" if m["fs"] else m["tid"]), m["rd"].startswith("Q")
+        tid, qual = ("" if m["fs"] else m["tid"]), m["rd"] in ("Q", "Q1", "Q2", "Q3", "Q4")
         for me, other in ((m["w"], m["l"]), (m["l"], m["w"])):
             r = out.get(me)
             if r is not None:

@@ -141,7 +141,7 @@ def _fs_resolve(name: str, idx: dict, slug: str | None = None) -> tuple[str, boo
 
 
 FS_HEADER = ["tourney_date", "tourney_name", "tourney_level", "surface", "winner_name", "loser_name", "score", "best_of",
-             "winner_rank", "loser_rank", "round", "match_id"]
+             "winner_rank", "loser_rank", "round", "match_id", "date_precision"]
 ITF_NAME = re.compile(r"^\s*[WM](\d+)", re.I)        # назва турніру ITF: 'W15 Antalya' -> '15'
 WTA_CODES = ("C", "I", "P", "PM", "G", "D", "F")    # рівні WTA, як у Sackmann: 125, 250, 500, 1000, GS, BJK Cup, Finals
 # Cito: літера рівня -> категорія турніру, що її підтверджує (звірено на сирих відповідях 11.2026: 'I' — Гонконг і Ченнаї (WTA 250),
@@ -222,7 +222,7 @@ def _read_results(path: str) -> list[dict]:
         return list(csv.DictReader(f))
 
 
-def import_flashscore_cmd(a):
+def import_flashscore_cmd(a: object) -> int:
     """a.file — JSON або CSV зі скрапера. Необов'язкові (research-add): a.items — уже готові матчі замість файлу,
     a.tag — мітка в назві нового CSV ('fs' -> wta_matches_fs_<дата>.csv; має починатись з 'fs': так load_matches знає,
     що дата точна); a.manual — імена вже строго зіставлені (тут не вгадуються), раунд береться з roundCode, а дубль
@@ -248,7 +248,7 @@ def import_flashscore_cmd(a):
     seen_path = os.path.join(DATA_DIR, ".fs_seen")
     seen = set(open(seen_path).read().split()) if os.path.exists(seen_path) else set()
     # існуючі матчі (щоб не рахувати двічі те, що вже є в базі Sackmann)
-    existing = defaultdict(list)         # пара -> [(день, переможниця, match_sig, раунд)]; рахунок порівнює лише manual
+    existing = defaultdict(list)         # пара -> [(день, переможниця, match_sig, раунд)]
     by_sets = defaultdict(list)          # рахунок з боку переможниці -> [(день, переможниця, суперниця)]: дублі з іншим написанням імен
     for m in load_matches():
         dm = _day(m["date"])                    # дата-«20240231» з бази не валить імпорт: такий рядок у порівнянні не бере участі
@@ -315,15 +315,21 @@ def import_flashscore_cmd(a):
             st["некоректна дата"] += 1
             print(f"⚠ Запис пропущено: неможлива дата {it.get('date')!r} ({wn} - {ln}).")
             continue
-        # research-add (manual): реванш тієї самої пари в межах 10 днів — інший матч (is_repeat); Cito, Apify — як раніше
-        if is_repeat(existing.get(frozenset((wn, ln)), ()), dd, wn, score_sig(score), manual, it.get("roundCode", "")):
+        # Cito та Apify теж можуть містити реванш. Імпорт архіву WTA зберігає відсів за парою.
+        rnd = it["roundCode"] if manual else "Q" if _truthy(it.get("isQualification")) else ""
+        pair, sig = frozenset((wn, ln)), score_sig(score)
+        if is_repeat(existing[pair], dd, wn, sig, by_score=manual or not wta_levels, rnd=rnd):
             st["вже є в базі Sackmann"] += 1; continue
         if score not in ("W/O",) and _fuzzy_dup(by_sets, score, dd, wn, ln, same_player):
             st["вже є під іншим написанням імен"] += 1; continue
         sf = str(it.get("surface", "")).lower()
         surf = "Clay" if "clay" in sf else "Grass" if "grass" in sf else "Carpet" if "carpet" in sf else "Hard" if "hard" in sf else ""
-        rnd = it["roundCode"] if manual else "Q" if _truthy(it.get("isQualification")) else ""
-        out[key].append([d, it.get("tournament", ""), _fs_level(it, wta_levels), surf, wn, ln, score, 3, "", "", rnd, mid])
+        precision = it.get("date_precision", "week") if manual else "day"
+        out[key].append([d, it.get("tournament", ""), _fs_level(it, wta_levels), surf, wn, ln, score,
+                         3, "", "", rnd, mid, precision])
+        existing[pair].append((dd, wn, sig, rnd))
+        if isinstance(sig, tuple):
+            by_sets[sig].append((dd, wn, ln))
         st["додано"] += 1
         if mid:
             seen.add(mid)

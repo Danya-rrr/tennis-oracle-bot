@@ -115,6 +115,16 @@ def item(**kw):
 
 
 class ImportFlashscore(ModelCase):
+    def test_repeated_meeting_is_saved_but_not_its_copy(self) -> None:
+        first = item()
+        second = item(matchId="cito:m2", date="2026-11-19", winner="away", score="1-6 2-6")
+        third = item(matchId="m3", date="2026-11-24", winner="away", score="2-6 4-6")
+        for batch in ([first], [second, third, dict(third, matchId="copy")], [first, second, third]):
+            self.assertEqual(self.run_import(batch)[0], 0)
+        rows = self.fs_rows()
+        self.assertCountEqual([r["match_id"] for r in rows], ["m1", "cito:m2", "m3"])
+        self.assertTrue(all(r["date_precision"] == "day" for r in rows))
+
     def setUp(self):
         for f in glob.glob(self.path("data", "*_fs_*.csv")) + [self.path("data", ".fs_seen")]:
             if os.path.exists(f):

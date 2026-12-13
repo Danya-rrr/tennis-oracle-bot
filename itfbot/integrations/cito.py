@@ -60,7 +60,7 @@ def _get(path, params, key):
 CITO_FIELDS = ("winner", "loser", "sets", "match_date")       # без них _to_fs відкидає матч (util.format_warning)
 
 
-def _to_fs(it):
+def _to_fs(it: dict) -> dict | None:
     """Рядок Cito -> формат імпорту Flashscore (winner/loser -> home/away). Парні, не завершені та без рахунку -> None."""
     if it.get("winner_partner_id") or it.get("loser_partner_id"):
         return None
@@ -81,7 +81,9 @@ def _to_fs(it):
             "winner": "home", "matchId": "cito:" + str(it.get("id") or ""), "score": score,
             "homePlayer": wn, "awayPlayer": ln, "tour": "ITF Women", "tournamentCategory": str(it.get("category") or ""),
             "tournament": str(it.get("tournament_name") or ""), "date": str(it.get("match_date") or "")[:10],
-            "surface": str(it.get("surface") or ""), "level": str(it.get("level") or ""), "isQualification": rd.startswith("Q") or bool(it.get("qualifying_round"))}
+            "surface": str(it.get("surface") or ""), "level": str(it.get("level") or ""),
+            "isQualification": rd in ("Q", "Q1", "Q2", "Q3", "Q4") or rd.startswith("QUAL")
+            or bool(it.get("qualifying_round"))}
 
 
 def _mark_done(day: str) -> None:
@@ -124,7 +126,8 @@ def fetch_range(d1, d2, key, max_credits, reserve=CITO_CREDIT_RESERVE, quiet=Fal
         page += 1
 
 
-def cito_pull(d1, d2, max_credits=CITO_RUN_CREDITS, key=None, quiet=False):
+def cito_pull(d1: datetime.date, d2: datetime.date, max_credits: int = CITO_RUN_CREDITS,
+              key: str | None = None, quiet: bool = False) -> tuple[int, int, bool]:
     """Завантажити d1..d2 і імпортувати в базу. Межі: не старше CITO_MAX_DAYS_BACK днів, не пізніше вчора.
     Записує сирий JSON у data/cito_raw_*.json, позначає останній повністю завантажений день. -> (додано, кредитів, повністю)."""
     key = key or cito_key()
@@ -137,6 +140,9 @@ def cito_pull(d1, d2, max_credits=CITO_RUN_CREDITS, key=None, quiet=False):
     a = d1
     try:
         while a <= d2:                               # шматки по 7 днів: тиждень ITF ≈ 600–900 матчів, менше порожніх хвостів
+            if left is not None and left <= CITO_CREDIT_RESERVE:
+                full = False
+                break
             b = min(a + datetime.timedelta(days=6), d2)
             _, u, left, ok = fetch_range(a, b, key, max_credits - used, quiet=quiet, items=items)
             used += u
