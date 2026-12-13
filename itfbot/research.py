@@ -6,7 +6,7 @@
 Методологію (оцінку й вердикти) модуль не змінює: бере готовий результат core_cmds._scan_items."""
 import argparse, csv, datetime, glob, hashlib, os, re, statistics, sys
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import core_cmds
 from . import junior as _junior
@@ -45,6 +45,10 @@ NEW_SIDES = {"": (), "winner": ("winner",), "loser": ("loser",), "both": ("winne
 FRESH_DAYS = 21                    # не тягнути вдруге платно: підтягнута за стільки днів (як apify._fill_pick)
 WHY_CANDIDATE, WHY_MEDIAN, WHY_AMB = "кандидат", "оцінка вища за медіану дня", "неоднозначне ім'я"
 WHY_SHARE = "частка геймів сильної не нижча за поріг"          # auto --prepare
+# auto --prepare: частка нижча за поріг, але когось із пари немає в базі — частка рахована за дебютанткою й нічого не
+# доводить (13.12.2026: «Emma Tran» / «Tran E.», 55 % до name-link і 71 % після). Окремий список Research.unknown
+WHY_UNKNOWN = "сила невідома"
+NO_STRENGTH = {"none", "name?"}   # пробіли, з якими силу гравчині модель не знає
 # що вищий, то серйозніший пробіл. name? (11.12.2026): імені розкладу немає в базі, але є кандидат іншого написання
 # (name_links.hints) — власник вирішує name-link до прогнозу; платно не добирається, як amb
 SEVERITY = {"amb": 6, "name?": 5, "none": 4, "few": 3, "stale": 2, "hole": 1}
@@ -98,6 +102,20 @@ class ResearchPair:
     def ambiguous(self) -> bool:
         return any("amb" in p.gaps for p in self.players)
 
+    @property
+    def is_unknown(self) -> bool:
+        return self.reason == WHY_UNKNOWN
+
+    @property
+    def blockers(self) -> set[str]:
+        """Імена бази, чиїх матчів бракує парі, якій більше нічого не заважає (core_cmds.few_matches)."""
+        return {nm for nm, _n, _need in core_cmds.few_matches(self.ev)}
+
+    @property
+    def top(self) -> bool:
+        """Вносити першими: кандидати й пари, яким бракує лише матчів."""
+        return self.candidate or bool(self.blockers)
+
 
 @dataclass
 class Research:
@@ -106,6 +124,7 @@ class Research:
     evaluated: int                               # скільки матчів оцінено
     medians: dict[int, float]                    # день (ordinal) -> медіана оцінок оцінених матчів цього дня
     notes: list[str]                             # спільні застереження про базу
+    unknown: list[ResearchPair] = field(default_factory=list)   # --prepare: пари WHY_UNKNOWN, окремо від pairs
 
 
 # ---------- прохід по розкладу ----------
@@ -337,7 +356,9 @@ def prepare_list(items: list[dict], *, ctx: dict | None = None, min_share: float
     ev["share"] ≥ min_share за будь-якого вердикту, зокрема виключені (без кефів це лише нестача даних: фаворитка
     < FAV_MIN_N матчів або давно не грала, — а її власник і дозаповнює), плюс пари з неоднозначним ім'ям, якщо в базі є
     тезки. Обидві гравчині кожної пари, спершу сильна. Порядок — за часом початку. Без кефів і записів;
-    NoCore не перехоплюється (як assess_schedule)."""
+    NoCore не перехоплюється (як assess_schedule).
+    Пари нижче порога, де когось немає в базі (WHY_UNKNOWN), — окремо, в Research.unknown: список pairs, платний добір і
+    paid_gaps_left їх не бачать."""
     if ctx is None:
         ctx = core_ctx()
     _core_index(ctx)
@@ -345,7 +366,8 @@ def prepare_list(items: list[dict], *, ctx: dict | None = None, min_share: float
     juniors = core_cmds._juniors(ctx)
     pairs = [rp for rp in (_prep_pair(ctx, p, ev, min_share, juniors) for p, ev in scored) if rp]
     pairs.sort(key=lambda rp: (rp.ev["day"], rp.ev["meta"].get("ts") or float("inf"), _hhmm(rp.ev)))
-    return Research(pairs, stats, len(scored), _medians(scored), _db_notes(ctx))
+    return Research([rp for rp in pairs if not rp.is_unknown], stats, len(scored), _medians(scored), _db_notes(ctx),
+                    [rp for rp in pairs if rp.is_unknown])
 
 
 def _prep_pair(ctx: dict, p: "core_cmds.Pair", ev: dict, min_share: float, juniors: dict) -> ResearchPair | None:
@@ -356,6 +378,8 @@ def _prep_pair(ctx: dict, p: "core_cmds.Pair", ev: dict, min_share: float, junio
         reason = WHY_AMB
     elif ev["share"] >= min_share:
         reason = WHY_SHARE
+    elif any(NO_STRENGTH & set(s.gaps) for s in sides):
+        reason = WHY_UNKNOWN
     else:
         return None
     for s in sides:
@@ -369,15 +393,24 @@ def by_priority(res: Research) -> Research:
     """Той самий список у порядку assess_schedule (кандидати, далі за спаданням оцінки): для fill_list, щоб платний
     бюджет ішов на найкращі пари, а не на найраніші."""
     pairs = sorted(res.pairs, key=lambda rp: (0 if rp.candidate else 1, -rp.ev["score"]))
-    return Research(pairs, res.stats, res.evaluated, res.medians, res.notes)
+    return replace(res, pairs=pairs)
+
+
+def _lead(rp: ResearchPair, p: Player) -> bool:
+    """Чий пробіл у парі закривати першим: чиїх матчів бракує, щоб пара пройшла; у парі з невідомою силою — кого немає в
+    базі; в інших — слабка."""
+    if rp.blockers:
+        return p.base in rp.blockers
+    return bool(NO_STRENGTH & set(p.gaps)) if rp.is_unknown else p.weak
 
 
 def entry_order(res: Research) -> list[tuple[ResearchPair, Player]]:
     """Кого вносити першою (сторінки ITF, research_add.csv): гравчині з будь-яким пробілом, кожна раз — з найважливішою
-    своєю парою. Спершу слабка в парах-кандидатах, далі сильна кандидатів, далі слабка й сильна решти пар; за рівності —
+    своєю парою. Пари — трьома групами: кандидати й пари, яким бракує лише матчів (ResearchPair.top); сила невідома
+    (Research.unknown); решта. У групі спершу головні гравчині пар (_lead), далі їхні суперниці; за рівності —
     серйозніший пробіл, далі порядок пар у списку."""
-    ranked = sorted(((not (rp.candidate and p.weak), not rp.candidate, not p.weak, -p.severity, i), rp, p)
-                    for i, rp in enumerate(res.pairs) for p in rp.players if p.gaps)
+    ranked = sorted(((0 if rp.top else 1 if rp.is_unknown else 2, not _lead(rp, p), -p.severity, i, not p.weak), rp, p)
+                    for i, rp in enumerate(res.pairs + res.unknown) for p in rp.players if p.gaps)
     out, seen = [], set()
     for _key, rp, p in ranked:
         if p.name not in seen:
@@ -393,14 +426,18 @@ def _ranks(res: Research) -> dict[str, int]:
 
 def prepare_rows(res: Research) -> list[list]:
     """Рядки research.csv для --prepare: кожна гравчиня кожної пари (перша її пара за часом), з role, юніорськими і
-    місцем у списку «кого вносити першою» (priority; порожньо — пробілів немає)."""
+    місцем у списку «кого вносити першою» (priority; порожньо — пробілів немає). Пари з невідомою силою — окремо, після
+    решти; обидві їхні гравчині мають у gaps позначку «[сила невідома]» (формат колонок той самий)."""
     rows, seen, ranks = [], set(), _ranks(res)
-    for rp in res.pairs:
+    for rp in res.pairs + res.unknown:
         for p in rp.players:
             if p.name in seen:
                 continue
             seen.add(p.name)
-            rows.append(_sheet_row(rp, p) + [p.role, "1" if p.junior_hint else "", p.junior_n, ranks.get(p.name, "")])
+            row = _sheet_row(rp, p)
+            if rp.is_unknown:
+                row[SHEET_COLS.index("gaps")] = f"[{WHY_UNKNOWN}] {p.why}".strip()
+            rows.append(row + [p.role, "1" if p.junior_hint else "", p.junior_n, ranks.get(p.name, "")])
     return rows
 
 
@@ -444,7 +481,36 @@ def prepare_report(res: Research, min_share: float = CORE_MIN_SHARE) -> list[str
     n_pl = len({p.name for rp in res.pairs for p in rp.players})
     n_hint = len({p.name for rp in res.pairs for p in rp.players if p.junior_hint})
     out.append(f"Гравчинь у списку: {n_pl}, з них «можливо, недавно з юніорів» (🎓?): {n_hint}")
-    return out + entry_lines(res)
+    return out + _unknown_lines(res) + entry_lines(res)
+
+
+def _unknown_lines(res: Research) -> list[str]:
+    """Консоль: блок пар із невідомою силою. Гравчиню, яка вже є вище, вдруге не описуємо."""
+    if not res.unknown:
+        return []
+    out = [f"СИЛА НЕВІДОМА: {len(res.unknown)} (частка геймів нижча за поріг, але когось із пари немає в базі — частка "
+           "рахована за дебютанткою; перевір ім'я в базі або внеси матчі)"]
+    seen = {p.name for rp in res.pairs for p in rp.players}
+    for i, rp in enumerate(res.unknown, 1):
+        out.append(f"{i:>2}. {_match_line(rp)}")
+        for p in rp.players:
+            role = "слабка" if p.weak else "сильна"
+            out.append("       " + (f"{role} {p.name}: див. вище" if p.name in seen else _player_line(p)))
+            seen.add(p.name)
+    return out
+
+
+def _entry_tag(rp: ResearchPair, p: Player) -> tuple[str, str]:
+    """Чому гравчиня в цьому місці entry_order: (консоль, Telegram); решта пар — порожньо."""
+    if rp.candidate:
+        return "кандидат", "кандидат"
+    if rp.top:
+        return ("бракує матчів", "не хватает матчей") if _lead(rp, p) else \
+            ("пара чекає матчів суперниці", "пара ждёт матчей соперницы")
+    if rp.is_unknown:
+        return (WHY_UNKNOWN, "сила неизвестна") if _lead(rp, p) else \
+            ("сила суперниці невідома", "сила соперницы неизвестна")
+    return "", ""
 
 
 def entry_lines(res: Research) -> list[str]:
@@ -454,7 +520,8 @@ def entry_lines(res: Research) -> list[str]:
         return ["Внести сторінки ITF: нікого — пробілів у гравчинь списку немає."]
     out = ["Внести сторінки ITF (спершу важливіші):"]
     for i, (rp, p) in enumerate(order, 1):
-        cand = " (кандидат)" if rp.candidate else ""
+        tag = _entry_tag(rp, p)[0]
+        cand = f" ({tag})" if tag else ""
         out.append(f"{i:>2}. {'слабка' if p.weak else 'сильна'} {p.name}{cand}: {p.why}")
     return out
 
@@ -477,17 +544,19 @@ def _alts_ru(p: Player) -> str:
 
 
 def _tg_entries(res: Research) -> list[str]:
-    """Telegram: блок «кого вносить первым»; пусто — без блока. Игроки не из пар-кандидатов, у которых только провал
-    базы (hole), — одной строкой в конце, по тому же порядку: их обычно большинство, а причина у всех одна."""
+    """Telegram: блок «кого вносить первым»; пусто — без блока. Игроки не из первоочередных пар (ResearchPair.top), у
+    которых только провал базы (hole), — одной строкой в конце, по тому же порядку: их обычно большинство, а причина у
+    всех одна."""
     order = entry_order(res)
     if not order:
         return []
     out, rest = ["", "Внести страницы ITF (сначала важнее):"], []
     for rp, p in order:
-        if p.gaps == ("hole",) and not rp.candidate:
+        if p.gaps == ("hole",) and not rp.top:
             rest.append(p.name)
             continue
-        who = (ROLE_WEAK if p.weak else ROLE_STRONG) + (", кандидат" if rp.candidate else "")
+        tag = _entry_tag(rp, p)[1]
+        who = p.role + (f", {tag}" if tag else "")
         out.append(f"{len(out) - 1}. {p.name} — {who}: {_why_ru(p, rp.ev.get('day') or 0)}")
     if rest:
         out.append("Ещё нет их матчей за месяцы, когда база неполная: " + ", ".join(rest))
@@ -522,20 +591,42 @@ def _tg_player(p: Player, today: int) -> str:
     return txt
 
 
+def _tg_head(rp: ResearchPair, today: int) -> str:
+    ev = rp.ev
+    when = _hhmm(ev) if ev["day"] == today and _hhmm(ev) else _when_ru(ev["meta"].get("when", ""))
+    return f"{when} {str(ev['meta'].get('t') or '')[:30]}{' · квал' if ev['qual'] else ''}"
+
+
+def _tg_unknown(res: Research, today: int) -> list[str]:
+    """Telegram: блок пар с неизвестной силой (Research.unknown); пусто — без блока. Для name? — готовая команда
+    name-link; игрок, который уже есть выше, второй раз не описывается."""
+    if not res.unknown:
+        return []
+    out = ["", f"❔ Сила неизвестна: {len(res.unknown)} — кого-то из пары нет в базе, поэтому доля геймов ниже порога "
+               "ничего не доказывает. Проверь имя в базе или внеси матчи:"]
+    seen = {p.name for rp in res.pairs for p in rp.players}
+    for rp in res.unknown:
+        out.append(_tg_head(rp, today))
+        for p in rp.players:
+            txt = f"{p.name} — см. выше" if p.name in seen else \
+                f"{p.name} — {_alts_ru(p)}" if "name?" in p.gaps else _tg_player(p, today)
+            out.append("  " + txt)
+            seen.add(p.name)
+    return out
+
+
 def prepare_text(res: Research, today: int) -> str:
     """Сообщение Telegram для auto --prepare (одно; tg_send сам режет на части). today — ordinal дня запуска:
     у матчей этого дня — только время, у остальных — день недели и дата."""
-    days = sorted({rp.ev["day"] for rp in res.pairs}) or [today]
+    days = sorted({rp.ev["day"] for rp in res.pairs or res.unknown}) or [today]
     label = " и ".join(f"{DAY_RU[datetime.date.fromordinal(d).weekday()]} {_ddmm(d, today)}" for d in days)
     out = [f"🗒 ITF · пары на {label}: {len(res.pairs)}"]
     if not res.pairs:
         out.append("Пар «сильная — слабая» в расписании нет.")
     for rp in res.pairs:
-        ev = rp.ev
-        when = _hhmm(ev) if ev["day"] == today and _hhmm(ev) else _when_ru(ev["meta"].get("when", ""))
-        out.append(f"{when} {str(ev['meta'].get('t') or '')[:30]}{' · квал' if ev['qual'] else ''}")
+        out.append(_tg_head(rp, today))
         out += ["  " + _tg_player(p, today) for p in rp.players]
-    out += _tg_entries(res)
+    out += _tg_unknown(res, today) + _tg_entries(res)
     out += ["", f"Скопируй страницы игроков с сайта ITF в файлы (по файлу на игрока, в одну папку) и запусти: "
                 f"{_me()} research-itf папка (проверка: --dry).",
             f"Впиши матчи в {os.path.basename(ADD_TEMPLATE)} (WTA — с колонкой level), юниорские — в "

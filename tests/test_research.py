@@ -1120,10 +1120,192 @@ class EntryOrder(unittest.TestCase):
         self.assertEqual(lines[-1], "Ещё нет их матчей за месяцы, когда база неполная: Hole B., Hole A.")
         self.assertEqual(research.paid_gaps_left(res), 3)     # Strong N., Weak F., Cand S.; hole не рахується
 
+    def short_of_matches(self, res, **kw):
+        """Пара, яку виключено лише через нестачу матчів сильної."""
+        day, P = res.pairs[0].ev["day"], research.Player
+        ev = dict({"verdict": "ВИКЛЮЧЕНО", "day": day, "score": 66, "share": 0.7, "min_share": 0.64, "min_score": 60,
+                   "excl": [("fav_unknown", (2, 10))], "meta": {"when": "", "t": "W50 X"}, "fav": "Few S.",
+                   "dog": "Few W.", "F": {"n": 2}, "D": {"n": 5}, "qual": False}, **kw)
+        return research.ResearchPair(ev, research.WHY_SHARE, (
+            P("Few S.", "Few S.", False, 2, day - 3, ("few",), "мало"),
+            P("Few W.", "Few W.", True, 5, day - 3, ("few",), "мало")))
+
+    def test_pair_short_only_of_matches_goes_with_candidates(self):
+        res = self.pairs()
+        res.pairs.append(self.short_of_matches(res))
+        order = ["Few S.", "Cand W.", "Few W.", "Cand S.", "Weak F.", "Strong N."]
+        self.assertEqual([p.name for _rp, p in research.entry_order(res)], order)
+        usual = ["Cand W.", "Cand S.", "Weak F.", "Few W.", "Strong N.", "Few S."]
+        for kw in ({"score": 59.9}, {"share": 0.639}, {"excl": [("fav_unknown", (2, 10)), ("dog_dead", (400,))]},
+                   {"excl": [("fav_dead", (400,))]}):
+            res.pairs[-1] = self.short_of_matches(res, **kw)
+            self.assertEqual([p.name for _rp, p in research.entry_order(res)], usual, kw)
+
+    def test_blocker_is_found_by_adult_matches(self):
+        """Оцінка з юніорськими: без них фаворитка інша — пару блокує нестача її дорослих матчів."""
+        rp = self.short_of_matches(self.pairs(), F={"n": 30}, D={"n": 12},
+                                   alt={"fav": "Few W.", "dog": "Few S.", "F": {"n": 4}, "D": {"n": 15}})
+        self.assertEqual(core_cmds.few_matches(rp.ev), [("Few W.", 4, 10)])
+        self.assertEqual([p.name for _rp, p in research.entry_order(research.Research([rp], {}, 1, {}, []))],
+                         ["Few W.", "Few S."])
+
+    def test_unknown_strength_after_candidates_before_hopeless(self):
+        res, P = self.pairs(), research.Player
+        day = res.pairs[0].ev["day"]
+        ev = {"verdict": "НЕ ПРОЙШОВ", "day": day, "score": 30, "meta": {"when": "", "t": "W15 Z"}, "fav": "",
+              "dog": "", "qual": False}
+        res.unknown = [research.ResearchPair(ev, research.WHY_UNKNOWN, (
+            P("Dunno S.", "Dunno S.", False, 0, 0, ("name?",), "схоже", alts=(("Dunno Sue", "A", 43),)),
+            P("Dunno W.", "Dunno W.", True, 0, 0, ("name?",), "схоже", alts=(("Dunno Will", "A", 3),)))),
+            research.ResearchPair(ev, research.WHY_UNKNOWN, (
+                P("Known S.", "Known S.", False, 6, day - 3, ("few",), "мало"),
+                P("Weak F.", "Weak F.", True, 4, day - 3, ("few",), "мало")))]
+        self.assertEqual([p.name for _rp, p in research.entry_order(res)],
+                         ["Cand W.", "Cand S.", "Dunno W.", "Dunno S.", "Weak F.", "Known S.", "Strong N."])
+        block = "\n".join(research._tg_unknown(res, day))
+        self.assertIn('name-link "Dunno S." "Dunno Sue" (другая — с --other)', block)
+
     def test_hole_alone_is_not_paid_for(self):
         res = self.pairs()
         # у парі спершу серйозніший пробіл (none > few); Cand W. лише з hole — платно не добирається
         self.assertEqual(research.fill_list(res, 100.0)[0], ["Strong N.", "Weak F.", "Cand S."])
+
+
+class UnknownStrength(ModelCase):
+    """13.12.2026, W50 Tauranga: у сітці «Emma Tran», у базі лише «Tran E.» (2 матчі) — пара випала зі списку --prepare,
+    а після name-link її мовчки виключив прогноз. База: синтетична + ці дві гравчині."""
+    EMMA, ASH, TODAY = "Emma Tran", "Ashleigh Harvey", TODAY
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from itfbot.model import build
+        rows = [(ago(6), "Tran E.", FAV_B, "6-1 6-1"), (ago(5), "Tran E.", "PlayerFa5 Surname5", "6-0 6-1")]
+        rows += [(ago(30 - 2 * i), ("PlayerGa6 Surname6", "PlayerFa5 Surname5")[i % 2], cls.ASH, s)
+                 for i, s in enumerate(("7-5 6-4", "6-4 6-4", "6-4 7-5", "6-4 6-4", "6-4 6-4"))]
+        with open(os.path.join(cls.tmp, "data", "wta_matches_fs_tran.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["tourney_date", "tourney_name", "tourney_level", "surface", "winner_name", "loser_name",
+                        "score"])
+            w.writerows([d.replace("-", ""), "W15 Old", "15", "Hard", a, b, s] for d, a, b, s in rows)
+        with contextlib.redirect_stdout(io.StringIO()):
+            build(64.0, 0.75)
+
+    def setUp(self):
+        for f in ("name_links.csv", "schedule.json", "predictions.csv", "core_log.csv", "core_runs.csv"):
+            if os.path.exists(self.path(f)):
+                os.remove(self.path(f))
+
+    def pair(self, **kw):
+        return item(self.ASH, self.EMMA, **dict({"tournament": "W50 Tauranga", "isQualification": True}, **kw))
+
+    def weak_pair(self):
+        """Пара нижче порога без невідомих: у списку --prepare її немає й бути не повинно."""
+        return item("PlayerFa5 Surname5", "PlayerGa6 Surname6")
+
+    def forecast(self, items, *extra):
+        with open(self.path("schedule.json"), "w", encoding="utf-8") as f:
+            json.dump(items, f)
+        code, out, err = run_cli("core", *extra)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def test_unknown_pair_is_listed_and_after_name_link_leads_and_reaches_the_forecast(self):
+        items = [item(FAV_A, FAV_B), self.pair()]
+        day = datetime.date.fromisoformat(future_iso()[:10]).toordinal()
+        res = research.prepare_list(items)
+        text, con = research.prepare_text(res, day), "\n".join(research.prepare_report(res))
+        self.assertIn("Сила неизвестна", text)
+        self.assertIn(f"{self.EMMA} — нет в базе", text.split("Сила неизвестна")[1])
+        self.assertIn("СИЛА НЕВІДОМА: 1", con)
+        self.assertNotIn(self.EMMA, con.split("СИЛА НЕВІДОМА")[0])           # не змішана з парами, що пройшли поріг
+        rows = {r[0]: r for r in research.prepare_rows(res)}
+        self.assertTrue(rows[self.EMMA][7].startswith("[сила невідома] немає в базі"), rows[self.EMMA])
+
+        L.append_link(self.EMMA, "Tran E.", L.SAME)
+        res = research.prepare_list(items)
+        self.assertEqual(res.unknown, [])
+        self.assertEqual(research.entry_order(res)[0][1].name, self.EMMA)     # сильна: саме її матчів бракує
+        self.assertIn(f" 1. сильна {self.EMMA} (бракує матчів): матчів у базі 2 (< 10)", research.entry_lines(res))
+        self.assertIn(f"1. {self.EMMA} — сильная, не хватает матчей: 2 м. в базе (< 10)", research._tg_entries(res))
+        self.assertIn(f"2. {self.ASH} — слабая, пара ждёт матчей соперницы: 5 м. в базе (< 10)",
+                      research._tg_entries(res))
+
+        out = self.forecast([self.pair()])
+        self.assertIn("=== ПРОГНОЗИ: 0 матчів", out)                          # відібраних немає, а блок є
+        self.assertIn("=== ПІДХОДЯТЬ, АЛЕ БРАКУЄ МАТЧІВ: 1", out)
+        self.assertIn(f"внести: {self.EMMA} (у базі «Tran E.») — матчів 2, потрібно 10", out)
+
+    def test_started_match_and_pairs_with_other_reasons_are_not_in_the_forecast_block(self):
+        started = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat()
+        self.assertNotIn("БРАКУЄ МАТЧІВ", self.forecast([self.pair()]))       # без name-link частка нижча за поріг
+        L.append_link(self.EMMA, "Tran E.", L.SAME)
+        self.assertIn("БРАКУЄ МАТЧІВ: 1", self.forecast([self.pair()]))
+        self.assertNotIn("БРАКУЄ МАТЧІВ", self.forecast([self.pair(startTime=started)]))
+        self.assertNotIn("БРАКУЄ МАТЧІВ", self.forecast([self.pair()], "--min-score", "99"))
+        self.assertNotIn("БРАКУЄ МАТЧІВ", self.forecast([self.pair()], "--min-share", "0.95"))
+        self.assertNotIn("БРАКУЄ МАТЧІВ", self.forecast([item(FAV_A, FAV_B)]))
+
+    def test_telegram_summary_without_predictions(self):
+        """Прогнозів немає: зведення одне, з блоком; без таких пар — як раніше."""
+        L.append_link(self.EMMA, "Tran E.", L.SAME)
+        sent = []
+        with mock.patch.object(core_cmds, "tg_send_many",
+                               lambda msgs, report=None: (sent.append(msgs), (True, "ok"))[1]):
+            self.forecast([self.pair()], "--telegram")
+            self.forecast([self.weak_pair()], "--telegram")
+        (text,), (usual,) = sent
+        when = core_cmds._item_when(self.pair())[0].replace("Нд", "Вс")
+        self.assertIn("⏳ Подходят, но не хватает матчей — внести (это не прогноз):\n"
+                      f"• {self.EMMA} (в базе «Tran E.») — 2 м., нужно 10 · {self.EMMA} — {self.ASH} · {when}\n", text)
+        self.assertTrue(text.endswith("\nПрогнозов по этому расписанию нет."), text)
+        self.assertNotIn("не хватает матчей", usual)
+        self.assertTrue(usual.endswith("Подходящих пар «сильная против слабой» нет — по этому расписанию прогнозов "
+                                       "нет."), usual)
+
+    def test_time_of_the_match_decides(self):
+        ev = {"excl": [("fav_unknown", (2, 10))], "share": 0.7, "score": 66, "min_share": 0.64, "min_score": 60,
+              "fav": "Tran E.", "dog": "Ashleigh Harvey", "F": {"n": 2}, "D": {"n": 5}, "day": TODAY.toordinal()}
+        now = 1_000_000.0
+        evs = [dict(ev, meta={"ts": ts}) for ts in (now + 60, now, now - 60, None, now + 5)]
+        self.assertEqual([e["meta"]["ts"] for e in core_cmds._waiting(evs, now, TODAY.toordinal())],
+                         [now + 5, now + 60, None])                            # час невідомий — не ховаємо
+        past = dict(ev, meta={"ts": None}, day=TODAY.toordinal() - 1)
+        self.assertEqual(core_cmds._waiting([past], now, TODAY.toordinal()), [])
+
+    def test_usual_blocks_do_not_change(self):
+        """Пара з невідомою силою нічого не змінює в парах, що пройшли поріг, і в платному доборі."""
+        usual = [item(FAV_A, FAV_B), self.weak_pair()]
+        plain, both = research.prepare_list(usual), research.prepare_list(usual + [self.pair()])
+        self.assertEqual((len(plain.pairs), plain.unknown, len(both.unknown)), (1, [], 1))
+        day = plain.pairs[0].ev["day"]
+        self.assertNotIn("неизвестна", research.prepare_text(plain, day))
+        self.assertNotIn("невідома", "\n".join(research.prepare_report(plain)).lower())
+        self.assertEqual([[p.name for p in rp.players] for rp in both.pairs],
+                         [[p.name for p in rp.players] for rp in plain.pairs])
+        head = research.prepare_text(plain, day).split("\n\n")[0]
+        self.assertTrue(research.prepare_text(both, day).startswith(head + "\n\n"))
+        n = len(research.prepare_rows(plain))
+        self.assertEqual([r[:-1] for r in research.prepare_rows(both)][:n],
+                         [r[:-1] for r in research.prepare_rows(plain)])
+        self.assertEqual(research.fill_list(research.by_priority(both), 100.0),
+                         research.fill_list(research.by_priority(plain), 100.0))
+        self.assertEqual(research.paid_gaps_left(both), research.paid_gaps_left(plain))
+
+    def test_player_is_described_once_across_blocks(self):
+        """Гравчиня, яка є і в парі, що пройшла поріг, і в парі з невідомою силою: докладно — лише в першому блоці."""
+        res = research.prepare_list([item("Newgirl Z.", FAV_A), item("Newgirl Z.", self.ASH), self.pair()])
+        self.assertEqual((len(res.pairs), len(res.unknown)), (1, 2))
+        names = [r[0] for r in research.prepare_rows(res)]
+        self.assertEqual(sorted(names), sorted(["Newgirl Z.", FAV_A, self.ASH, self.EMMA]))
+        order = [p.name for _rp, p in research.entry_order(res)]
+        self.assertEqual(len(order), len(set(order)))
+        text = research.prepare_text(res, res.pairs[0].ev["day"]).split("Внести страницы ITF")[0]
+        con = "\n".join(research.prepare_report(res)).split("Внести сторінки ITF")[0]
+        for name in ("Newgirl Z.", self.ASH):
+            self.assertEqual(len([x for x in text.split("\n") if x.startswith(f"  {name} — ") and "см. выше" not in x]),
+                             1, text)
+            self.assertEqual(len([x for x in con.split("\n") if f" {name}: " in x and "див. вище" not in x]), 1, con)
 
 
 class Scenario(ResearchBase):

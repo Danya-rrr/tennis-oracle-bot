@@ -3,7 +3,7 @@ import argparse, csv, datetime, os, re, sys, time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from .config import CORE_LINES, CORE_LOG, CORE_MIN_SCORE, CORE_RUNS, HERE, PRIO_DAYS, STALE_START_S
+from .config import CORE_LINES, CORE_LOG, CORE_MIN_SCORE, CORE_RUNS, FAV_MIN_N, HERE, PRIO_DAYS, STALE_START_S
 from .core.match import (
     _conf_txt, _core_ctx_or_exit, _core_index, _db_warn, _is_sel, core_ctx, core_match,
     core_print, core_resolve_any, core_resolve_fs, item_stage, translit_hint,
@@ -219,6 +219,8 @@ def core_scan_cmd(a: argparse.Namespace) -> None:
         _op_watch_save(scan.watch)
     _db_warn(ctx, today, scan=True)
     top, weak, excluded = _split_verdicts(scan.evs)
+    waiting = _waiting(scan.evs, time.time(), today)
+    _print_waiting(waiting)
     _print_predictions(top, a.tax)
     _print_doubles(top, a.tax)
     _print_day_cap(top, getattr(a, "bankroll", None))
@@ -230,7 +232,7 @@ def core_scan_cmd(a: argparse.Namespace) -> None:
     if getattr(a, "telegram", False):
         selected = []
         msgs = _tg_messages(scan.stats, top, len(weak), len(excluded), ctx, a.tax, today, names=named,
-                            selected=selected)
+                            selected=selected, waiting=[(e, few_matches(e)) for e in waiting])
         if warns:                                     # в первое сообщение, а не отдельным: чат не засоряется
             msgs[0] += ("\n⚠ Журналы не записаны: " + "; ".join(warns) + ". Закрой файл и повтори запуск до начала матчей, "
                         "чтобы прогноз попал в журнал.")
@@ -449,6 +451,7 @@ def _scan_items(ctx: dict, items: list[dict], odds_rows: list[dict], op: dict | 
         meta = {"when": p.when, "t": str(it.get("tournament", "")), "src": prices.src, "ts": ts}
         meta["model_id"] = ctx.get("model_id")
         ev = _evaluate(ctx, p, prices, a, meta)
+        ev["sched"] = {p.n1: p.h, p.n2: p.w}                         # ім'я бази -> як у розкладі (у журнали не йде)
         scan.unknown += [nm for nm, st in ((p.h, p.s1), (p.w, p.s2)) if st == "none"]
         if prices.api and _is_sel(ev["verdict"]):
             scan.watch.append(_op_watch_item(prices.api, it, p.h, p.w, p.n1, p.n2, p.s1, p.s2, p.qual,
@@ -488,6 +491,45 @@ def _print_name_hints(named: dict[str, list[tuple[str, str, int]]]) -> None:
         print("  " + _links.hint_text(nm, found))
     print(f"  Перевір і запиши рішення ({_me()} name-link …). Прогноз цих матчів нижче — з дебютанткою; "
           "наступного разу вирішуй після auto --prepare, до forecast.")
+
+
+def few_matches(ev: dict) -> list[tuple[str, int, int]]:
+    """Пара підходить, бракує лише матчів: єдина причина виключення — fav_unknown, а частка геймів і оцінка не нижчі за
+    пороги (без виключення це був би «КАНДИДАТ», core_match). -> [(гравчиня в базі, дорослих матчів є, потрібно)]: чиї
+    матчі треба внести; [] — пара не така. Вердикту не змінює: лише що внести (entry_order, блок прогнозу).
+    Зазвичай це сильна. З юніорськими матчами (ev["alt"] — оцінка без них) захист дивиться на дорослі, і без юніорських
+    фаворитка може бути іншою: тоді бракувати може її матчів."""
+    if [c for c, _a in ev.get("excl") or ()] != ["fav_unknown"]:
+        return []
+    if ev["share"] < ev["min_share"] or ev["score"] < ev["min_score"]:
+        return []
+    adult = ev.get("alt") or ev
+    have = {adult["fav"]: adult["F"]["n"], adult["dog"]: adult["D"]["n"]}
+    return [(nm, have[nm], FAV_MIN_N) for nm in dict.fromkeys((ev["fav"], adult["fav"])) if have[nm] < FAV_MIN_N]
+
+
+def _waiting(evs: list[dict], now: float, today: int) -> list[dict]:
+    """Пари, яким бракує лише матчів (few_matches), ще не розпочаті, за часом початку. Час старту невідомий — пара
+    лишається, якщо її день не минув: не ховаємо мовчки (як --from)."""
+    def ahead(e: dict) -> bool:
+        ts = e["meta"].get("ts")
+        return e["day"] >= today if ts is None else ts > now
+    return sorted((e for e in evs if few_matches(e) and ahead(e)),
+                  key=lambda e: (e["day"], e["meta"].get("ts") or float("inf")))
+
+
+def _print_waiting(waiting: list[dict]) -> None:
+    """Блок до таблиці прогнозів, бо це те, що ще можна зробити до старту. Немає таких пар — нічого."""
+    if not waiting:
+        return
+    print(f"\n=== ПІДХОДЯТЬ, АЛЕ БРАКУЄ МАТЧІВ: {len(waiting)} (виключено лише через це; це не прогноз) ===")
+    for e in waiting:
+        sched = e.get("sched") or {}
+        who = "; ".join(f"{sched.get(nm, nm)}{f' (у базі «{nm}»)' if n and sched.get(nm, nm) != nm else ''} — "
+                        f"матчів {n}, потрібно {need}" for nm, n, need in few_matches(e))
+        late = "" if e["meta"].get("ts") is not None else " (час невідомий)"
+        print(f"  {e['meta']['when']}{late} | {e['fav']} — {e['dog']} | внести: {who}")
+    print(f"  Внеси їхні матчі (сторінка ITF: {_me()} research-itf файл.txt) і повтори forecast.")
 
 
 def _split_verdicts(evs: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
