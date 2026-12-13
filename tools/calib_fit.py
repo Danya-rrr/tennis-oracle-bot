@@ -2,7 +2,7 @@
 """Перепідбір поправки P(менше L) (таблиця KNOTS в itfbot/calibration.py) і перевірка чинної таблиці.
 
 Вхід — один або кілька файлів:
-  predictions.csv            журнал бота: сирі m13.5…m18.5 і total_games (рядки з результатом);
+  predictions.csv            журнал бота: сирі m13.5…m18.5 і total_games (результат і прогноз до старту);
   dump.csv                   tools/odds_backtest.py --dump: колонки p, under, date.
 Що робить:
   1) чинна таблиця на цих даних: середній прогноз проти факту за кошиками, Brier сирої моделі й з поправкою. Для днів не
@@ -14,15 +14,18 @@
   python3 tools/calib_fit.py predictions.csv [dump.csv ...] [--prior 20]
 """
 import argparse, csv, os, re, sys
+from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from itfbot import calibration as cal  # noqa: E402
+from itfbot.core.match import _is_sel  # noqa: E402
+from itfbot.journals import predictions  # noqa: E402
 
 LINES = (13.5, 14.5, 15.5, 16.5, 17.5, 18.5)
 
 
-def load(path):
+def load(path: str, counts: Counter | None = None) -> list[tuple[str, float, int]]:
     """-> [(дата, сира p, факт 0/1)]."""
     out = []
     with open(path, newline="", encoding="utf-8-sig") as f:
@@ -35,10 +38,14 @@ def load(path):
                 tg = (r.get("total_games") or "").strip()
                 if not tg.isdigit():
                     continue
-                for L in LINES:
-                    v = (r.get(f"m{L:g}") or "").strip()
-                    if v:
-                        out.append((r["match_day"], float(v), int(int(tg) < L)))
+                group = predictions.timing(r)
+                values = [(L, (r.get(f"m{L:g}") or "").strip()) for L in LINES]
+                if counts is not None:
+                    counts[group, "matches"] += 1
+                    counts[group, "candidates"] += int(_is_sel(r.get("verdict") or ""))
+                    counts[group, "lines"] += sum(bool(v) for _, v in values)
+                if group == "early":
+                    out.extend((r["match_day"], float(v), int(int(tg) < L)) for L, v in values if v)
             else:
                 sys.exit(f"{path}: невідомий формат (потрібні p/under або m16.5/total_games)")
     return out
@@ -94,7 +101,7 @@ def sample_note(data):
     return f"IN-SAMPLE для {k} з {len(data)} пар" if k else "за датами поза підбором таблиці"
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+")
     ap.add_argument("--prior", type=float, default=20.0)
@@ -103,7 +110,13 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
         pass
-    data = [x for fn in a.files for x in load(fn)]
+    counts = Counter()
+    data = [x for fn in a.files for x in load(fn, counts)]
+    if counts:
+        labels = (("early", "до старту"), ("late", "пізні, виключено"), ("unknown", "час невідомий, виключено"))
+        for key, label in labels:
+            print(f"Журнал ({label}): матчів {counts[key, 'matches']}, кандидатів {counts[key, 'candidates']}, "
+                  f"пар «матч × лінія» {counts[key, 'lines']}")
     if len(data) < 200:
         sys.exit(f"Замало даних: {len(data)} пар «матч × лінія» з результатом (потрібно хоча б 200, краще 1 000+).")
     print(f"Пар «матч × лінія» з результатом: {len(data)}; днів: {len({d for d, _p, _y in data})}")
