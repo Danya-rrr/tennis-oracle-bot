@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterable
 
 from .. import name_links as _nl
 from ..core.state import _date_shift, _dord
+from ..data import _fs_twins, _set_copies
 from ..model import merged_names
 
 WINDOW_DAYS = 3
@@ -76,7 +77,7 @@ def assign_by_names(need: list[dict], res: dict[frozenset, list[dict]], include_
         return [m for k in (frozenset((r["p1"], r["p2"])), key(r)) for m in res.get(k, ())]
 
     out = {}
-    for i, m in assign(need, cands, include_today=include_today, settled=settled, key=key).items():
+    for i, m in assign(need, cands, include_today=include_today, settled=settled, key=key, normalize=to_base).items():
         p1, p2 = need[i]["p1"], need[i]["p2"]
         if {m["w"], m["l"]} != {p1, p2}:
             own = {to_base(p1): p1, to_base(p2): p2}
@@ -90,14 +91,36 @@ def assign_by_names(need: list[dict], res: dict[frozenset, list[dict]], include_
 
 def result_id(m: dict) -> str:
     """Стійкий ключ результату, спільний для копій і написань одного матчу, без адреси об'єкта та джерела."""
+    mid = str(m.get("match_id") or "").removeprefix("cito:itf_")
+    if mid:
+        return hashlib.sha256(("id:" + mid).encode()).hexdigest()
     names = m.get("_raw", (m["w"], m["l"]))
     fields = [m["date"], *names, m.get("sets") or [], m.get("total"), bool(m.get("ret"))]
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
+def _result_copies(pairs: list[tuple], normalize: Callable[[str], str]) -> dict[str, str]:
+    """Копії в межах кандидатів звірки. Для призначення перевага точному дню імпорту."""
+    indexed = {rid: dict(m, w=normalize(m["w"]), l=normalize(m["l"])) for *_, rid, m in pairs
+               if m.get("src") and "fs" in m}
+    ids, ms = list(indexed), list(indexed.values())
+    twins = _fs_twins(ms)
+    aliases = {ids[i]: ids[j] for i, j in twins.items()}
+    archive = [i for i, m in enumerate(ms) if not m["fs"] and m.get("sets")]
+    hits = [(abs(_dord(m["date"]) - _dord(ms[j]["date"])), i, j)
+            for j in archive for i, m in enumerate(ms)
+            if i not in twins and m["fs"] and m.get("sets") == ms[j]["sets"] and _set_copies([m, ms[j]])]
+    taken = set()
+    for _, i, j in sorted(hits):
+        if i not in taken and ids[j] not in aliases:
+            aliases[ids[j]] = ids[i]
+            taken.add(i)
+    return aliases
+
+
 def assign(rows: list[dict], cands: Callable[[dict], list[dict]], today: str | None = None,
            include_today: bool = True, window: int = WINDOW_DAYS, settled: Iterable[dict] = (),
-           key: Callable[[dict], frozenset] | None = None) -> dict[int, dict]:
+           key: Callable[[dict], frozenset] | None = None, normalize: Callable[[str], str] = str) -> dict[int, dict]:
     """rows: рядки з match_day (РРРР-ММ-ДД), p1, p2. cands(рядок) -> матчі бази, що підходять парі (імена вже звірені).
     settled: рядки журналу, що вже мають результат. Вони займають свій матч так само, як у запуску, що його записав, але в
     результат не потрапляють: інакше наступний запуск віддав би той самий матч сусідньому дню перенесеного матчу
@@ -137,13 +160,18 @@ def assign(rows: list[dict], cands: Callable[[dict], list[dict]], today: str | N
             if dist <= window:
                 approx = m["w"] not in (r["p1"], r["p2"])
                 pairs.append((fresh, dist, approx, gi, m["w"], m["l"], m["date"], rid, m))
-    pairs.sort(key=lambda x: x[:-1])
+    aliases = _result_copies(pairs, normalize)
+    pairs.sort(key=lambda x: (x[0], x[-2] in aliases, *x[1:-1]))
     members = list(groups.values())
     out: dict[int, dict] = {}
-    used_g, used_m = set(), set()
+    used_g, used_m, used_scores = set(), set(), set()
     for _fresh, _dist, _inexact, gi, _w, _l, _date, rid, m in pairs:
-        if gi in used_g or rid in used_m:
+        rid = aliases.get(rid, rid)
+        score = (m["date"], normalize(m["w"]), normalize(m["l"]), str(m.get("sets") or []),
+                 m.get("total"), bool(m.get("ret")))
+        if gi in used_g or rid in used_m or score in used_scores:
             continue
+        used_scores.add(score)
         used_g.add(gi)
         used_m.add(rid)
         for i, _r in members[gi]:

@@ -85,7 +85,7 @@ from .util import start_from, utf8_stdio
 # ---------- спільні групи аргументів ----------
 def _build_args(p):
     """Параметри перебудови моделі: ті самі значення в build, auto, cito, fill."""
-    p.add_argument("--tendency-k", type=finite, default=64.0, dest="tendency_k")
+    p.add_argument("--tendency-k", type=positive, default=64.0, dest="tendency_k")
     p.add_argument("--shift-scale", type=finite, default=0.75, dest="shift_scale")
 
 
@@ -366,7 +366,7 @@ def _add_checks(sub):
         p.add_argument("--test-fraction", type=finite, default=0.2, dest="test_fraction")
         p.add_argument("--margin", type=finite, default=0.06); p.add_argument("--tax", type=tax_rate, default=DEFAULT_TAX)
         p.add_argument("--thr", type=finite, default=0.03, help="мінімальний edge для ставки")
-        p.add_argument("--tendency-k", type=finite, default=TENDENCY_K, dest="tendency_k")
+        p.add_argument("--tendency-k", type=positive, default=TENDENCY_K, dest="tendency_k")
         p.add_argument("--shift-scale", type=finite, default=1.0, dest="shift_scale")
         p.add_argument("--book", choices=["base", "elo"], default="elo", help="який 'букмекер' для порівняння")
         p.add_argument("--offsets", default="-1,0,1", help="зсуви ліній від основної; 0 = тільки основна лінія")

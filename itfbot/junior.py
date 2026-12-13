@@ -16,7 +16,8 @@ from .config import (
     JUNIOR_W, MAX_STAKE_PCT, ROUND_ORDER, START_ELO, SURFACES,
 )
 from .core.state import P_H, P_LAST, P_N, P_W, Core, _dord, _new_prof, _sig
-from .data import _surface, parse_games, parse_sets
+from . import name_links
+from .data import _link_chains, _link_key, _surface, owner_links, parse_games, parse_sets
 from .ratings import GSHARE_SLOPE, Elo
 
 
@@ -36,21 +37,37 @@ def _row(r: dict) -> dict | None:
     if not sets or not pg:
         return None
     return {"date": date, "day": _dord(date), "w": w, "l": l, "surface": _surface(r.get("surface")),
+            "week": r.get("date_precision") != "day",
             "gw": pg[0], "gl": pg[1], "ret": False, "sets": sets, "rd": (r.get("round") or "").strip().upper()}
 
 
-def load(path: str | None = None) -> dict[str, list[dict]]:
+def load(path: str | None = None, merged: dict | None = None) -> dict[str, list[dict]]:
     """Ім'я -> юніорські матчі цієї гравчині (обидві учасниці), за зростанням дати (у межах дня — за раундом).
     path=None — config.JUNIOR_DIR. Немає папки — {}. Повтор матчу (та сама дата й пара) в кількох файлах береться раз."""
     path = JUNIOR_DIR if path is None else path
     if not os.path.isdir(path):
         return {}
+    links = owner_links()
+    chains, _ = _link_chains(links)
+    merged = merged or {}
+
+    def resolve(name: str) -> str:
+        if name.lower() in merged:
+            return merged[name.lower()]
+        target = chains.get(_link_key(name))
+        if target and name_links.decided(name, target[1], links) != name_links.OTHER:
+            name = target[1]
+        return merged.get(name.lower(), name)
+
     seen, out = set(), {}
     for fn in sorted(glob.glob(os.path.join(path, "*.csv"))):
         with open(fn, newline="", encoding="utf-8-sig", errors="replace") as f:
             for r in csv.DictReader(f):
                 m = _row(r)
-                if m is None or (m["date"], m["w"], m["l"]) in seen:
+                if m is None:
+                    continue
+                m["w"], m["l"] = resolve(m["w"]), resolve(m["l"])
+                if m["w"] == m["l"] or (m["date"], m["w"], m["l"]) in seen:
                     continue
                 seen.add((m["date"], m["w"], m["l"]))
                 out.setdefault(m["w"], []).append(m)
@@ -198,7 +215,8 @@ def _eligible(C: Core, juniors: dict, p: str, day: int) -> list[dict]:
     pr = C.prof.get(p)
     if (pr[P_N] if pr else 0) >= JUNIOR_MAX_ADULT_N:
         return []
-    return [m for m in juniors.get(p, ()) if day - JUNIOR_MAX_AGE_DAYS <= m["day"] < day]
+    return [m for m in juniors.get(p, ()) if day - JUNIOR_MAX_AGE_DAYS <= m["day"]
+            and m["day"] + (6 if m.get("week") else 0) < day]
 
 
 def apply(ctx: dict, n1: str, n2: str, surf: str, day: int,
@@ -209,7 +227,7 @@ def apply(ctx: dict, n1: str, n2: str, surf: str, day: int,
     був такий самий, як у core_match. ctx і все в ньому не змінюються: копіюються лише записи двох гравчинь."""
     del surf
     if juniors is None:
-        juniors = load()
+        juniors = load(merged=ctx.get("merged"))
     C, elo = ctx["C"], ctx["elo"]
     picks = {}
     for p in dict.fromkeys((n1, n2)):
@@ -228,7 +246,7 @@ def apply(ctx: dict, n1: str, n2: str, surf: str, day: int,
 def cached(ctx: dict) -> dict[str, list[dict]]:
     """load() один раз на контекст, тобто на запуск (research і recheck оцінюють матчі по одному тим самим ctx)."""
     if "juniors" not in ctx:
-        ctx["juniors"] = load()
+        ctx["juniors"] = load(merged=ctx.get("merged"))
     return ctx["juniors"]
 
 

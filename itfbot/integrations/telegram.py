@@ -368,7 +368,8 @@ def _tg_messages(st: dict, top: list[dict], n_weak: int, n_out: int, ctx: dict, 
     if selected is not None:
         selected.extend(sel)
     n_over = len(top) - n_bad - len(sel)
-    head = [f"🎾 ITF · прогнозы от {DAY_RU[datetime.date.fromordinal(today).weekday()]} {_dstr(today)[:5]}",
+    weekday = DAY_RU[datetime.date.fromordinal(today).weekday()]
+    head = [f"🎾 ITF · прогнозы на матчи · выпуск {weekday} {_dstr(today)[:5]}",
             f"В расписании {st.get('усього', 0)} матчей, в прогнозе {len(sel)}"
             + (f" (начало раньше --from: {st['раніше --from']}, не оценивались)" if st.get("раніше --from") else "")]
     if late > 10:

@@ -23,11 +23,12 @@ from ..core.state import _date_shift
 from ..data import load_matches
 from ..model import merged_names
 from . import resmatch as _resmatch
+from . import closing
 from ..util import _toks, atomic_write, journal_lock, journal_locked, same_player   # noqa: F401 (_toks, same_player — для старих викликів P.*)
 
 PRED_LOG = os.path.join(HERE, "predictions.csv")
 ODDS_HIST = os.path.join(HERE, "odds_history.csv")       # кэфы открытия/закрытия всех контор (пишет fill, Apify sports-odds-lab)
-CLOSE_BOOKS = ("Superbet.pl", "STS.pl", "Betclic.pl", "eFortuna.pl", "Pinnacle")
+CLOSE_BOOKS = closing.BOOKS
 DAY_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 FM_HCP = tuple(h + 0.5 for h in range(0, 12))                 # = core.markets.HCP_LINES: любая линия, которую может показать сообщение
 FM_S1U, FM_GDU, FM_GFU = (8.5, 9.5), (2.5, 3.5, 4.5, 5.5, 6.5, 7.5), (10.5, 11.5, 12.5)
@@ -46,7 +47,7 @@ COLS = (["match_day", "start", "tournament", "surface", "qual", "p1", "p2", "fav
          "p_win", "mean_games"]
         + [f"u{L:g}" for L in CORE_LINES] + [f"m{L:g}" for L in CORE_LINES] + [f"k{L:g}" for L in CORE_LINES]
         + ["quotes", "cal", "model", "late", "first_ts", "last_ts", "total_games", "fav_won", "result", "close", "checked_ts"]
-        + FM_COLS + ["result_id", "deliveries"] + PICK_COLS)
+        + FM_COLS + ["result_id", "deliveries", "quote_book", "close_over"] + PICK_COLS)
 
 
 def read():
@@ -125,6 +126,11 @@ def merge_dups(rows):
             continue
         o = out[j]
         keep = o if rank(o) >= rank(r) else r
+        if o.get("deliveries") or r.get("deliveries"):
+            history = [event for row in (o, r) for event in json.loads(row.get("deliveries") or "[]")]
+            keep["deliveries"] = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
+        if not keep.get("result_id"):
+            keep["result_id"] = o.get("result_id") or r.get("result_id") or ""
         keep["first_ts"] = min(filter(None, (o.get("first_ts"), r.get("first_ts"))), default=keep.get("first_ts", ""))
         out[j] = keep
         gone += 1
@@ -209,6 +215,8 @@ def record(evs: list[dict], now: datetime.datetime | None = None) -> tuple[int, 
              "p_win": f"{min(mk['pw'], 0.99):.3f}", "mean_games": f"{mk['mean']:.1f}" if mk.get("mean") is not None else "",
              "quotes": " ".join(f"{b['kind']}{b['key']}@{b['odds']:g}" for b in ev.get("bets", [])), "cal": cal.CAL_ID,
              "deliveries": "[]", "model": mid, "late": "1" if late else "?" if m.get("ts") is None else "", "last_ts": ts}
+        r["quote_book"] = m.get("src") or ""
+        r["model"] = m.get("model_id") or mid
         r.update(_fm_cells(ev.get("full")))
         r.update(_pick_cells(ev))
         for L, p, pl, _need in ev["lines"]:
@@ -277,7 +285,7 @@ def fill_results(rows=None, today=None):
     today = today or datetime.date.today().isoformat()
     need = [r for r in rows if not (r.get("total_games") or "").strip() and r["match_day"] <= today]
     if not need:
-        if gone:
+        if fill_close(rows) or gone:
             _save(rows)
         return rows, 0, 0
     dmin = int(min(r["match_day"] for r in need).replace("-", ""))
@@ -294,7 +302,7 @@ def fill_results(rows=None, today=None):
         return [m for m in found.values() if _orient(r, m, to_base)]
     filled = 0
     settled = _resmatch.settled_near(rows, need, lambda r: bool((r.get("total_games") or "").strip()))
-    for i, m in _resmatch.assign(need, cands, today, settled=settled).items():
+    for i, m in _resmatch.assign(need, cands, today, settled=settled, normalize=to_base).items():
         r = need[i]
         if m["total"] is None or m["ret"]:
             r.update(total_games="RET", fav_won="", result="не доиграно")
@@ -334,30 +342,22 @@ def fill_close(rows):
         return 0
     n = 0
     for r in need:
-        got = defaultdict(dict)
-        for o in idx.get(r["match_day"], ()):
-            if not ((same_player(o["p1"], r["p1"]) and same_player(o["p2"], r["p2"]))
-                    or (same_player(o["p1"], r["p2"]) and same_player(o["p2"], r["p1"]))):
-                continue
-            try:
-                L, k = float(o["line"]), float(o.get("close_under") or 0)
-            except ValueError:
-                continue
-            if L in CORE_LINES and k > 1:
-                got[L][o["book"]] = k
-        if got:
-            r["close"] = " ".join(f"{L:g}:" + ",".join(f"{b}={k:g}" for b, k in sorted(got[L].items())) for L in sorted(got))
+        under, over = closing.collect(r, idx.get(r["match_day"], []))
+        if under:
+            r["close"], r["close_over"] = under, over
             n += 1
     return n
 
 
-def _close(r):
+def _close(r: dict, column: str = "close") -> dict:
     """{линия: {контора: кэф закрытия}} из колонки close."""
     out = {}
-    for part in (r.get("close") or "").split():
+    for part in (r.get(column) or "").split():
         L, _, rest = part.partition(":")
         try:
-            out[float(L)] = {b: float(k) for b, _, k in (x.partition("=") for x in rest.split(",") if "=" in x)}
+            offers = {b: p for b, _, k in (x.partition("=") for x in rest.split(",")) if (p := closing.price(k))}
+            if offers:
+                out[float(L)] = offers
         except ValueError:
             continue
     return out
@@ -370,7 +370,8 @@ def _taken(r):
         if q.startswith("U") and "@" in q:
             try:
                 L, k = q[1:].split("@")
-                out[float(L)] = float(k)
+                if (price := closing.price(k)) is not None:
+                    out[float(L)] = price
             except ValueError:
                 continue
     return out
@@ -571,7 +572,8 @@ def log_delivery(ev: dict, message: str, status: str) -> bool:
     score, color, _ = _pick.reliability(ev)
     full = ev.get("full")
     snapshot = {
-        "day": day, "start": start, "model": _model_id(), "cal": cal.CAL_ID, "fm_cal": FULL_SHIFT_ID,
+        "day": day, "start": start, "model": ev["meta"].get("model_id") or r.get("model") or _model_id(),
+        "cal": cal.CAL_ID, "fm_cal": FULL_SHIFT_ID,
         "fav": ev["fav"], "dog": ev["dog"], "rel": score, "rel_color": REL_CODES[color],
         "p20": full[0]["sets"]["2-0"] if full else None,
         "junior_n": sum((ev.get("junior") or {}).values()), "qual": bool(ev.get("qual")),
@@ -587,7 +589,7 @@ def log_delivery(ev: dict, message: str, status: str) -> bool:
 
 def published_cards(rows: list[dict]) -> list[dict]:
     """Каждая доставленная версия один раз. Факт со стороны опубликованной фаворитки, прогноз в snapshot."""
-    cards = []
+    cards, to_base = [], _resmatch.base_namer()
     for r in rows:
         deliveries = json.loads(r.get("deliveries") or "[]")
         seen = set()
@@ -597,12 +599,13 @@ def published_cards(rows: list[dict]) -> list[dict]:
             seen.add(d["version"])
             start = datetime.datetime.fromtimestamp(d["start"]).strftime("%H:%M") if d["start"] is not None else ""
             view = dict(r, late=d["late"], start=start, snapshot=d)
-            if r["fav"] != d["fav"]:
-                if r["dog"] == d["fav"]:
+            fav, dog, sent = map(to_base, (r["fav"], r.get("dog") or "", d["fav"]))
+            if fav == dog or fav != sent:
+                if dog == sent and fav != dog:
                     view["fav_won"] = {"1": "0", "0": "1"}.get(r.get("fav_won"), "")
                     view["result"] = " ".join("-".join(s.split("-")[::-1]) for s in r["result"].split())
                 else:
-                    view["fav_won"] = ""
+                    view["fav_won"], view["result"] = "", ""
             cards.append(view)
     return cards
 
@@ -701,9 +704,9 @@ def _day_lines(pick: list[dict]) -> list[str]:
         cl, tk = _close(r).get(L, {}), _taken(r).get(L)
         mkt = ""
         if cl:
-            best = max(cl.values())
-            mkt = f" · рынок к старту ≈{1 / best:.0%}"
-            if tk and "Superbet.pl" in cl:
+            q, fair = closing.market(cl, _close(r, "close_over").get(L, {}))
+            mkt = f" · рынок без маржи {q:.0%}" if fair else f" · по одной цене с маржой ≈{q:.0%}"
+            if tk and "Superbet.pl" in cl and closing.superbet(r):
                 clv = tk / cl["Superbet.pl"] - 1
                 clvs.append(clv)
                 mkt += f" · Superbet утром @{tk:.2f} → к старту @{cl['Superbet.pl']:.2f} (CLV {clv:+.0%})"
@@ -768,7 +771,7 @@ def metrics(done):
     """Brier и log loss (меньше — лучше) по всем линиям: с поправкой, сырая модель и, где есть кэфы закрытия, рынок без маржи;
     попадания главной линии по уровням турнира; средний CLV Superbet. -> [строка]."""
     S = {"u": [0, 0.0, 0.0], "m": [0, 0.0, 0.0]}
-    mk, both = [0, 0.0, 0.0], [0, 0.0]
+    markets = defaultdict(lambda: [0, 0.0, 0.0])
     lvl = defaultdict(lambda: [0, 0, 0.0])
     byL = defaultdict(lambda: [0, 0, 0.0])                    # линия -> n, сбылось, сумма прогноза с поправкой
     clvs = []
@@ -786,16 +789,16 @@ def metrics(done):
                 S[kind][0] += 1
                 S[kind][1] += (p - y) ** 2
                 S[kind][2] += _ll(p, y)
+        over = _close(r, "close_over")
         for L, books in cl.items():
             if L in pc and books:
-                q = 1 / max(books.values())                  # лучший кэф «меньше» к старту -> грубая вероятность рынка (с маржой)
+                q, fair = closing.market(books, over.get(L, {}))
+                mk = markets["две стороны без маржи" if fair else "одна цена с маржой"]
                 y = tg < L
                 mk[0] += 1
                 mk[1] += (q - y) ** 2
-                mk[2] += _ll(q, y)
-                both[0] += 1
-                both[1] += (pc[L] - y) ** 2
-            if L in tk and "Superbet.pl" in books:
+                mk[2] += (pc[L] - y) ** 2
+            if L in tk and "Superbet.pl" in books and closing.superbet(r):
                 clvs.append(tk[L] / books["Superbet.pl"] - 1)
         L = cal.main_line(pc)
         if L is not None:
@@ -808,8 +811,8 @@ def metrics(done):
     if n:
         nm, bm, llm = S["m"]
         out.append(f"  Brier {b / n:.3f} · log loss {ll / n:.3f} (сырая модель: {bm / max(nm, 1):.3f} · {llm / max(nm, 1):.3f}); меньше — лучше")
-    if mk[0]:
-        out.append(f"  Против рынка (линии с кэфом к старту, {mk[0]}): Brier бота {both[1] / both[0]:.3f}, рынка {mk[1] / mk[0]:.3f}")
+    for label, (count, market_loss, model_loss) in sorted(markets.items()):
+        out.append(f"  Против рынка ({label}, {count}): Brier бота {model_loss / count:.3f}, рынка {market_loss / count:.3f}")
     if byL:                                                    # на истории 18.5 у кандидатов была завышена (CHANGELOG 26.11.2026)
         out.append("  По линиям (прогноз → факт): " + " · ".join(
             f"<{L:g} {g[2] / g[0]:.0%}→{g[1] / g[0]:.0%}" for L, g in sorted(byL.items())))

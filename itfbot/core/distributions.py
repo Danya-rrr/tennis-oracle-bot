@@ -72,7 +72,7 @@ class CoreCollector:
             self.Y.append(y)
             self.D.append(m["date"])
             st = 0 if qual else 1 if rd in ("R128", "R64", "R32") else 2 if rd in ("R16", "QF", "SF", "F") else 3
-            wd = datetime.date.fromordinal(day).weekday() if m["fs"] else -1
+            wd = datetime.date.fromordinal(day).weekday() if m["fs"] and m.get("date_precision") != "week" else -1
             self.O.extend((min(m["total"], 127), m["gw"], m["gl"], sets[0][0], sets[0][1],
                            min(sa[3], 127), min(sb[3], 127), st, 1 if m["itf"] else 0, wd))
             self.Q.extend((min(len(sets), 3), min(sets[1][0], 255), min(sets[1][1], 255)))

@@ -2,7 +2,7 @@
 З --research прогнози йдуть двома проходами: відбір пар -> добір даних про гравчинь -> звичайна оцінка.
 Ранок у два кроки (рішення власника 08.12.2026): auto --prepare (без прогнозів: список пар для ручного дозаповнення)
 -> власник заповнює research_add*.csv -> forecast (імпорт ручних матчів, build за потреби, прогнози по schedule.json)."""
-import argparse, csv, datetime, glob, json, os, re, unicodedata
+import argparse, csv, datetime, glob, json, os, re, unicodedata, uuid
 
 from . import research as _research
 from .config import APIFY_MATCH_USD, APIFY_START_USD, DATA_DIR, FILL_MIN_SHARE, FILL_STALE_DAYS, HERE, MODEL_FILE
@@ -32,7 +32,8 @@ def auto_cmd(a):
 def _guarded(a: argparse.Namespace, run, what: str) -> None:
     """run(a); якщо зупинився з помилкою, а Telegram увімкнено, повідомляє туди причину (для роботи за розкладом)."""
     try:
-        run(a)
+        with journal_lock(os.path.join(HERE, "schedule.json")):
+            run(a)
     except SystemExit as e:
         if getattr(a, "telegram", False) and e.code not in (0, None):
             tg_send(f"ITF bot: {what} остановился.\n" + redact(e.code)[:600])     # тексты для чата — на русском (24.11.2026)
@@ -47,6 +48,8 @@ def _auto_run(a):
     """Одна команда: свіжі результати (щоб база знала нових гравчинь), огляд учорашніх прогнозів, розклад, прогнози.
     Якщо Apify недоступний (немає коштів, мережа), результати пропускаються з попередженням, а розклад береться з OddsPapi.
     --prepare: ті самі кроки до розкладу, далі (з --fill-usd) платний добір за списком пар і сам список — без прогнозів."""
+    from .integrations.oddspapi import _op_set_cap
+    _op_set_cap(a)
     src = getattr(a, "schedule_source", "apify")
     token = _apify_token() if src == "apify" or not a.no_results else None
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -60,6 +63,8 @@ def _auto_run(a):
         added, cost = _fetch_results(a, token, cap, notes)
         pending_build = _after_results(a, added, two_pass or prepare, notes)
         _review_safely(a, notes)               # огляд — у запуску з результатами (вранці); вечірній --no-results його не повторює
+    elif _data_newer_than_model():
+        pending_build = _after_results(a, 0, two_pass or prepare, notes)
     sch, usd = _fetch_schedule(a, src, token, cap, notes)
     cost += usd
     a.items = sch
@@ -92,9 +97,56 @@ def _auto_run(a):
     _print_cost(a, cost, fill_unknown, cap)
 
 
+def _coverage_path() -> str:
+    return os.path.join(DATA_DIR, ".apify_coverage.json")
+
+
+def _coverage() -> dict:
+    try:
+        with open(_coverage_path(), encoding="utf-8") as f:
+            state = json.load(f)
+        if isinstance(state, dict) and isinstance(state.get("pending"), list):
+            return state
+    except FileNotFoundError:
+        return {"pending": [], "last": None}
+    except (OSError, ValueError):
+        pass
+    raise SystemExit("Не вдалося перевірити data/.apify_coverage.json. Перевір стан до нового запиту.")
+
+
+def _mark_window(days: list[str], status: str, day: datetime.date, notes: list[str]) -> None:
+    """Запам'ятовуємо дати перед запитом. Лише повний імпорт покриває їх, зокрема після збою."""
+    state = _coverage()
+    last = _last_import_day()
+    offsets = {"today": [0], "yesterday": [1], "last7days": range(7)}
+    window = {(day - datetime.timedelta(days=i)).isoformat() for d in days for i in offsets.get(d, [])}
+    window.update(d for d in days if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d))
+    pending = set(state["pending"])
+    if status == "ok":
+        pending -= window
+        if day.isoformat() in window:
+            last = day
+    else:
+        pending.update(window)
+    limited = set(state.get("limited", []))
+    if status == "limit":
+        limited.update(window)
+    if status == "ok":
+        limited -= window
+    state = {"last": last.isoformat() if last else None, "pending": sorted(pending), "limited": sorted(limited),
+             "request": days, "status": status}
+    with atomic_write(_coverage_path(), encoding="utf-8") as f:
+        json.dump(state, f)
+    if pending and status not in ("running", "import", "network"):
+        _note(notes, f"⚠ Непроверенные результаты Apify ({status}): {', '.join(sorted(pending))}.")
+
+
 def _last_import_day() -> datetime.date | None:
     """День последнего импорта результатов Flashscore по файлам data/wta_matches_fs_<РРРРММДД>*.csv (дата в имени — день
     импорта). Без сети. Нет файлов (или дата из будущего) -> None."""
+    if os.path.exists(_coverage_path()):
+        saved = _coverage().get("last")
+        return datetime.date.fromisoformat(saved) if saved else None
     best = None
     # fs_raw_*.json пишется при любом непустом ответе Apify, даже в день без новых матчей (CSV тогда не создаётся)
     files = glob.glob(os.path.join(DATA_DIR, "wta_matches_fs_*.csv")) + glob.glob(os.path.join(DATA_DIR, "fs_raw_*.json"))
@@ -118,6 +170,14 @@ def _results_days(a: argparse.Namespace) -> list[str]:
     if given:
         return list(given)
     last = _last_import_day()
+    today = datetime.date.today()
+    coverage = _coverage()
+    if coverage.get("status") == "limit" or any(
+        0 <= (today - datetime.date.fromisoformat(d)).days <= 6 for d in coverage.get("limited", [])
+    ):
+        return ["yesterday", "today"]
+    if any(2 <= (today - datetime.date.fromisoformat(d)).days <= 6 for d in coverage["pending"]):
+        return ["last7days"]
     if last is not None and last < datetime.date.today() - datetime.timedelta(days=1):
         gap = (datetime.date.today() - last).days
         print(f"   Последний импорт результатов {last.isoformat()} ({gap} дн. назад): беру окно last7days, чтобы не оставить дыру в базе"
@@ -140,6 +200,8 @@ def _import_results(fn: str, notes: list[str]) -> int:
 def _fetch_results(a: argparse.Namespace, token: str | None, cap: float, notes: list[str]) -> tuple[int, float]:
     """Результати (Apify -> data/fs_raw_*.json -> import-flashscore) і Cito. -> (нових матчів у базі, витрачено $)."""
     days = _results_days(a)
+    day = datetime.date.today()
+    _mark_window(days, "running", day, notes)
     print(f"1/3 Результати ({', '.join(days)})...")
     cost = 0.0
     try:
@@ -150,15 +212,21 @@ def _fetch_results(a: argparse.Namespace, token: str | None, cap: float, notes: 
         notes.append(f"⚠ Результаты не получены ({str(e.code)[:200]}). База и разбор вчерашних прогнозов — без них.")
         print("   " + notes[-1])
     added = 0
+    status = "network"
     if res is not None:
         cost += APIFY_START_USD + APIFY_MATCH_USD * len(res)
         warn = format_warning(res, APIFY_RESULT_FIELDS, "Apify, результаты")
         if warn:
             _note(notes, warn)
-        fn = os.path.join(DATA_DIR, f"fs_raw_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}.json")
-        with atomic_write(fn, encoding="utf-8") as f:            # оплачена відповідь: не лишати обрізаний JSON
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        fn = os.path.join(DATA_DIR, f"fs_raw_{stamp}_{uuid.uuid4().hex}.json")
+        with atomic_write(fn, encoding="utf-8", overwrite=False) as f:
             json.dump(res, f, ensure_ascii=False)
+        before = len(notes)
         added = _import_results(fn, notes)
+        status = ("import" if len(notes) > before else "empty" if not res else
+                  "limit" if len(res) >= a.max_results else "format" if warn else "ok")
+    _mark_window(days, status, day, notes)
     if not getattr(a, "no_cito", False):     # безкоштовно, з кваліфікацією; без ключа .cito_key нічого не робить (T-026)
         try:
             c_added, c_used = cito_daily()
@@ -206,17 +274,26 @@ def _fetch_schedule(a: argparse.Namespace, src: str, token: str | None, cap: flo
             print(f"   Apify: {str(e.code)[:300]}\n   Беру розклад з OddsPapi (неповний: лише матчі, які покриває провайдер).")
             notes.append("⚠ Расписание из OddsPapi (Apify недоступен): части турниров может не быть.")
             try:
-                sch = oddspapi_schedule(a.days)
+                sch = _schedule_with_budget(a)
             except SystemExit as e2:
                 raise SystemExit(f"Розкладу немає. Apify: {str(e.code)[:300]}\nOddsPapi: {e2.code}")
         else:
             if not sch:                                   # сбой актора отдаёт []: не затирать расписание пустым без попытки OddsPapi
                 sch = _empty_schedule_fallback(a, notes)
     else:
-        sch = oddspapi_schedule(a.days)
+        sch = _schedule_with_budget(a)
     with atomic_write(os.path.join(HERE, "schedule.json"), "w", encoding="utf-8") as f:     # обірваний запис не лишає битого розкладу
         json.dump(sch, f, ensure_ascii=False)
     return sch, cost
+
+
+def _schedule_with_budget(a: argparse.Namespace) -> list[dict]:
+    """Запасне джерело також використовує квоту. Нульовий бюджет забороняє запит до читання ключа."""
+    for key in ("oddspapi_max", "oddspapi_month_cap"):
+        value = getattr(a, key, None)
+        if value is not None and value <= 0:
+            raise SystemExit("запити OddsPapi вимкнені лімітом запуску")
+    return oddspapi_schedule(a.days)
 
 
 def _empty_schedule_fallback(a: argparse.Namespace, notes: list[str]) -> list[dict]:
@@ -224,7 +301,7 @@ def _empty_schedule_fallback(a: argparse.Namespace, notes: list[str]) -> list[di
     честно пустое расписание, как раньше, и предупреждение. -> список матчей."""
     print("   Apify вернул пустое расписание (сбой актора или нет матчей). Пробую OddsPapi.")
     try:
-        alt = oddspapi_schedule(a.days)
+        alt = _schedule_with_budget(a)
     except SystemExit as e:
         _note(notes, f"⚠ Расписание Apify пустое, OddsPapi недоступен ({_why(e)}): прогнозов может не быть.")
         return []
@@ -522,12 +599,9 @@ def _forecast_import(a: argparse.Namespace) -> int:
 
 
 def _data_newer_than_model() -> bool:
-    """Чи є data/*.csv, змінений пізніше за model.json (напр. імпорт без build). data/junior/ не враховується."""
-    try:
-        built = os.path.getmtime(MODEL_FILE)
-    except OSError:
-        return True
-    return any(os.path.getmtime(fn) > built for fn in glob.glob(os.path.join(DATA_DIR, "*.csv")))
+    """Перевіряємо склад, вміст, рішення щодо імен і формули. Юніорські дані читаються окремо."""
+    from .model import needs_build
+    return needs_build(MODEL_FILE)
 
 
 def _review_safely(a, notes):

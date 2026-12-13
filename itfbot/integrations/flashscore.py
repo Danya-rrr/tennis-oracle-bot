@@ -7,7 +7,7 @@ from .. import model
 from ..config import DATA_DIR, MODEL_FILE
 from ..data import _day, load_matches, parse_sets
 from ..model import load_model
-from ..util import (_LATIN, _ascii, _truthy, _words_pair_up, atomic_new_csv, atomic_write, load_items, name_rotations,
+from ..util import (_LATIN, _ascii, _truthy, _words_pair_up, atomic_new_csv, atomic_write, journal_lock, load_items, name_rotations,
                     same_player)
 
 
@@ -222,7 +222,19 @@ def _read_results(path: str) -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def _provider_id(value: object) -> str:
+    """Cito посилається на ту саму подію Flashscore під префіксом cito:itf_."""
+    mid = str(value or "").strip()
+    return mid.removeprefix("cito:itf_") if mid not in ("cito:", "cito:itf_") else ""
+
+
 def import_flashscore_cmd(a: object) -> int:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with journal_lock(os.path.join(DATA_DIR, ".fs_seen")):
+        return _import_results(a)
+
+
+def _import_results(a: object) -> int:
     """a.file — JSON або CSV зі скрапера. Необов'язкові (research-add): a.items — уже готові матчі замість файлу,
     a.tag — мітка в назві нового CSV ('fs' -> wta_matches_fs_<дата>.csv; має починатись з 'fs': так load_matches знає,
     що дата точна); a.manual — імена вже строго зіставлені (тут не вгадуються), раунд береться з roundCode, а дубль
@@ -247,10 +259,13 @@ def import_flashscore_cmd(a: object) -> int:
         print("⚠ model.json нема: імена не зіставляються з базою (спочатку build). Скорочені імена створять окремих гравців.")
     seen_path = os.path.join(DATA_DIR, ".fs_seen")
     seen = set(open(seen_path).read().split()) if os.path.exists(seen_path) else set()
+    imported = {_provider_id(mid) for mid in seen}
     # існуючі матчі (щоб не рахувати двічі те, що вже є в базі Sackmann)
     existing = defaultdict(list)         # пара -> [(день, переможниця, match_sig, раунд)]
     by_sets = defaultdict(list)          # рахунок з боку переможниці -> [(день, переможниця, суперниця)]: дублі з іншим написанням імен
     for m in load_matches():
+        if m.get("match_id"):
+            imported.add(_provider_id(m["match_id"]))
         dm = _day(m["date"])                    # дата-«20240231» з бази не валить імпорт: такий рядок у порівнянні не бере участі
         if dm is None:
             continue
@@ -275,8 +290,9 @@ def import_flashscore_cmd(a: object) -> int:
         win = str(it.get("winner", "")).lower()
         if win not in ("home", "away"):
             st["без переможця"] += 1; continue
-        mid = str(it.get("matchId", ""))
-        if mid and mid in seen:
+        mid = str(it.get("matchId") or "").strip()
+        identity = _provider_id(mid)
+        if identity and identity in imported:
             st["вже імпортовані"] += 1; continue
         toks = []
         for tok in str(it.get("score", "")).replace(",", " ").split():
@@ -328,11 +344,12 @@ def import_flashscore_cmd(a: object) -> int:
         out[key].append([d, it.get("tournament", ""), _fs_level(it, wta_levels), surf, wn, ln, score,
                          3, "", "", rnd, mid, precision])
         existing[pair].append((dd, wn, sig, rnd))
-        if isinstance(sig, tuple):
+        if not manual and isinstance(sig, tuple):
             by_sets[sig].append((dd, wn, ln))
         st["додано"] += 1
-        if mid:
+        if identity:
             seen.add(mid)
+            imported.add(identity)
     stamp = datetime.date.today().strftime("%Y%m%d")
     header = FS_HEADER
     for key, rows in out.items():

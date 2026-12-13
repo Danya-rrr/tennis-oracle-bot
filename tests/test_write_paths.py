@@ -11,6 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # функція -> куди пише
 REVIEWED = {
     "itfbot/auto.py:_fetch_results": "data/fs_raw_*.json — сирий JSON (винесено з _auto_run без змін)",
+    "itfbot/auto.py:_mark_window": "data/.apify_coverage.json — вікна імпорту Apify",
     "itfbot/auto.py:_fetch_schedule": "schedule.json (atomic_write; винесено з _auto_run без змін)",
     "itfbot/cli.py:<module>": "os.open(os.devnull) в обробнику BrokenPipe",
     "itfbot/core_cmds.py:_append_run": "core_runs.csv у корені",
@@ -24,9 +25,9 @@ REVIEWED = {
     "itfbot/integrations/apify.py:sol_fill": "data/sol_raw_*.json, data/sol_fs_*.json — не *.csv",
     "itfbot/integrations/cito.py:cito_pull": "data/cito_raw_*.json (atomic_write); CSV пише import_flashscore_cmd",
     "itfbot/integrations/cito.py:_mark_done": "data/.cito_state.json (atomic_write) — після імпорту",
-    "itfbot/integrations/flashscore.py:import_flashscore_cmd":
+    "itfbot/integrations/flashscore.py:_import_results":
         "новий data/*_fs_*.csv, зокрема *_fs_manual_* від research-add (atomic_new_csv, без перезапису); data/.fs_seen",
-    "itfbot/integrations/oddspapi.py:_op_log": "odds_oddspapi.csv у корені",
+    "itfbot/integrations/oddspapi.py:_op_log": "odds_oddspapi.csv та odds_oddspapi_refs.csv у корені",
     "itfbot/integrations/oddspapi.py:_op_log_header": "odds_oddspapi.csv у корені",
     "itfbot/integrations/oddspapi.py:_op_markets": "oddspapi_markets.json",
     "itfbot/integrations/oddspapi.py:_op_watch_save": "oddspapi_watch.json",
@@ -39,7 +40,7 @@ REVIEWED = {
     "itfbot/journals/predictions.py:_save": "predictions.csv у корені (atomic_write)",
     "itfbot/ledger.py:append_record": "match_xref.jsonl (шлях від виклику), лише дописування",
     "itfbot/matchid.py:_append": "match_xref.jsonl",
-    "itfbot/model.py:build": "model.json / dq.json",
+    "itfbot/model.py:_save_pair": "model.json / dq.json і сумісний dq.json.prev під спільним блокуванням",
     "itfbot/name_links.py:append_link":
         "name_links.csv у корені — рішення власника про написання імен (name-link): текст файлу як був + рядок у кінець "
         "(atomic_write)",

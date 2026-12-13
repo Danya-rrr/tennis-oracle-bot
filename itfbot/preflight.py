@@ -68,6 +68,10 @@ def collect():
     rows.append(f"  {'✔' if ma is not None and ma < 14 else '✘'} model.json: " + (f"{ma:.1f} дн. тому" if ma is not None else "немає"))
     if ma is None:
         problems.append("model.json немає: python3 itf_bot.py build")
+    else:
+        from .model import needs_build
+        if needs_build():
+            problems.append("модель застаріла або несумісна з dq.json: python3 itf_bot.py build")
     sched = os.path.join(HERE, "schedule.json")
     sa = _age(sched)
     rows.append(f"  {'✔' if sa is not None and sa < 1 else '·'} schedule.json: " + (f"{sa * 24:.0f} год тому" if sa is not None else "немає (створює auto)"))
@@ -118,6 +122,8 @@ def preflight_cmd(a):
         print("ПРОБЛЕМИ (" + str(len(problems)) + "):")
         for p in problems:
             print("  - " + p)
+        if getattr(a, "strict", False):
+            raise SystemExit(1)
     else:
         print("Блокерів немає (це не означає, що живі інтеграції перевірені: див. список вище).")
     return problems

@@ -805,7 +805,7 @@ def append_rows(kind: str, rows: list[dict]) -> str:
         sys.exit(f"{os.path.basename(path)}: у шапці бракує колонок {', '.join(missing)}; нічого не записано")
     if text and not text.endswith(("\n", "\r")):
         text += nl
-    w.writerows([r.get(h, "") for h in header] for r in rows)
+    w.writerows(["week" if h == "date_precision" else r.get(h, "") for h in header] for r in rows)
     try:
         with atomic_write(path, "w", newline="", encoding="utf-8-sig" if bom else "utf-8") as f:
             f.write(text + buf.getvalue())

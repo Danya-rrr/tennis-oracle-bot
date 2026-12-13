@@ -9,6 +9,7 @@ import argparse
 import csv
 import datetime
 import json
+import math
 import re
 import sys
 from collections import defaultdict
@@ -90,9 +91,22 @@ def returns(report: dict, scenario: str, history: dict) -> None:
         print("  Недостаточно данных для ROI и интервала.")
         return
     profits, days = [], []
+    seen = set()
     pushes = 0
     for r in test:
         m = history[r["match"]]
+        if r["match"] in seen:
+            raise ValueError("Повтор ставки в одном сценарии")
+        seen.add(r["match"])
+        if "cuts" in report:
+            if r["cut"] != max((c for c in report["cuts"] if c <= r["date"]), default=None):
+                raise ValueError("Срез ставки расходится с датой")
+            book, price, _ = scenario.split("|")
+            source = odds.quotes(m, book, price)[1].get(r["line"])
+            if not source or source[:2] != (r["book"], r["odds"]):
+                raise ValueError("Цена или контора расходится с архивом")
+        if not math.isfinite(r["odds"]) or r["odds"] <= 1 or not math.isfinite(r["profit"]):
+            raise ValueError("Недопустимая цена или прибыль")
         tax = config.USER_BOOKS[r["book"]][1]
         if r["date"] != m["start"][:10] or r["total"] != m["total"] or r["cut"] > r["date"]:
             raise ValueError("Исход ставки или срез не согласован с историей")

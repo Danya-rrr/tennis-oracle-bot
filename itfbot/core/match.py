@@ -1,5 +1,5 @@
 """Core Engine: оцінка одного матчу, друк картки, зіставлення імен."""
-import datetime, json, math, os, re, sys
+import datetime, hashlib, json, math, os, re, sys
 
 from .. import calibration as _cal, config as _config, model, name_links as _nl
 from ..config import (
@@ -28,6 +28,8 @@ def core_ctx(model_path=None, dq_path=None):
     elo, tot, pt, d = model.read_model(model_path)
     with open(dq_path) as f:
         dq_raw = json.load(f)
+    if d.get("generation") != dq_raw.get("generation"):
+        raise ValueError("model.json і dq.json з різних збірок")
     return _ctx_from(d.get("core"), dq_raw, elo, tot, pt)
 
 
@@ -72,8 +74,10 @@ def _ctx_from(raw, dq_raw, elo, tot, pt):
     C = Core.load(raw["state"])
     from ..dataquality import Live
     dq = Live(dq_raw) if dq_raw else None
+    generation = (dq_raw or {}).get("generation")
+    mid = hashlib.sha256(json.dumps(generation, sort_keys=True).encode()).hexdigest() if generation else None
     return {"dq": dq, "elo": elo, "tot": tot, "pt": pt, "C": C, "w": raw["w"], "bins": bins, "day": raw["state"]["day"], "n": raw.get("n", 0),
-            "dog_prior": _prior_from(raw),
+            "dog_prior": _prior_from(raw), "model_id": mid,
             "months": {int(k): v for k, v in (raw.get("months") or {}).items()},
             "merged": {k.lower(): v for k, v in (raw.get("merged") or {}).items()},
             "lm": {"b": {float(k): v for k, v in raw["lm"]["b"].items()}, "use": {float(k): v for k, v in raw["lm"]["use"].items()}}

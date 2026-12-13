@@ -1,8 +1,9 @@
 """Побудова і завантаження model.json (build, load_model), таблиці дебютанток."""
-import json, os, sys
+import hashlib, json, os, shutil, sys
 from collections import defaultdict
+from pathlib import Path
 
-from .config import DQ_FILE, MODEL_FILE, TENDENCY_K
+from .config import DATA_DIR, DQ_FILE, MODEL_FILE, NAME_LINKS_FILE, TENDENCY_K
 from .core.distributions import CoreCollector, core_finish
 from .core.state import _dstr
 from .cutoff import until_filter
@@ -10,7 +11,71 @@ from .data import base_problems, load_matches, merge_copies
 from .dataquality import build_block as build_dq_block
 from .dominance import DOM_NAMES, DomCollector, _state_label
 from .ratings import Elo, Totals, walk
-from .util import atomic_write
+from .util import atomic_write, journal_lock
+
+
+def _inputs() -> list[Path]:
+    files = sorted(Path(DATA_DIR).glob("*.csv"))
+    if os.path.isfile(NAME_LINKS_FILE):
+        files.append(Path(NAME_LINKS_FILE))
+    return files
+
+
+def input_digest() -> str:
+    """Контрольна сума входів build, незалежна від шляху до копії та закінчень рядків коду."""
+    base = Path(__spec__.origin).parent
+    code = [base / (name + ".py") for name in (
+        "config", "model", "util", "cutoff", "data", "dataquality", "name_links", "ratings", "dominance")]
+    code += sorted((base / "core").glob("*.py"))
+    hashes = []
+    for path in code:
+        content = path.read_bytes().replace(b"\r\n", b"\n")
+        hashes.append((path.relative_to(base).as_posix(), hashlib.sha256(content).hexdigest()))
+    for path in _inputs():
+        with path.open("rb") as f:
+            hashes.append((path.name, hashlib.file_digest(f, "sha256").hexdigest()))
+    return hashlib.sha256(json.dumps(hashes).encode()).hexdigest()
+
+
+def _generation(path: str) -> dict:
+    """Заголовок перед великими блоками, без завантаження всієї моделі."""
+    with open(path, encoding="utf-8") as f:
+        head = f.read(512)
+    if not head.startswith('{"generation": '):
+        return {}
+    gen, _ = json.JSONDecoder().raw_decode(head, len('{"generation": '))
+    return gen if isinstance(gen, dict) else {}
+
+
+def needs_build(path: str | None = None) -> bool:
+    try:
+        mp = path or MODEL_FILE
+        stamp = os.path.getmtime(mp)
+        if any(f.stat().st_mtime > stamp for f in _inputs()):
+            return True
+        gen = _generation(mp)
+        return not gen or gen != _generation(DQ_FILE) or gen.get("inputs") != input_digest()
+    except (OSError, ValueError):
+        return True
+
+
+def _save_pair(mp: str, dp: str, payload: dict, quality: dict, generation: dict, inputs: str) -> None:
+    """Модель публікується останньою. До цього зберігаємо сумісну копію dq навіть на випадок зупинки процесу."""
+    with journal_lock(str(mp)):
+        if inputs != input_digest():
+            raise SystemExit("Вхідні дані змінилися під час build. Повтори збирання моделі.")
+        prev = str(dp) + ".prev"
+        try:
+            compatible = _generation(mp) == _generation(dp)
+        except (FileNotFoundError, ValueError):
+            compatible = False
+        if compatible:
+            with open(dp, "rb") as old, atomic_write(prev, "wb") as saved:
+                shutil.copyfileobj(old, saved)
+        with atomic_write(mp) as model_out:
+            json.dump({"generation": generation, **payload}, model_out)
+            with atomic_write(dp) as dq_out:
+                json.dump({"generation": generation, **quality}, dq_out)
 
 
 def build_or_skip(a, out=print):
@@ -25,6 +90,8 @@ def build_or_skip(a, out=print):
 def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
     """Збірка model.json і dq.json з data/. model_path/dq_path — куди писати замість робочих файлів; until ('РРРР-ММ-ДД') —
     відсічка без витоку (cutoff.py) для бектесту на реальних кефах."""
+    inputs = input_digest()
+    generation = {"inputs": inputs, "k": k, "scale": scale, "until": until}
     wo, rep = [], {}
     matches = load_matches(wo_out=wo, report=rep)
     errs, warns = base_problems(rep)
@@ -38,6 +105,15 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
         matches = [m for m in matches if cut["keep"](m)]
         wo[:] = [x for x in wo if cut["keep_wo"](x)]
     cp = merge_copies(matches, wo)              # після відсічки: копія з імпорту не губиться разом з відрізаним рядком Sackmann
+    if until is not None:
+        # Ідентичність зрізу також не має залежати від пізніших результатів.
+        digest = hashlib.sha256()
+        for row in matches:
+            digest.update(repr(row).encode())
+        digest.update(repr(wo).encode())
+        generation["inputs"] = digest.hexdigest()
+    if cp.get("exact"):
+        print(f"База: точних повторів в архіві відкинуто {cp['exact']}")
     if cp["renamed"] or cp["fs_copies"] or cp["abbrev"] or cp["fs_twins"] or cp["fs_reordered"]:
         pairs = lambda xs: ": " + ", ".join(f"{a_} -> {b_}" for a_, b_ in xs[:12]) + (" …" if len(xs) > 12 else "") \
             if xs else ""
@@ -99,10 +175,8 @@ def build(k=TENDENCY_K, scale=1.0, model_path=None, dq_path=None, until=None):
     else:
         print("Core Engine: замало жіночих матчів, блок не зібрано")
     mp, dp = model_path or MODEL_FILE, dq_path or DQ_FILE
-    with atomic_write(mp, "w") as f:
-        json.dump({"elo": elo.dump(), "totals": tot.dump(), "pt": pt, "deb": _deb_table(matches), "core": core}, f)
-    with atomic_write(dp, "w") as f:                           # окремий файл: model.json лишається байт-у-байт сумісним зі старим форматом
-        json.dump(build_dq_block(matches), f)
+    payload = {"elo": elo.dump(), "totals": tot.dump(), "pt": pt, "deb": _deb_table(matches), "core": core}
+    _save_pair(mp, dp, payload, build_dq_block(matches), generation, inputs)
     n_tot = sum(1 for m in matches if m["total"] is not None and not m["ret"])
     print(f"Матчів: {len(matches)} (з повним рахунком для тоталів: {n_tot}) | гравців: {len(elo.r)}")
     print("Модель збережена:", mp)
@@ -135,13 +209,21 @@ def _deb_table(matches):
             "wr": {p: round(w[p] / n[p], 3) for p in n if n[p] >= DEB_EXP}}
 
 
-def _read_dq():
-    """Відсутній чи пошкоджений dq.json -> None: прогноз працює й без оцінки якості даних."""
-    try:
-        with open(DQ_FILE) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
+def _read_dq(generation: dict | None = None) -> dict | None:
+    """Змішані версії не використовуємо. Старі збірки без generation сумісні між собою."""
+    for path in (DQ_FILE, DQ_FILE + ".prev"):
+        try:
+            with open(path) as f:
+                dq = json.load(f)
+            if isinstance(dq, dict) and dq.get("generation") == generation:
+                if path != DQ_FILE:
+                    print("⚠ Незавершений build, використано попередній dq.json. Повтори build.")
+                return dq
+        except (OSError, ValueError):
+            continue
+    if generation:
+        print("⚠ Немає сумісного dq.json. Оцінка якості даних недоступна, повтори build.")
+    return None
 
 
 def read_model(model_path):
@@ -187,5 +269,5 @@ def load_model():
     except (ValueError, KeyError, TypeError, AttributeError):
         sys.exit("model.json пошкоджено або не від цієї версії бота. Перебудуй: python3 itf_bot.py build")
     _CORE_RAW = d.get("core")
-    _DQ_RAW = _read_dq()
+    _DQ_RAW = _read_dq(d.get("generation"))
     return elo, tot, pt

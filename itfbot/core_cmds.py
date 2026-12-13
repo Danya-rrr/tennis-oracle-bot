@@ -23,20 +23,13 @@ from .journals.core_log import core_log
 from .journals import predictions as _pred
 from . import calibration as _cal
 from .journals.positions import DAY_CAP_PCT
-from .util import _item_when, _surf_norm, _toks, _truthy, load_items, redact, same_player
+from .util import _item_when, _name_parts, _surf_norm, _toks, _truthy, load_items, parse_start_ts, redact, same_player
 from . import books as _books
 
 
 def _utc_start(txt: object) -> float | None:
     """Час ISO 8601 зі зміщенням або UTC за замовчуванням. Дата без часу не задає старту."""
-    t = str(txt or "").strip()
-    if not re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", t):
-        return None
-    try:
-        dt = datetime.datetime.fromisoformat(t)
-        return (dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)).timestamp()
-    except (ValueError, OverflowError, OSError):
-        return None
+    return parse_start_ts(txt)
 
 
 def _match_info(names, tournament, stage_flag=False, stage_texts=(), match_id=None, ts=None):
@@ -341,10 +334,16 @@ def _csv_player(name: str, scheduled: str, full: str) -> bool:
     if not words:
         return False
     if len(words) == 1 and not initials:
-        return words <= _toks(scheduled)[0] or words <= _toks(full)[0]
+        surnames, short = _toks(scheduled)
+        if short:
+            return surnames == words
+        parts = _name_parts(full)
+        return bool(parts) and parts[-1] in words
     other = _toks(scheduled)[1]
     if initials and other and initials.isdisjoint(other):
         return False
+    if not initials and len(_toks(full)[0]) > 1 and not _toks(full)[1]:
+        return _toks(full)[0] == words
     return same_player(name, scheduled) or same_player(name, full)
 
 
@@ -448,6 +447,7 @@ def _scan_items(ctx: dict, items: list[dict], odds_rows: list[dict], op: dict | 
         elif op and not prices.quoted:
             prices = _api_prices(ctx, p, prices, op, a)
         meta = {"when": p.when, "t": str(it.get("tournament", "")), "src": prices.src, "ts": ts}
+        meta["model_id"] = ctx.get("model_id")
         ev = _evaluate(ctx, p, prices, a, meta)
         scan.unknown += [nm for nm, st in ((p.h, p.s1), (p.w, p.s2)) if st == "none"]
         if prices.api and _is_sel(ev["verdict"]):

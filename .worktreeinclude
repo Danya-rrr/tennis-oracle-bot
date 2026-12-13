@@ -15,5 +15,6 @@
 /research_add*.csv
 /odds_history.csv
 /odds_oddspapi.csv
+/odds_oddspapi_refs.csv
 /oddspapi_*.json
 /match_xref.jsonl

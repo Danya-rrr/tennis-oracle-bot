@@ -18,6 +18,8 @@ __pycache__/
 /model.json
 /dq.json
 /schedule.json
+/*.json.lock
+/*.json.prev
 /aliases.csv
 /name_links.csv
 /bets.csv
@@ -31,6 +33,8 @@ __pycache__/
 /picks_log.csv
 /odds_history.csv
 /odds_oddspapi.csv
+/odds_oddspapi_refs.csv
+/odds_oddspapi_refs.csv.*.bak
 /odds_oddspapi.csv.*.bak
 /oddspapi_*.json
 /oddspapi_usage.lock

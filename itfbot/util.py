@@ -1,7 +1,8 @@
 """Дрібні спільні допоміжні функції (розбір назв і дат, лінійна алгебра, log loss)."""
-import contextlib, datetime, functools, itertools, json, math, os, re, sys, unicodedata
+import contextlib, datetime, functools, itertools, json, math, os, re, sys, unicodedata, uuid
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from typing import IO
 
 from . import config as _config
 from .config import DAY_UA
@@ -83,14 +84,17 @@ def journal_locked(path_name):
 
 
 @contextlib.contextmanager
-def atomic_write(path, mode="w", **kw):
+def atomic_write(path: str, mode: str = "w", *, overwrite: bool = True, **kw) -> Iterator[IO]:
     """Запис через тимчасовий файл + os.replace: збій посередині запису не залишає обрізаний файл замість старого."""
-    tmp = path + ".tmp"
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
     f = open(tmp, mode, **kw)
     try:
         yield f
         f.close()
-        os.replace(tmp, path)
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            publish_new(tmp, path)
     except BaseException:
         f.close()
         if os.path.exists(tmp):
@@ -122,7 +126,7 @@ def atomic_new_csv(path, header, expect_rows):
     (заголовок і кількість рядків), публікація без перезапису. Під час запису видно або нічого, або повний файл.
     yield -> csv.writer (заголовок уже записано)."""
     import csv as _csv
-    tmp = path + ".part"
+    tmp = f"{os.path.splitext(path)[0]}.{uuid.uuid4().hex}.csv.part"
     f = open(tmp, "w", newline="", encoding="utf-8")
     try:
         w = _csv.writer(f)
@@ -545,15 +549,27 @@ def _surf_norm(s):
 
 
 # ---------- щоденний відбір з розкладу ----------
-def _item_when(it):
-    """(мітка часу, день, день тижня 0=Пн) для матчу з розкладу; час локальний."""
-    stt = str(it.get("startTime") or "")
+def parse_start_ts(value: object) -> float | None:
+    """Час ISO 8601 зі зміщенням або UTC без нього. Самої дати для встановлення старту недостатньо."""
+    raw = str(value or "").strip()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
+        return None
     try:
-        dt = datetime.datetime.strptime(stt[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).astimezone()
+        dt = datetime.datetime.fromisoformat(raw)
+        ts = (dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)).timestamp()
+        datetime.datetime.fromtimestamp(ts)
+        return ts
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _item_when(it: dict) -> tuple[str, int, int]:
+    """(мітка часу, день, день тижня 0=Пн) для матчу з розкладу; час локальний."""
+    ts = parse_start_ts(it.get("startTime"))
+    if ts is not None:
+        dt = datetime.datetime.fromtimestamp(ts)
         return DAY_UA[dt.weekday()] + dt.strftime(" %d.%m %H:%M"), dt.date().toordinal(), dt.weekday()
-    except ValueError:
-        pass
-    ds = str(it.get("date") or "")[:10]
+    ds = str(it.get("date") or it.get("startTime") or "")[:10]
     try:
         d = datetime.date(int(ds[:4]), int(ds[5:7]), int(ds[8:10]))
     except ValueError:

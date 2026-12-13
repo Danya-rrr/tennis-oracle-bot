@@ -876,6 +876,10 @@ def _check_row(line: int, row: dict, base: _nm.Names, marked: set[str], fresh: s
 
     def date():
         item["date"] = _norm_date(v["date"]).isoformat()
+        precision = (row.get("date_precision") or "").strip().lower() or "week"
+        if precision not in ("day", "week"):
+            raise ValueError("date_precision: day (точна дата) або week (тиждень турніру)")
+        item["date_precision"] = precision
 
     def score():
         item["score"], item["statusDetail"] = _norm_score(v["score"])
@@ -1228,7 +1232,7 @@ def _write_junior(items: list[dict]) -> str:
         det = it["statusDetail"]
         score = "W/O" if det == "walkover" else it["score"] + (" RET" if det == "retired" else "")
         rows.append([int(it["date"].replace("-", "")), it["tournament"], it["level"], it["surface"], it["homePlayer"],
-                     it["awayPlayer"], score, 3, "", "", it["roundCode"], ""])
+                     it["awayPlayer"], score, 3, "", "", it["roundCode"], "", it.get("date_precision", "week")])
     os.makedirs(JUNIOR_DIR, exist_ok=True)
     stamp, n = datetime.date.today().strftime("%Y%m%d"), 0
     while True:

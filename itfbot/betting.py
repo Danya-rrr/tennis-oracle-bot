@@ -5,9 +5,16 @@ from .config import WIN_TAX, WIN_TAX_FROM
 
 
 # ---------- податок ----------
-def eff_odds(odds, tax, stake=None):
+def eff_odds(odds: float, tax: float, stake: float | None = None) -> float:
     """Кеф після податку: 12% зі ставки (виплата = ставка × 0.88 × кеф) і ще 10%, якщо виплата з купона понад 2 280 zł."""
+    implied(odds)
+    if not math.isfinite(tax) or not 0 <= tax < 1:
+        raise ValueError("податок має бути від 0 до 1 (не включно)")
+    if stake is not None and (not math.isfinite(stake) or stake <= 0):
+        raise ValueError("сума ставки має бути додатним числом")
     e = odds * (1.0 - tax)
+    if stake and not math.isfinite(stake * e):
+        raise ValueError("завелика виплата")
     if stake and stake * e > WIN_TAX_FROM:
         e *= 1.0 - WIN_TAX
     return e

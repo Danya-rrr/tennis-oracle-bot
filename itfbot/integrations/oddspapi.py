@@ -12,7 +12,7 @@ from ..scope import classify_draw
 from .. import junior as _junior
 from .. import pick as _pick
 from .telegram import _reliable, tg_send
-from ..util import _surf_norm, atomic_write, format_warning, journal_locked, redact
+from ..util import _surf_norm, atomic_write, format_warning, journal_locked, parse_start_ts, redact
 from ..util import decode_secret as _op_decode_key
 
 
@@ -757,12 +757,8 @@ def odds_test_cmd(a):
 
 
 # ---------- спостереження за кандидатами: повторна перевірка кефів ближче до старту ----------
-def _start_ts(it):
-    stt = str(it.get("startTime") or "")
-    try:
-        return datetime.datetime.strptime(stt[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp()
-    except ValueError:
-        return None
+def _start_ts(it: dict) -> float | None:
+    return parse_start_ts(it.get("startTime"))
 
 
 def _op_watch_item(g: dict, it: dict, h: str, w_: str, n1: str, n2: str, s1: str, s2: str, q: bool,
@@ -776,13 +772,17 @@ def _op_watch_item(g: dict, it: dict, h: str, w_: str, n1: str, n2: str, s1: str
             "checked": "" if g.get("skip") else datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "rechecked": ""}
 
 
-def _op_watch_load():
+def _op_watch_load() -> dict:
     try:
         with open(OP_WATCH_FILE, encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+        if not isinstance(d, dict) or not all(isinstance(v, dict) for v in d.values()):
+            raise ValueError("невідома структура черги")
+        return d
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as e:
+        raise SystemExit("Не вдалося прочитати oddspapi_watch.json. Віднови чергу з копії.") from e
 
 
 @journal_locked("OP_WATCH_FILE")
@@ -910,6 +910,7 @@ def recheck_cmd(a: object) -> None:
             w["fails"] = int(w.get("fails") or 0) + 1                      # але не більше OP_RECHECK_TRIES спроб
             if w["fails"] >= OP_RECHECK_TRIES:
                 w["rechecked"] = stamp
+            _op_watch_save(d=d)
             print(f"  {w.get('when', '')} | {w.get('t', '')[:24]} | {w.get('p1', '')} — {w.get('p2', '')}: запит кефів не вдався (спроба {w['fails']} з "
                   f"{OP_RECHECK_TRIES}" + (", більше не повторюю)" if w["rechecked"] else ", повторю в наступному recheck)"))
             continue
@@ -950,7 +951,7 @@ def recheck_cmd(a: object) -> None:
             if telegram:
                 text = f"{w['when']} · {w['t'][:28]}{' [КВАЛ]' if w['q'] else ''}\n{ev['fav']} — {ev['dog']}\n{tg_txt}"
                 w["pending_tg"] = {"text": text, "until": w["start"] - (600 if ev["best"] else 0)}
-    _op_watch_save(d=d)
+        _op_watch_save(d=d)
     _op_report(op)
     if telegram:
         _deliver_rechecks(d, msgs)

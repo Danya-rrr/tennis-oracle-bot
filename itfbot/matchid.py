@@ -17,7 +17,7 @@
   - двозначність (кілька кандидатів, нестача свідчень) -> запис `review`; людина вирішує `resolve`.
 Журнал лише дописується; стан відтворюється читанням (build_view). Невідомі типи записів ігноруються (сумісність уперед).
 """
-import hashlib, os, re, time, unicodedata
+import hashlib, math, os, re, time, unicodedata
 
 from . import ledger as _ledger
 from . import scope as _scope
@@ -59,9 +59,15 @@ def name_relation(a, b):
     A, B = name_tokens(a), name_tokens(b)
     if not A or not B:
         return "different"
-    if A == B:
+    ia, ib = _initials(a), _initials(b)
+    if ia and ib and not (ia <= ib or ib <= ia):
+        return "different"
+    if A == B and ia == ib:
         return "equal"
-    if A < B or B < A:
+    if A <= B or B <= A:
+        if (ia and B - A and not ia.intersection(t[0] for t in B - A)
+                or ib and A - B and not ib.intersection(t[0] for t in A - B)):
+            return "different"
         return "partial"
     common = A & B
     if common:                                     # спільне прізвище, імена різні або скорочені
@@ -132,7 +138,7 @@ def evaluate(a, b):
     if a.get("gender") and b.get("gender") and a["gender"] != b["gender"]:
         return NONE, ["різна стать/рівень"]
     sa, sb = a.get("start_ts"), b.get("start_ts")
-    if sa is None or sb is None:
+    if sa is None or sb is None or not math.isfinite(sa) or not math.isfinite(sb):
         return FUZZY, ["немає часу старту"]
     dt = abs(sa - sb)
     ok = rel == "equal"
@@ -149,6 +155,9 @@ def evaluate(a, b):
         ok = False
     elif not (ta & tb):
         return NONE, ["турніри різні за місцем: це не той самий матч (тезки не зливаються)"]
+    elif ta != tb:
+        why.append("місце турніру збігається лише частково")
+        ok = False
     sta, stb = a.get("stage"), b.get("stage")
     if sta and stb and _scope.UNKNOWN not in (sta, stb) and sta != stb:
         why.append("етап суперечить (кваліфікація/основна сітка)")

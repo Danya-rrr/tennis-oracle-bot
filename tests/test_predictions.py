@@ -1249,6 +1249,8 @@ class ToolsTests(unittest.TestCase):
                 MB.main([d, "--code-only"])
             names = tarfile.open(os.path.join(d, "itf_bot_code.tar")).getnames()
             self.assertIn("itfbot/calibration.py", names)
+            with tarfile.open(os.path.join(d, "itf_bot_code.tar")) as bundle:
+                self.assertNotIn(b"\r\n", bundle.extractfile("tools/vps_bot.sh").read())
             self.assertFalse([n for n in names if os.path.basename(n) in MB.SECRETS or "__pycache__" in n])
             self.assertNotIn(b"\r\n", open(os.path.join(d, "vps_bot.sh"), "rb").read())
             self.assertTrue(os.path.exists(os.path.join(d, "SHA256SUMS")))

@@ -60,6 +60,8 @@ def match_fixture(fixtures, names, start_ts, tournament, day=None, stage_flag=No
             lvl, why = M.evaluate(d, fd)
             if _RANK[lvl] > _RANK[best]:
                 best, best_alt, best_why = lvl, alt, why
+        if best == M.EXACT and M.name_relation(f["p1"], f["p2"]) == "equal":
+            best, best_why = M.FUZZY, ["неможливо встановити сторони матчу"]
         if best == M.EXACT:
             exact.append((f, best_alt))
         elif best == M.FUZZY:
@@ -76,7 +78,7 @@ def match_fixture(fixtures, names, start_ts, tournament, day=None, stage_flag=No
                     verified = (f, alt)
                     break
     if verified is not None:
-        if exact and exact[0][0]["id"] != verified[0]["id"]:
+        if any(f["id"] != verified[0]["id"] for f, _ in exact):
             out.update(state=AMBIGUOUS, reasons=["підтверджений вручну матч суперечить точному збігу з іншим матчем"])
         else:
             f, alt = verified

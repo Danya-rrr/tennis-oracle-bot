@@ -2,6 +2,7 @@
 build за потреби -> прогнози по schedule.json). Мережа підроблена (netfake), build і платні виклики підмінені."""
 import csv, datetime, glob, json, os, re, time, unittest, urllib.parse
 from contextlib import ExitStack
+from pathlib import Path
 from unittest import mock
 
 from helpers import FAV_A, FAV_B, ModelCase, run_cli
@@ -284,8 +285,13 @@ class Forecast(ModelCase):
         self.assertIn("Додано матчів: 1", out)
         files = self.manual()
         self.assertEqual(len(files), 1)
-        later = time.time() + 10                                          # ніби build відбувся (його підмінено)
-        os.utime(self.path("model.json"), (later, later))
+        # Одного нового mtime більше недостатньо. Справжня збірка на тестовій базі має врахувати доданий CSV.
+        for name in ("model.json", "dq.json"):
+            path = Path(self.path(name))
+            self.addCleanup(path.write_bytes, path.read_bytes())
+        self.assertTrue(auto._data_newer_than_model())
+        auto.build(64.0, 0.75)
+        self.assertFalse(auto._data_newer_than_model())
         self.log.clear()
         code, out, err, build = self.run_forecast()
         self.assertEqual(code, 0, err + out)

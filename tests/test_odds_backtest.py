@@ -226,6 +226,18 @@ class OddsBacktestTests(helpers.TmpCase):
             with self.assertRaises(ValueError):
                 compare.returns(bets, "core", history)
 
+    def test_compare_rejects_bad_price_repeated_bet_and_wrong_cut(self) -> None:
+        row = dict(match="m", date="2026-12-01", cut="2026-10-01", total=16, line=16.5, book="superbet.pl",
+                   odds=2, profit=0.76)
+        history = {"m": {"start": "2026-12-01T10:00", "total": 16,
+                         "odds": {"superbet.pl": {16.5: {"close_under": 2}}}}}
+        key = "best|close|core"
+        with mock.patch.object(calibration, "CAL_ID", "iso-2026-09-30"), contextlib.redirect_stdout(io.StringIO()):
+            for bets in ([row, row], [dict(row, odds=3, profit=1.64)], [dict(row, cut="2026-09-30")]):
+                report = {"bets": {key: bets}, "cuts": ["2026-10-01"]}
+                with self.assertRaises(ValueError):
+                    compare.returns(report, key, history)
+
     def test_calib_fit_marks_current_table_in_sample(self):
         old = [f"2026-06-{d:02d}" for d in range(11, 31)]
         new = [f"2026-07-{d:02d}" for d in range(1, 21)]

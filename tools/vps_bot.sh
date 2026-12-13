@@ -10,6 +10,7 @@
 #        --schedule: звідки розклад в обох запусках: oddspapi (за замовч., безкоштовно, лише матчі з лініями) або apify (повний, ≈ $0.3–0.6)
 #        --fill-usd: свіжі матчі гравчинь із завтрашніх пар-кандидаток (Apify, стеля $ на запуск) — у вечірньому запуску; з --evening off — у ранковому
 #   bash vps_bot.sh status                                             # останні запуски, прогнози, crontab
+#   bash vps_bot.sh backup                                             # стан разом з оплаченими відповідями
 #
 # Ключі (.apify_token, .telegram_token, .telegram_chat, .oddspapi_key, .cito_key) скрипт не читає й не переносить: їх кладеш руками (docs/DEPLOY.md, крок 3).
 set -euo pipefail
@@ -52,10 +53,10 @@ setup)
   locked unpack_code "$CODE"
   if [ -n "$STATE" ]; then
     [ -f "$STATE" ] || die "немає архіву стану $STATE"
-    if [ -f "$ROOT/model.json" ]; then
-      echo "model.json уже є — архів стану НЕ розпаковую (щоб не перезаписати журнали). Якщо справді треба: видали model.json і повтори."
+    if [ -e "$ROOT/model.json" ] || [ -d "$ROOT/data" ] || compgen -G "$ROOT/*.csv" >/dev/null; then
+      echo "У каталозі вже є стан. Для відновлення вкажи новий порожній ITF_ROOT."
     else
-      tar -xzf "$STATE" -C "$ROOT"
+      locked tar -xzkf "$STATE" -C "$ROOT"
       echo "базу, модель і журнали розпаковано"
     fi
   fi
@@ -74,20 +75,29 @@ rollback)
   locked tar -xf "$BK" -C "$ROOT"
   echo "код відновлено з $BK"
   ;;
+backup)
+  need_py
+  mkdir -p "$BK_DIR"
+  umask 077
+  locked python3 "$ROOT/tools/make_vps_bundle.py" --backup "$BK_DIR/state_$TS.tgz"
+  echo "Копія стану: $BK_DIR/state_$TS.tgz"
+  ;;
 check)
   need_py; cd "$ROOT"
+  rc=0
   echo "== Python: $(python3 -V 2>&1)"
-  for f in itf_bot.py model.json dq.json; do [ -f "$f" ] && echo "   є $f" || echo "   НЕМАЄ $f"; done
-  echo "   файлів бази в data/: $(ls data/*.csv 2>/dev/null | wc -l)"
+  for f in itf_bot.py model.json dq.json; do [ -s "$f" ] && echo "   є $f" || { echo "   НЕМАЄ $f"; rc=1; }; done
+  echo "   файлів бази в data/: $(find data -maxdepth 1 -name '*.csv' 2>/dev/null | wc -l)"
   for f in .apify_token .telegram_token .telegram_chat .oddspapi_key .cito_key; do [ -s "$f" ] && echo "   ключ $f: є" || echo "   ключ $f: НЕМАЄ"; done
   echo "== preflight"
-  python3 itf_bot.py preflight || true
+  python3 itf_bot.py preflight --strict || rc=1
   echo "== Telegram"
-  python3 itf_bot.py tg-test || true
+  python3 itf_bot.py tg-test || rc=1
   if [ "${2:-}" = "--tests" ]; then
     echo "== тести (на 2 ядрах ≈ 10 хв)"
-    python3 -m unittest discover -s tests -b 2>&1 | tail -4 || true
+    python3 -m unittest discover -s tests -b 2>&1 | tail -4 || rc=1
   fi
+  exit "$rc"
   ;;
 cron)
   shift; EVENING=on; SCHED=oddspapi; REMOVE=0; BANK=""; FILL=""
@@ -119,7 +129,7 @@ CRON_TZ=Europe/Warsaw
   [ "$EVENING" = on ] && BLOCK="$BLOCK
 0 20  * * * $R $L $P auto --no-results --days tomorrow$S$FE$B --telegram >> auto.log 2>&1"
   BLOCK="$BLOCK
-0 6   * * 1 $R tar czf $BK_DIR/state_\$(date +\%F).tgz \$(ls predictions.csv core_log.csv core_runs.csv positions.csv aliases.csv match_xref.jsonl model.json 2>/dev/null) && find $BK_DIR -name 'state_*.tgz' -mtime +60 -delete
+0 6   * * 1 $R ITF_ROOT="$ROOT" bash tools/vps_bot.sh backup && find $BK_DIR -name 'state_*.tgz' -mtime +60 -delete
 5 6   * * 1 $R [ \$(stat -c\%s auto.log 2>/dev/null || echo 0) -gt 20000000 ] && mv -f auto.log auto.log.1
 # <<< itf-bot"
   printf '%s\n%s\n' "$BASE" "$BLOCK" | crontab -
@@ -131,7 +141,12 @@ status)
   echo "== crontab"; crontab -l 2>/dev/null | sed -n '/^# >>> itf-bot/,/^# <<< itf-bot/p' || true
   echo "== останні запуски (auto.log)"; grep -E "^(1/3|3/3|Витрачено|Core Engine: розклад|=== ПРОГНОЗИ|⚠ Результати|СТОП)" auto.log 2>/dev/null | tail -12 || echo "   auto.log ще немає"
   if [ -f predictions.csv ]; then
-    echo "== predictions.csv: рядків $(($(wc -l < predictions.csv) - 1)), з результатом $(awk -F, 'NR>1 && $(NF-3) ~ /^[0-9]+$/' predictions.csv | wc -l)"
+    python3 - <<'PY'
+import csv
+with open("predictions.csv", encoding="utf-8-sig", newline="") as f:
+    rows = list(csv.DictReader(f))
+print("== predictions.csv: рядків", len(rows), "з результатом", sum(bool(r.get("total_games")) for r in rows))
+PY
   fi
   ;;
 *)

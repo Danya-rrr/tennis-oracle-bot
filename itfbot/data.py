@@ -193,7 +193,8 @@ def load_matches(wo_out: list | None = None, report: dict | None = None) -> list
     for path in sorted(glob.glob(os.path.join(DATA_DIR, "*.csv"))):
         src = os.path.basename(path)                    # файл рядка: копії імпорт-імпорт — лише з різних файлів
         tour = "W" if src.startswith("wta") else "M"
-        fs = "_fs_" in src                              # імпорт із Flashscore: дата матчу точна, а не тиждень турніру
+        fs = "_fs_" in src                              # ручний імпорт теж має цей префікс
+        manual = "_fs_manual_" in src
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
             rd = csv.DictReader(f)
             cols = rd.fieldnames
@@ -234,12 +235,14 @@ def load_matches(wo_out: list | None = None, report: dict | None = None) -> list
                     ret, ps, pg, sets = True, None, None, None
                 rows.append({
                     "date": date, "surface": _surface(r.get("surface")), "w": w, "l": l, "tour": tour,
+                    "match_id": (r.get("match_id") or "").strip(),
                     "wr": _num(r.get("winner_rank")), "lr": _num(r.get("loser_rank")),
                     "ret": ret, "total": ps[0] if ps else None,
-                    "bo": bo,
+                    "bo": bo, "score_raw": score.strip(),
                     "gw": pg[0] if pg else None, "gl": pg[1] if pg else None,
                     "sets": sets,
                     "rd": (r.get("round") or "").strip().upper(), "fs": fs,
+                    "date_precision": "day" if fs and (not manual or r.get("date_precision") == "day") else "week",
                     "itf": itf, "lvl": _lvl_of(lv, tn), "tid": (r.get("tourney_id") or "").strip(), "src": src,
                 })
     # У базі Sackmann дата = понеділок турнірного тижня, тож усередині тижня впорядковуємо за раундом:
@@ -719,6 +722,27 @@ def _drop_copies(matches: list[dict]) -> tuple[int, list[tuple], list[tuple]]:
     return len(same), twins, reordered
 
 
+def _drop_exact(matches: list[dict]) -> int:
+    """Лише повний збіг полів матчу з ID турніру та первинним рахунком. Перевіряємо в межах дати."""
+    seen, day, write = set(), None, 0
+    for m in matches:
+        if m["date"] != day:
+            day = m["date"]
+            seen.clear()
+        # Імпорт перевіряє _fs_twins окремо, з контролем неоднозначних збігів.
+        if not m.get("fs") and m.get("tid") and m.get("score_raw"):
+            key = (m["tour"], m["tid"], m["rd"], m["w"], m["l"], m["score_raw"], m["surface"],
+                   m["bo"], m["lvl"], m["itf"], m["wr"], m["lr"], m["date_precision"], m["fs"])
+            if key in seen:
+                continue
+            seen.add(key)
+        matches[write] = m
+        write += 1
+    removed = len(matches) - write
+    del matches[write:]
+    return removed
+
+
 def merge_copies(matches: list[dict], wo: list | None = None, links: name_links.Links | None = None) -> dict:
     """Рішення власника 09.12.2026, для build (після відсічки until, тож рахунки й пари — лише з того, що лишилось).
     0) _rename_linked (рішення власника 11.12.2026): написання, яке власник підтвердив командою name-link
@@ -739,6 +763,7 @@ def merge_copies(matches: list[dict], wo: list | None = None, links: name_links.
     іншим порядком сетів] (обидва — (дата, переможниця, суперниця, файл відкинутого, файл того, що лишився)),
     "linked": [(X, кінцеве ім'я після всіх етапів)], "linked_skipped": [(X, Y, причина)],
     "linked_same_day": [(X, Y, спільні дати)]}."""
+    exact = _drop_exact(matches)
     lk = _links_or_none() if links is None else links
     ln, ln_skip, ln_day = _rename_linked(_name_stats(matches), lk) if lk is not None and lk.pairs else ({}, [], [])
     _apply_renames(matches, wo, ln)
@@ -748,7 +773,8 @@ def merge_copies(matches: list[dict], wo: list | None = None, links: name_links.
     ab = _rename_abbrev(_name_stats(matches))
     _apply_renames(matches, wo, ab)
     fin = {x: ab.get(ren.get(t, t), ren.get(t, t)) for x, t in ln.items()}     # Y могла злитись і на етапах 1–3
-    return {"renamed": sorted(ren.items()), "abbrev": sorted(ab.items()), "fs_copies": n_copies,
+    return {**({"exact": exact} if exact else {}), "renamed": sorted(ren.items()), "abbrev": sorted(ab.items()),
+            "fs_copies": n_copies,
             "fs_twins": twins, "fs_reordered": reordered, "linked": sorted(fin.items()), "linked_skipped": ln_skip,
             "linked_same_day": _real_same_day(ln_day, twins + reordered)}
 
@@ -786,7 +812,7 @@ def result_index(matches: list[dict], since: int, known: dict | None = None) -> 
             res[frozenset((m["w"], m["l"]))].append(m)
             w, l_ = ren.get(m["w"], m["w"]), ren.get(m["l"], m["l"])
             if (w, l_) != (m["w"], m["l"]):
-                res[frozenset((w, l_))].append(dict(m, w=w, l=l_, _of=id(m)))     # _of: той самий матч (resmatch)
+                res[frozenset((w, l_))].append(dict(m, w=w, l=l_, _of=id(m), _raw=(m["w"], m["l"])))
     return res
 
 
