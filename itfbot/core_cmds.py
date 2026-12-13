@@ -235,11 +235,22 @@ def core_scan_cmd(a: argparse.Namespace) -> None:
     print("Оцінка 0–100 показує відповідність гіпотезі, а не ймовірність. "
           "Ставка має сенс, лише коли кеф контори після податку вищий за чесний.")
     if getattr(a, "telegram", False):
-        msgs = _tg_messages(scan.stats, top, len(weak), len(excluded), ctx, a.tax, today, names=named)
+        selected = []
+        msgs = _tg_messages(scan.stats, top, len(weak), len(excluded), ctx, a.tax, today, names=named,
+                            selected=selected)
         if warns:                                     # в первое сообщение, а не отдельным: чат не засоряется
             msgs[0] += ("\n⚠ Журналы не записаны: " + "; ".join(warns) + ". Закрой файл и повтори запуск до начала матчей, "
                         "чтобы прогноз попал в журнал.")
-        ok, msg = tg_send_many(msgs)
+        def report(i: int, status: str) -> None:
+            if i == 0:  # зведення, а не картка
+                return
+            try:
+                if not _pred.log_delivery(selected[i - 1], msgs[i], status):
+                    print(f"⚠ Доставку картки {i} не записано: немає відкритого прогнозу")
+            except (OSError, ValueError) as exc:
+                print(f"⚠ Доставку картки {i} не записано: {redact(exc)}")
+
+        ok, msg = tg_send_many(msgs, None if getattr(a, "no_log", False) else report)
         print(("✔ " if ok else "✘ ") + msg)
 
 

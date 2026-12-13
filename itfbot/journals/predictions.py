@@ -11,7 +11,7 @@ k<L> — минимальный кэф «ставить от» (calibration.need
 меньше L геймов, s1top/s2top — три самых вероятных счёта сета ('6-2:0.190 …'), pev — тотал геймов чётный,
 cff/cdf/cfd/cdd — 1-й сет / матч (F — фаворитка, D — слабая; T-029). Факт для них берётся из result (счёт со стороны фаворитки).
 """
-import csv, datetime, math, os, re
+import csv, datetime, hashlib, json, math, os, re
 from collections import defaultdict
 from collections.abc import Callable
 
@@ -46,7 +46,7 @@ COLS = (["match_day", "start", "tournament", "surface", "qual", "p1", "p2", "fav
          "p_win", "mean_games"]
         + [f"u{L:g}" for L in CORE_LINES] + [f"m{L:g}" for L in CORE_LINES] + [f"k{L:g}" for L in CORE_LINES]
         + ["quotes", "cal", "model", "late", "first_ts", "last_ts", "total_games", "fav_won", "result", "close", "checked_ts"]
-        + FM_COLS + PICK_COLS + ["result_id"])
+        + FM_COLS + ["result_id", "deliveries"] + PICK_COLS)
 
 
 def read():
@@ -186,7 +186,7 @@ def _started(old: dict, md: str, now: datetime.datetime) -> bool:
 
 
 @journal_locked("PRED_LOG")
-def record(evs, now=None):
+def record(evs: list[dict], now: datetime.datetime | None = None) -> tuple[int, int]:
     """Дописывает или обновляет прогнозы. Прогноз фиксируется до старта: начавшийся матч (по времени расписания) не записывается
     и не обновляется; строка с результатом тоже не меняется. Если у нового расчёта времени старта нет, начавшимся считается
     матч, время которого прошло по уже записанной строке (_started). -> (новых, обновлённых)."""
@@ -208,7 +208,7 @@ def record(evs, now=None):
              "verdict": ev["verdict"], "score": f"{ev['score']:.1f}", "conf": ev.get("conf", ""), "share": f"{ev['share']:.3f}",
              "p_win": f"{min(mk['pw'], 0.99):.3f}", "mean_games": f"{mk['mean']:.1f}" if mk.get("mean") is not None else "",
              "quotes": " ".join(f"{b['kind']}{b['key']}@{b['odds']:g}" for b in ev.get("bets", [])), "cal": cal.CAL_ID,
-             "model": mid, "late": "1" if late else "", "last_ts": ts}
+             "deliveries": "[]", "model": mid, "late": "1" if late else "?" if m.get("ts") is None else "", "last_ts": ts}
         r.update(_fm_cells(ev.get("full")))
         r.update(_pick_cells(ev))
         for L, p, pl, _need in ev["lines"]:
@@ -223,6 +223,7 @@ def record(evs, now=None):
             if m.get("ts") is None and _started(old, md, now):      # время старта нового расчёта неизвестно, а у строки оно прошло
                 continue
             r["first_ts"] = old.get("first_ts") or ts
+            r["deliveries"] = old.get("deliveries") or "[]"
             for k, v in old.items():                # колонки не из COLS (другая версия бота) остаются в строке
                 if k is not None and k not in r and k not in COLS:
                     r[k] = v
@@ -553,6 +554,84 @@ def _pick_note(r: dict) -> str:
     return f" · выбор {_pick.code_text(code)}" + (f" {p:.0%}" if p is not None else "") + mark
 
 
+@journal_locked("PRED_LOG")
+def log_delivery(ev: dict, message: str, status: str) -> bool:
+    """Снимок именно отправленной карточки. Строка прогноза может позже обновиться, снимок остаётся."""
+    rows = read()
+    day = datetime.date.fromordinal(ev["day"]).isoformat()
+    i = _find(rows, day, ev["n1"], ev["n2"], to_base=_resmatch.base_namer())
+    if i is None or rows[i].get("total_games"):
+        return False
+    r = rows[i]
+    history = json.loads(r.get("deliveries") or "[]")
+    if not isinstance(history, list):
+        raise ValueError("Повреждена история доставки")
+    now = datetime.datetime.now().astimezone()
+    start = ev["meta"].get("ts")
+    score, color, _ = _pick.reliability(ev)
+    full = ev.get("full")
+    snapshot = {
+        "day": day, "start": start, "model": _model_id(), "cal": cal.CAL_ID, "fm_cal": FULL_SHIFT_ID,
+        "fav": ev["fav"], "dog": ev["dog"], "rel": score, "rel_color": REL_CODES[color],
+        "p20": full[0]["sets"]["2-0"] if full else None,
+        "junior_n": sum((ev.get("junior") or {}).values()), "qual": bool(ev.get("qual")),
+        "picks": [[code, p] for code, _, p in _pick.shown_picks(ev)],
+    }
+    version = hashlib.sha256((json.dumps(snapshot, sort_keys=True) + message).encode()).hexdigest()
+    history.append(dict(snapshot, version=version, status=status, ts=now.isoformat(),
+                        late="?" if start is None else "1" if start <= now.timestamp() else ""))
+    r["deliveries"] = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
+    _save(rows)
+    return True
+
+
+def published_cards(rows: list[dict]) -> list[dict]:
+    """Каждая доставленная версия один раз. Факт со стороны опубликованной фаворитки, прогноз в snapshot."""
+    cards = []
+    for r in rows:
+        deliveries = json.loads(r.get("deliveries") or "[]")
+        seen = set()
+        for d in deliveries:
+            if d["status"] != "sent" or d["version"] in seen:
+                continue
+            seen.add(d["version"])
+            start = datetime.datetime.fromtimestamp(d["start"]).strftime("%H:%M") if d["start"] is not None else ""
+            view = dict(r, late=d["late"], start=start, snapshot=d)
+            if r["fav"] != d["fav"]:
+                if r["dog"] == d["fav"]:
+                    view["fav_won"] = {"1": "0", "0": "1"}.get(r.get("fav_won"), "")
+                    view["result"] = " ".join("-".join(s.split("-")[::-1]) for s in r["result"].split())
+                else:
+                    view["fav_won"] = ""
+            cards.append(view)
+    return cards
+
+
+def _published(rows: list[dict], day: str) -> str:
+    try:
+        cards = published_cards(rows)
+    except (ValueError, KeyError, TypeError):
+        return "⚠ История доставки повреждена. Сверка публикаций невозможна."
+    out = [f"ПРОГНОЗЫ ЗА {day} · доставлено версий: {len(cards)}"]
+    for label, group in _by_time(cards):
+        out.append(f"{label} · {len(group)}")
+        n = hits = 0
+        for view in group:
+            d = view["snapshot"]
+            notes = []
+            for code, p in d["picks"]:
+                hit = pick_hit(dict(view, pick=code))
+                if hit is not None:
+                    n += 1
+                    hits += hit
+                notes.append(f"{_pick.code_text(code)} {p:.0%} " + {True: "✔", False: "✘", None: "—"}[hit])
+            score = view.get("result") or "результата ещё нет"
+            out.append(f"  {d['fav']} — {d['dog']} ({score}) · " + " · ".join(notes))
+        if n:
+            out.append(f"  Опубликованные выборы: зашло {hits} из {n}")
+    return "\n".join(out)
+
+
 def _sent_to_chat(r: dict) -> bool:
     """Проходила ли строка журнала условия чата (pick.chat_ok) — по колонкам rel, rel_color, pick, p20."""
     col = next((c for c, code in REL_CODES.items() if code == (r.get("rel_color") or "")), "")
@@ -560,16 +639,49 @@ def _sent_to_chat(r: dict) -> bool:
     return score is not None and _pick.chat_ok(score, col, bool((r.get("pick") or "").strip()), _fnum_or_none(r.get("p20")))
 
 
-def review_text(rows, day=None, sel_only=True, chat=False):
+def timing(r: dict) -> str:
+    """Время прогноза по журналу. До появления late=? неизвестный старт виден по отсутствию ЧЧ:ММ."""
+    if r.get("late") == "1":
+        return "late"
+    if r.get("late") == "?" or ("start" in r and not re.search(r"\b(?:[01]\d|2[0-3]):[0-5]\d\b", r["start"] or "")):
+        return "unknown"
+    return "early"
+
+
+_TIMES = {"early": "До старта", "late": "После времени старта", "unknown": "Время старта неизвестно"}
+
+
+def _by_time(rows: list[dict]) -> list[tuple[str, list[dict]]]:
+    groups = defaultdict(list)
+    for r in rows:
+        groups[timing(r)].append(r)
+    return [(label, groups[k]) for k, label in _TIMES.items() if groups[k]]
+
+
+def review_text(rows: list[dict], day: str | None = None, sel_only: bool = True, chat: bool = False) -> str:
     """Разбор: прогнозы за день (по умолчанию вчера) против факта + накопленная калибровка. -> текст.
     chat=True (для Telegram): в списке дня только пары, проходившие условия чата; накопленное — по всем, как раньше."""
     day = day or (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
     d = datetime.date.fromisoformat(day)
     pick = [r for r in rows if r["match_day"] == day and (not sel_only or _is_sel(r["verdict"]))]
     if chat:
+        logged = [r for r in rows if r["match_day"] == day and r.get("deliveries")]
+        if logged:
+            return _published(logged, day)
         pick = [r for r in pick if _sent_to_chat(r)]
     who = "по условиям чата" if chat else "кандидаты отбора"
     out = [f"ПРОГНОЗЫ ЗА {DAY_RU[d.weekday()]} {d.strftime('%d.%m')}: {len(pick)} ({who})"]
+    if chat and pick:
+        out.append("Архив по условиям отбора. Доставка не подтверждена.")
+    for label, group in _by_time(pick):
+        out.append(f"{label} · {len(group)}")
+        out += _day_lines(group)
+    out += calib_table(rows, sel_only=sel_only)
+    return "\n".join(out)
+
+
+def _day_lines(pick: list[dict]) -> list[str]:
+    out = []
     hits = n = 0
     clvs = []
     for r in sorted(pick, key=lambda r: r.get("start") or ""):
@@ -607,15 +719,21 @@ def review_text(rows, day=None, sel_only=True, chat=False):
     if clvs:
         out.append(f"  CLV (Superbet: кэф утром против кэфа к старту): в среднем {sum(clvs) / len(clvs):+.1%} по {len(clvs)} матчам"
                    " — плюс значит, что бот брал цену лучше рынка")
-    out += calib_table(rows, sel_only=sel_only)
-    return "\n".join(out)
+    return out
 
 
-def calib_table(rows, sel_only=True, edges=(0.0, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01)):
-    """Накоплено: все линии всех матчей с результатом, по корзинам вероятности с поправкой."""
+def calib_table(rows: list[dict], sel_only: bool = True,
+                edges: tuple = (0.0, 0.4, 0.5, 0.6, 0.7, 0.8, 1.01)) -> list[str]:
+    """Основная выборка до старта. Поздние прогнозы и неизвестный старт — отдельные таблицы."""
     done = [r for r in rows if _done(r) and (not sel_only or _is_sel(r["verdict"]))]
-    if not done:
-        return []
+    out = []
+    for label, group in _by_time(done):
+        out.append(f"{label} · {len(group)} с результатом")
+        out.extend(_calib_group(group, edges))
+    return out
+
+
+def _calib_group(done: list[dict], edges: tuple) -> list[str]:
     B = defaultdict(lambda: [0, 0.0, 0.0, 0, 0.0])      # n, сумма прогноза с поправкой, сумма сырого, попаданий, Brier
     for r in done:
         tg = int(r["total_games"])

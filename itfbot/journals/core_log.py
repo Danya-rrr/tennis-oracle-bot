@@ -20,7 +20,7 @@ CORE_COLS = (["run_ts", "match_day", "start", "wd", "prio", "tournament", "qual"
              + [f"p{L:g}" for L in CORE_LINES] + [f"o{L:g}" for L in CORE_LINES]
              + ["quotes", "best", "best_kind", "best_key", "best_odds", "edge", "edge_lo", "stake", "pos", "neg", "data", "excl",
                 "total_games", "fav_margin", "set1", "result"]
-             + ["junior_n", "result_id"])                 # сума юніорських матчів пари в оцінці (рішення власника 08.12.2026); порожньо — немає
+             + ["result_id", "junior_n"])                 # сума юніорських матчів пари в оцінці (рішення власника 08.12.2026); порожньо — немає
 
 
 def _read_core_log():
