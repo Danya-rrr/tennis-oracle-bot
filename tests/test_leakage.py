@@ -1,8 +1,10 @@
-"""Відсутність витоку майбутніх даних: Core Engine (PSR, профілі, ознаки), відсічка cutoff і model.build(until=)."""
-import contextlib, copy, csv, datetime, io, json, os, unittest
+"""Відсутність витоку майбутніх даних: Core Engine (PSR, профілі, ознаки), відсічка cutoff, model.build(until=) і
+бектести та калібровки, чий прогноз має бачити лише відомі до матчу результати (known)."""
+import argparse, contextlib, copy, csv, datetime, importlib, io, json, os, sys, unittest
+from unittest import mock
 
-from helpers import COLS, TmpCase, make_rows, write_db
-from itfbot import cutoff
+from helpers import COLS, ROOT, TmpCase, make_rows, run_cli, write_db
+from itfbot import cutoff, known, tails
 from itfbot.core.distributions import CoreCollector
 from itfbot.data import load_matches
 from itfbot.model import build
@@ -99,6 +101,161 @@ class CoreFeaturesNoLeak(TmpCase):
         walk(matches, col.hook)
         self.assertEqual(col.nfit, sum(1 for d in col.D if d < cut))
         self.assertLess(col.nfit, len(col.D))
+
+
+class SameWeekOutcome(TmpCase):
+    """Результат того ж турнірного тижня ще не відомий: від нього не залежать бектести й калібровки.
+
+    Останній тиждень бази має зняття досвідчених гравчинь проти дебютанток (Q1, у порядку рядків — перші). Самі вони не
+    оцінюються: немає тоталу, у дебютантки менше 5 матчів. Змінюємо лише переможницю цих матчів (половина гравчинь
+    виграє, половина програє: однаковий зсув усіх рейтингів не змінив би прогнозів)."""
+
+    def outputs(self, run, by_score=False):
+        """Два прогони run. by_score: міняється лише рахунок (Elo однаковий), інакше — переможниця зняття."""
+        rows = weekly_rows()
+        last = max(r["tourney_date"] for r in rows[2024])
+        week = [r for r in rows[2024] if r["tourney_date"] == last]
+        players = sorted({n for r in week for n in (r["winner_name"], r["loser_name"])})
+        out = []
+        for flip in (False, True):
+            db = copy.deepcopy(rows)
+            for i, p in enumerate(players):
+                pair = (p, f"Newbie Debut{i}")
+                score = ("7-6 7-6" if flip else "6-0 6-0") if by_score else "3-0 RET"
+                direct = i % 2 == (0 if by_score else flip)
+                db[2024].append(_row(last, *(pair if direct else pair[::-1]), score, tid=f"{last}-new", rd="Q1"))
+            write_db(self.path("data"), db)
+            out.append(run(int(last), len(week)))
+        return out
+
+    def cli(self, *argv):
+        code, out, err = run_cli(*argv)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def tool(self, name, *argv):
+        with mock.patch.object(sys, "path", [os.path.join(ROOT, "tools"), *sys.path]):
+            mod = importlib.import_module(name)
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", [name, *map(str, argv)]), contextlib.redirect_stdout(out):
+            mod.main()
+        return out.getvalue()
+
+    def test_backtest(self):
+        a, b = self.outputs(lambda last, n: self.cli("backtest", "--test-fraction", "0.01"))
+        self.assertIn("log loss", a)
+        self.assertEqual(a, b)
+
+    def test_backtest_totals(self):
+        a, b = self.outputs(lambda last, n: self.cli("backtest-totals", "--test-fraction", "0.01"))
+        self.assertEqual(a, b)
+
+    def test_simulate(self):
+        a, b = self.outputs(lambda last, n: self.cli("simulate", "--eval-from", last))
+        self.assertIn("Симуляція", a)
+        self.assertEqual(a, b)
+
+    def test_backtest_core_features(self):
+        from itfbot import backtest_core
+        ns = argparse.Namespace(tune_from=20230601, eval_from=20240101)
+
+        def run(last, n):
+            col = backtest_core._prepare(ns).col
+            return last, list(col.D), list(col.X), list(col.O), list(col.SC)
+        a, b = self.outputs(run)
+        self.assertIn(a[0], a[1])
+        self.assertEqual(a, b)
+
+    def test_core_state_separately_from_elo(self):
+        """Рахунок не змінює Elo, тож різниця могла б прийти лише зі стану Core (PSR, форма, профілі)."""
+        from itfbot import backtest_core
+        ns = argparse.Namespace(tune_from=20230601, eval_from=20240101)
+
+        def run(last, n):
+            col = backtest_core._prepare(ns).col
+            pairs = [i for i, d in enumerate(col.D) if d == last and min(col.O[i * 10 + 5:i * 10 + 7]) >= 5]
+            return [list(col.X[i * col.K:(i + 1) * col.K]) for i in pairs]
+        a, b = self.outputs(run, by_score=True)
+        self.assertGreater(len(a), 30)
+        self.assertEqual(a, b)
+
+    def test_audit_calibration(self):
+        a, b = self.outputs(lambda last, n: self.tool("audit_calibration", "--test-from", last))
+        self.assertRegex(a, r"усі матчі: n= +\d+ \| прогноз")
+        self.assertEqual(a, b)
+
+    def test_markets_calib(self):
+        def run(last, n):
+            return self.tool("markets_calib", "--train-before", 20240601, "--fit-from", 20240601, "--fit-to", last,
+                             "--test-to", 20250101)
+        a, b = self.outputs(run)
+        self.assertIn("вибрано на підборі", a)
+        self.assertEqual(a, b)
+
+
+class KnownWalk(unittest.TestCase):
+    @staticmethod
+    def m(date, w, l, rd="R32", fs=False, total=16, **kw):
+        return {"date": date, "w": w, "l": l, "rd": rd, "fs": fs,
+                "src": "wta_matches_fs_x.csv" if fs else "wta_matches_2024.csv", "date_precision": "day" if fs else "week",
+                "surface": "Hard", "tour": "W", "bo": 3, "total": total, "ret": False, "lvl": "15", "gw": 12,
+                "gl": total - 12, "sets": [(6, 2), (6, total - 14)], "itf": True, **kw}
+
+    def test_order_and_known_results(self):
+        seen = []
+        ms = [self.m(20240304, "a", "x"), self.m(20240304, "a", "q", rd="Q1"), self.m(20240306, "a", "y", fs=True),
+              self.m(20240307, "a", "z", fs=True), self.m(20240311, "a", "v")]
+        known.walk(ms, lambda m, elo, tot, p: seen.append((m["l"], elo.n["a"])))
+        # кваліфікація — за 2 дні до дати рядка; 07.03 відомий лише матч 06.03; 11.03 — усе
+        self.assertEqual(seen, [("q", 0), ("x", 0), ("y", 0), ("z", 1), ("v", 4)])
+
+    def test_same_as_ratings_walk_when_every_result_is_known(self):
+        import random
+        rnd = random.Random(3)
+        names = [f"p{i}" for i in range(12)]
+        ms = [self.m(int(_ymd(datetime.date(2024, 1, 1), i)), *rnd.sample(names, 2), fs=True, total=rnd.randint(14, 19))
+              for i in range(300)]
+
+        def record(fn, col):
+            rec = []
+
+            def hook(m, elo, tot, p):
+                rec.append((p, tot.p_under_base("W", 3, 15.5), tot.shift(m["w"], m["l"])))
+                col.hook(m, elo, tot, p)
+            fn(ms, hook)
+            return rec, list(col.X), list(col.O)
+        self.assertEqual(record(walk, CoreCollector(with_scores=True)),
+                         record(known.walk, known.KnownCollector(with_scores=True)))
+
+    def test_core_waits_for_matches_and_walkovers(self):
+        col = known.KnownCollector(wo=[(20240304, "y", "a", "W")])
+        rows = [self.m(20240304, "a", "x"), self.m(20240304, "a", "x"), self.m(20240305, "b", "c", fs=True),
+                self.m(20240311, "b", "d"), self.m(20240408, "b", "e")]
+        state = []
+
+        def hook(m, elo, tot, p):
+            col.hook(m, elo, tot, p)
+            pr = col.C.prof.get("a")
+            state.append((pr[0], pr[19]) if pr else None)           # P_N, P_WO
+        known.walk(rows, hook)
+        self.assertEqual(state, [None, None, None, (1, 0), (1, 1)])
+        self.assertEqual(col.C.dups, 1)                              # повтор рядка знайдено ще до того, як матч відомий
+
+    def test_collector_refuses_row_order_of_ratings_walk(self):
+        col = known.KnownCollector()
+        col.C.apply_known(0)
+        col.C.observe(self.m(20240304, "a", "x"), datetime.date(2024, 3, 4).toordinal())
+        col.C.apply_known(datetime.date(2024, 4, 1).toordinal())
+        with self.assertRaises(tails.LeakageError):
+            walk([self.m(20240304, "b", "x")], col.hook)
+
+    def test_embargo_covers_every_lag(self):
+        first = 20240304
+        start = min(known.span(self.m(first, "a", "b", rd="Q1"))[0], known.span(self.m(first, "a", "b", fs=True))[0])
+        last = int(_ymd(_day(known.train_hi(first)), -1))
+        manual = self.m(last, "a", "b", fs=True, src="wta_matches_fs_manual_1.csv", date_precision="week")
+        for m in (self.m(last, "a", "b", lvl="G"), self.m(last, "a", "b", lvl="PM"), self.m(last, "a", "b"), manual):
+            self.assertLess(known.span(m)[1], start)
 
 
 class RowClass(unittest.TestCase):

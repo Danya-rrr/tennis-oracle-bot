@@ -90,21 +90,25 @@ class Row:
     m_l: int
 
 
+def span(m: dict) -> tuple[int, int]:
+    """(самый ранний день матча, день, когда результат точно известен), ординалы; правило — в начале модуля."""
+    d = _ord(m["date"])
+    if m["fs"]:
+        cls = import_class(m.get("src", ""), m.get("date_precision"))
+        lag = 0 if cls == "X" else CLASS_L[cls]
+    else:
+        lag = SACK_LAG_2W if m.get("lvl") in ("G", "PM") else SACK_LAG
+    return d - (QUAL_EARLY if lag and m.get("rd") in QUAL_ROUNDS else 0), d + lag
+
+
 def events(ms: Iterable[dict], wo: Iterable[tuple]) -> list[Event]:
     out = []
     for m in ms:
         if m["tour"] != "W":
             continue
-        d = _ord(m["date"])
-        qual = m.get("rd") in QUAL_ROUNDS
-        if m["fs"]:
-            cls = import_class(m.get("src", ""), m.get("date_precision"))
-            lag = 0 if cls == "X" else CLASS_L[cls]
-        else:
-            lag = SACK_LAG_2W if m.get("lvl") in ("G", "PM") else SACK_LAG
-        start = d - (QUAL_EARLY if qual and lag else 0)
-        out.append(Event(start, d + lag, m["w"], m["l"], m["surface"], bool(m["ret"]), False,
-                         qual, bool(m.get("itf")), _week(d)))
+        start, known_by = span(m)
+        out.append(Event(start, known_by, m["w"], m["l"], m["surface"], bool(m["ret"]), False,
+                         m.get("rd") in QUAL_ROUNDS, bool(m.get("itf")), _week(_ord(m["date"]))))
     for date, w, l, tour in wo:
         if tour == "W":
             d = _ord(int(date))

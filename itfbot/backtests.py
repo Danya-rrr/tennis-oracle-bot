@@ -1,10 +1,12 @@
-"""Старі walk-forward тести і симуляція ставок: backtest, backtest-totals, simulate, tune."""
+"""Старі walk-forward тести і симуляція ставок: backtest, backtest-totals, simulate, tune.
+Стан для прогнозу — лише з результатів, відомих до можливого початку матчу (known.walk)."""
 import math, sys, zlib
 from collections import defaultdict
 
 from .config import DEFAULT_TAX, TENDENCY_K
 from .data import load_training
-from .ratings import Totals, walk
+from .known import walk
+from .ratings import Totals
 from .util import _ll
 
 
@@ -15,11 +17,10 @@ def backtest(test_fraction):
     split = int(len(matches) * (1 - test_fraction))
     st = {"ll": 0.0, "br": 0.0, "hit": 0, "n": 0, "llr": 0.0, "nr": 0}
     bins = defaultdict(lambda: [0, 0.0, 0])
-    idx = {"i": 0}
+    tested = {id(m) for m in matches[split:]}               # known.walk іде за днем початку, а не за порядком рядків
 
     def hook(m, elo, tot, p_fav):
-        i = idx["i"]; idx["i"] += 1
-        if i < split or elo.n[m["w"]] < 5 or elo.n[m["l"]] < 5:
+        if id(m) not in tested or elo.n[m["w"]] < 5 or elo.n[m["l"]] < 5:
             return
         flip = (zlib.crc32(f'{m["w"]}|{m["l"]}|{m["date"]}'.encode()) & 1) == 1
         a, b, y = (m["l"], m["w"], 0) if flip else (m["w"], m["l"], 1)
@@ -51,13 +52,12 @@ def backtest_totals(test_fraction):
     if sum(1 for m in matches if m["total"] is not None) < 300:
         sys.exit("Замало матчів із повним рахунком для бектесту тоталів")
     split = int(len(matches) * (1 - test_fraction))
-    idx = {"i": 0}
+    tested = {id(m) for m in matches[split:]}
     S = {"n": 0, "ll": 0.0, "llb": 0.0}
     bins = defaultdict(lambda: [0, 0.0, 0])
 
     def hook(m, elo, tot, p_fav):
-        i = idx["i"]; idx["i"] += 1
-        if i < split or m["total"] is None or m["ret"] or elo.n[m["w"]] < 5 or elo.n[m["l"]] < 5:
+        if id(m) not in tested or m["total"] is None or m["ret"] or elo.n[m["w"]] < 5 or elo.n[m["l"]] < 5:
             return
         b = Totals.pbin(p_fav)
         key = tot.key(m["tour"], m["surface"], b, m["bo"])
@@ -99,18 +99,17 @@ def _start_index(matches, eval_from, fraction):
 
 def eval_totals(matches, start_idx, k=TENDENCY_K, margin=0.06, tax=DEFAULT_TAX, thr=0.03,
                 offsets=(-1, 0, 1), min_key_n=300, scale=1.0, book="elo"):
-    """Walk-forward: модель бачить лише матчі ДО кожного тестового матчу.
+    """Walk-forward: модель бачить лише результати, відомі до можливого початку кожного тестового матчу.
     book='base': 'букмекер' = середній розподіл по туру (не знає ні гравців, ні сили фаворита).
     book='elo' : 'букмекер' = розподіл за силою фаворита (Elo), але без знання окремих гравців. СУВОРІШЕ.
     Ставимо на сторону, де модель бачить edge > thr (після податку)."""
     S = {"n": 0, "ll": 0.0, "llb": 0.0, "matches": 0}
     bets = []
     cal = defaultdict(lambda: [0, 0.0, 0])
-    idx = {"i": 0}
+    tested = {id(m) for m in matches[start_idx:]}
 
     def hook(m, elo, tot, p_fav):
-        i = idx["i"]; idx["i"] += 1
-        if i < start_idx or m["total"] is None or m["ret"] or elo.n[m["w"]] < 5 or elo.n[m["l"]] < 5:
+        if id(m) not in tested or m["total"] is None or m["ret"] or elo.n[m["w"]] < 5 or elo.n[m["l"]] < 5:
             return
         b = Totals.pbin(p_fav)
         key = tot.key(m["tour"], m["surface"], b, m["bo"])

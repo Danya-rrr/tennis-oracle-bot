@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Поправка повного розкладу ринків (T-028): зсув очікуваної частки геймів u -> u − δ перед вибором схожих матчів.
 
-Хронологічно, без витоку: модель частки геймів і розподіли — лише з матчів до --train-before. δ підбирається на матчах
+Хронологічно, без витоку: модель частки геймів і розподіли — лише з матчів до --train-before, ознаки матчу — лише з
+результатів, відомих до його можливого початку (itfbot/known.py). δ підбирається на матчах
 [--fit-from, --fit-to) за середнім log loss усіх ринків розкладу (рівна вага ринку), перевіряється на [--fit-to, --test-to).
 Лише пари з розривом (u ≥ 0.64, фаворитка відома), як у відборі. Тотали «менше» тут не оцінюються: для них calibration.KNOTS.
 
@@ -15,9 +16,9 @@ sys.path.insert(0, ROOT)
 
 from itfbot.config import NO                                                       # noqa: E402
 from itfbot.core import markets as MK                                              # noqa: E402
-from itfbot.core.distributions import CoreCollector, _cls, _core_fit, core_bins_build, core_dist   # noqa: E402
+from itfbot.core.distributions import _cls, _core_fit, core_bins_build, core_dist   # noqa: E402
 from itfbot.data import load_training                                              # noqa: E402
-from itfbot.ratings import walk                                                    # noqa: E402
+from itfbot.known import KnownCollector, train_hi, walk                            # noqa: E402
 
 GRID = tuple(round(0.005 * k, 3) for k in range(13))        # δ = 0 … 0.06
 U_MIN = 0.64
@@ -75,17 +76,18 @@ def main():
     wo = []
     matches = load_training(wo_out=wo)
     itf_only = sum(1 for m in matches if m["tour"] == "W" and m["itf"]) >= 50000
-    col = CoreCollector(fit_before=a.train_before, wo=wo, itf_only=itf_only)
+    col = KnownCollector(fit_before=train_hi(a.train_before), wo=wo, itf_only=itf_only)
     walk(matches, col.hook)
     K = col.K
     w = _core_fit(col.XtX, col.Xty, list(range(K)))
     if w is None or col.nfit < 3000:
         sys.exit("замало матчів до --train-before")
-    bins = core_bins_build(col, w, hi=a.train_before)
+    bins = core_bins_build(col, w, hi=train_hi(a.train_before))
     fit, test = [], []
+    fit_hi = train_hi(a.fit_to)                             # результат матчу підбору має бути відомий до перевірки
     for i in range(len(col.D)):
         d = col.D[i]
-        if d < a.fit_from or d >= a.test_to:
+        if d < a.fit_from or d >= a.test_to or fit_hi <= d < a.fit_to:
             continue
         s = min(max(0.5 + sum(wk * xk for wk, xk in zip(w, col.X[i * K:(i + 1) * K])), 0.03), 0.97)
         o = col.O[i * NO:(i + 1) * NO]

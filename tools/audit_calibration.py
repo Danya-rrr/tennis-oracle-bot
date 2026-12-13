@@ -2,6 +2,7 @@
 """Аудит якості імовірностей Core Engine на історії: Brier, log loss, калібровка, розрізи, стабільність у часі.
 
 Хронологічно: модель і розподіли навчаються лише на матчах ДО --test-from, оцінюються матчі від --test-from (і до --test-to).
+Ознаки матчу — лише з результатів, відомих до його можливого початку (itfbot/known.py).
 Порогів і параметрів не підбирає. Історичних кефів ITF у базі немає, тому гроші (ROI, CLV) тут НЕ рахуються:
 для кожного ринку показано «беззбитковий кеф» = кеф, нижче якого ставка мінусова при спостережуваній частоті.
 
@@ -14,13 +15,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from itfbot.config import CORE_HCP, CORE_LINES, NO         # noqa: E402
-from itfbot.core.distributions import CoreCollector, _cls, _core_fit, _mkt_p, _mkt_push, core_bins_build, core_dist   # noqa: E402
+from itfbot.core.distributions import _cls, _core_fit, _mkt_p, _mkt_push, core_bins_build, core_dist   # noqa: E402
 from itfbot.core import markets as _markets                 # noqa: E402
 from itfbot.data import load_training                      # noqa: E402
-from itfbot.ratings import walk                            # noqa: E402
+from itfbot.known import KnownCollector, train_hi, walk    # noqa: E402
 
 
-class MetaCollector(CoreCollector):
+class MetaCollector(KnownCollector):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.meta = []
@@ -68,13 +69,13 @@ def main():
     wo = []
     matches = load_training(wo_out=wo)
     itf_only = sum(1 for m in matches if m["tour"] == "W" and m["itf"]) >= 50000
-    col = MetaCollector(fit_before=a.test_from, with_scores=False, wo=wo, itf_only=itf_only)
+    col = MetaCollector(fit_before=train_hi(a.test_from), with_scores=False, wo=wo, itf_only=itf_only)
     walk(matches, col.hook)
     K = col.K
     w = _core_fit(col.XtX, col.Xty, list(range(K)))
     if w is None or col.nfit < 3000:
         sys.exit("замало матчів до --test-from")
-    bins = core_bins_build(col, w, hi=a.test_from)
+    bins = core_bins_build(col, w, hi=train_hi(a.test_from))
     cache = {}
     res = defaultdict(list)                                  # ринок -> [(p, push, outcome, meta, дата, клас, частка)]
     for i in range(len(col.D)):
