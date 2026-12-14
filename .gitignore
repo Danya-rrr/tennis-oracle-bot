@@ -30,6 +30,7 @@ __pycache__/
 /research.csv
 /research_add*.csv
 /live_log.csv
+/watch_seen.json
 /picks_log.csv
 /odds_history.csv
 /odds_oddspapi.csv

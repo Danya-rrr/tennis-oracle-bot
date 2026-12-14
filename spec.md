@@ -5,7 +5,8 @@
 ## 1. Назначение и границы
 
 Для пар «сильная против слабой» в женских ITF бот оценивает вероятность низкого тотала геймов, сравнивает с кэфом после польского
-налога и показывает, с какого кэфа ставка имеет смысл. Ставки человек делает сам. Бот не заходит на сайты контор.
+налога и показывает, с какого кэфа ставка имеет смысл. Ставки человек делает сам. Бот не входит
+на сайты контор и ничего там не нажимает; единственное чтение — публичные страницы Betclic в `watch` (14.12.2026).
 
 Сейчас запускается вручную на домашнем компьютере (Windows), раз утром; VPS-комплект готов, но не используется.
 
@@ -30,6 +31,7 @@
 | Apify `sports-odds-lab~tennis-odds-results` | матчи игроков и история кэфов (`fill`) | то же | $0.005 матч; потолок `--fill-usd` / `--usd`; без `--yes` только смета; игрока не чаще раза в 21 день |
 | Cito API | результаты ITF Women, есть квалификация | `.cito_key` / `CITO_API_KEY` | бесплатно: 500 кредитов в месяц, история 30 дней; потолок на запуск и неприкосновенный остаток |
 | OddsPapi `/v4` | кэфы Superbet (ставка) и Pinnacle (справедливая цена), запасное расписание | `.oddspapi_key` / `ODDSPAPI_KEY` | ≈ 250 запросов в месяц, внутренний потолок 240; без сверки `/account` платный запрос не уходит |
+| Betclic, `/live` (при > 30 матчах ещё `/tenis-stennis`) | `watch`: какие матчи идут | — | бесплатно, без входа; опрос раз в 60 с (не чаще 30 с), `User-Agent: itf-bot`; `robots.txt` закрывает только адреса с `?`; 401/403 — остановка |
 | Telegram Bot API | сообщения | `.telegram_token`, `.telegram_chat` | бесплатно; части ≤ 3800 символов |
 | Архив Jeff Sackmann (GitHub) | историческая база (`download`) | — | оригинальный репозиторий отдаёт 404 (30.11.2026); `data/` и `download` — зеркало `Aneeshers/tennis-sackmann-archive` (`config.SACKMANN_BASE`, переменная `SACKMANN_BASE`; только женские файлы); лицензия CC BY-NC-SA 4.0 (некоммерческая) |
 
@@ -48,7 +50,7 @@ Cito и списку матчей OddsPapi — в консоль; нет `bookma
 ### Слои (зависимости идут вниз)
 ```
 itf_bot.py -> itfbot/cli.py
-  команды:     auto, research, research_names, itf_page, names_check, core_cmds, analysis, backtests, backtest_core, known, tails, basic_cmds, preflight
+  команды:     auto, research, research_names, itf_page, names_check, core_cmds, analysis, backtests, backtest_core, known, tails, basic_cmds, preflight, watch
   журналы:     journals/{core_log, positions, predictions}
   интеграции:  integrations/{apify, cito, flashscore, oddspapi, telegram}
   движок:      core/{state, scoring, distributions, markets, match}
@@ -105,6 +107,7 @@ itf_bot.py -> itfbot/cli.py
 | `integrations/*` | Apify, Cito, импорт Flashscore, OddsPapi (квота, `recheck`), Telegram |
 | `journals/*` | три CSV-журнала и их разбор; `journals/resmatch.py` — общее сопоставление строк журнала с результатом базы (`fill_results`, `pos-result --auto`, `core-review`): ближайший по дате матч в окне ±3 дня, один матч на группу строк одной пары и дня; строки, у которых результат уже записан, занимают свой матч и в следующих запусках (иначе строка D перенесённого матча получала результат строки D+1 вторым запуском; 11.12.2026); позиции на сегодняшние и будущие матчи не рассчитываются |
 | `preflight` | готовность без сети |
+| `watch` | уведомление о начале матча женского ITF, в том числе квалификации: опрос страницы лайва Betclic, прогноз пары из `predictions.csv`; кэфы не читает, журналы не меняет |
 
 ### Сопоставление имён
 - `util.same_player` (журнал, отсев дублей импорта, `tools/import_wta.py`): общая фамилия, инициалы — первые буквы слов другого
@@ -582,10 +585,22 @@ eFortuna из решений исключена.
 
 | Группа | Команды |
 |---|---|
-| ежедневные | `auto [--prepare]`, `forecast`, `core`, `card`, `analyze`, `recheck`, `research` |
+| ежедневные | `auto [--prepare]`, `forecast`, `core`, `card`, `analyze`, `recheck`, `watch`, `research` |
 | журналы | `pred-review`, `core-review`, `pos`, `pos-result`, `pos-review` |
 | база и модель | `download`, `build`, `import-flashscore`, `research-add [--junior]`, `research-itf`, `cito`, `fill`, `find`, `alias`, `name-link`, `names-check`, `data-quality` |
 | проверки | `backtest-core`, `backtest-tails`, `backtest`, `backtest-totals`, `simulate`, `tune`, `preflight`, `odds-test`, `tg-test` |
+
+`watch [--telegram] [--qual] [--mine] [--interval 60] [--hours N] [--once]` — работает до Ctrl+C и сообщает о каждом матче
+женского ITF (одиночный), как только он появился в лайве Betclic: время начала в расписании не используется, поэтому переносы
+не мешают. Данные — JSON, встроенный в страницу (`ng-state`). `--qual` — только квалификация, `--mine` — только пары с прогнозом
+в `predictions.csv` (±3 дня, без результата, обе гравчини по `same_player` и `name_links.csv`; другая транслитерация без
+`name-link` — «прогноза нет», а с `--mine` матч пропускается). ⭐ и главный выбор — только у отобранных пар, прошедших
+`pick.chat_ok`, как утром в чате. Матч отмечается в `watch_seen.json` только после
+успешной отправки, перезапуск не повторяет; без `--telegram` — просмотр, файл не меняется. Сбой источника: пауза растёт до
+10 минут, после 5 сбоев подряд или при паузе от 10 минут — одно сообщение в Telegram и ещё одно при восстановлении. Нет блока
+матчей или нужных полей у большинства матчей — тоже сбой; новое название женских турниров (без «ITF») выглядело бы как «0 матчей». Ограничения: матча, которого Betclic не даёт в лайв, бот не увидит; полнота списка проверена при 30
+матчах (при большем числе дополнительно читается страница тенниса). Отклонено 14.12.2026: Polymarket (с сети владельца
+не открывается), API лайва ITF (отвечает скриптам 403).
 
 `research [расписание.json]` (по умолчанию `schedule.json`; `--min-share`, `--min-score`; `--usd` и `--fresh-days` — только для
 сметы, ничего не запускается) печатает пары и пробелы, переписывает `research.csv` и, если нет, создаёт пустой
@@ -648,6 +663,7 @@ Jang»).
 | `match_xref.jsonl`, `match_xref.jsonl.lock` | `matchid` | соответствия матчей, только дописывание, цепочка SHA-256; `ledger.append_record` и `matchid.register`/`resolve` идут под `journal_lock`, иначе два процесса форкают цепочку |
 | `aliases.csv` | `alias` | написание конторы → имя в базе |
 | `name_links.csv` | `name-link` (единственный записыватель, `atomic_write`; Excel-разделитель `;`, BOM и концы строк сохраняются) | `name, base_name, decision (same/other), date`; читают `core_resolve_*`, подсказки, `research-add`/`research-itf`, `build` (`merge_copies`) |
+| `watch_seen.json` | `watch --telegram` | id матчей Betclic, о начале которых уже сообщено (хранятся 3 дня) |
 | `betclic_odds.csv` | владелец (вручную, с 07.12.2026) | линии Betclic у матчей бота для сравнения с рынком; код не читает |
 
 **Инварианты.** Прогноз фиксируется в момент записи; после результата строка не меняется. Матч, впервые попавший в журнал после

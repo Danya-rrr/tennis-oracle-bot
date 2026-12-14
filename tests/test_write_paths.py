@@ -56,6 +56,7 @@ REVIEWED = {
     "itfbot/util.py:atomic_write": "допоміжна",
     "itfbot/util.py:file_lock": "файл блокування",
     "itfbot/util.py:publish_new": "допоміжна",
+    "itfbot/watch.py:save_seen": "watch_seen.json у корені (atomic_write): id матчів, про які вже повідомлено",
 }
 WRITE_FUNCS = {"replace", "rename", "remove", "unlink", "copy", "copy2", "copyfile", "move", "rmtree", "truncate", "link"}
 

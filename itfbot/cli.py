@@ -15,6 +15,7 @@ ITF value bot (тільки stdlib, Python 3.12+). Бот НЕ робить ст
   card          - картка одного матчу: профілі, PSR, оцінка по 10 категоріях, прогноз з поправкою; --quote — кефи кількох контор
   analyze       - заключення по матчу без ставок: ймовірності, ринок без маржі, EV з похибкою, мінімальний кеф, умови відмови
   recheck       - ще раз запитати кефи кандидатів, що стартують у найближчі години
+  watch         - стежить за лайвом Betclic і повідомляє, щойно почався матч жіночого ITF (зокрема кваліфікація); --telegram
   research      - без мережі: пари вище середнього в розкладі й пробіли даних про гравчинь -> research.csv
 
 ЖУРНАЛИ:
@@ -80,6 +81,7 @@ from .preflight import preflight_cmd
 from .research import FRESH_DAYS, research_add_cmd, research_cmd
 from .tails import backtest_tails_cmd
 from .util import start_from, utf8_stdio
+from .watch import watch_cmd
 
 
 # ---------- спільні групи аргументів ----------
@@ -251,6 +253,16 @@ def _add_recheck(sub):
     p.add_argument("--telegram", action="store_true", help="надіслати знайдені ставки в Telegram")
 
 
+def _add_watch(sub):
+    p = _command(sub, "watch", watch_cmd, help="сповіщення про початок матчів жіночого ITF за лайвом Betclic (без кефів і ставок)")
+    p.add_argument("--telegram", action="store_true", help="надсилати в Telegram (без цього — лише друк)")
+    p.add_argument("--qual", action="store_true", help="лише кваліфікація")
+    p.add_argument("--mine", action="store_true", help="лише матчі, для яких є прогноз у predictions.csv")
+    p.add_argument("--interval", type=int, default=60, help="секунд між опитуваннями (не менше 30), за замовч. 60")
+    p.add_argument("--hours", type=positive, help="зупинитися через стільки годин; за замовч. — до Ctrl+C")
+    p.add_argument("--once", action="store_true", help="одне опитування і вихід")
+
+
 def _add_research(sub):
     p = _command(sub, "research", research_cmd, help="пари вище середнього і пробіли даних про гравчинь (без мережі)")
     p.add_argument("file", nargs="?", help="JSON розкладу; за замовчуванням schedule.json від останнього auto")
@@ -384,7 +396,7 @@ def _add_checks(sub):
 def build_parser():
     ap = argparse.ArgumentParser(description="ITF value bot (Core Engine)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for add in (_add_auto, _add_forecast, _add_core, _add_card, _add_analyze, _add_recheck, _add_research, _add_journals, _add_data,
+    for add in (_add_auto, _add_forecast, _add_core, _add_card, _add_analyze, _add_recheck, _add_watch, _add_research, _add_journals, _add_data,
                 _add_checks):
         add(sub)
     return ap
