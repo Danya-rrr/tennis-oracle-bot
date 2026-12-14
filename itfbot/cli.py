@@ -254,13 +254,15 @@ def _add_recheck(sub):
 
 
 def _add_watch(sub):
-    p = _command(sub, "watch", watch_cmd, help="сповіщення про початок матчів жіночого ITF за лайвом Betclic (без кефів і ставок)")
+    p = _command(sub, "watch", watch_cmd, help="сповіщення про початок матчів жіночого ITF за лайвом Polymarket або Betclic (без кефів і ставок)")
     p.add_argument("--telegram", action="store_true", help="надсилати в Telegram (без цього — лише друк)")
     p.add_argument("--qual", action="store_true", help="лише кваліфікація")
     p.add_argument("--mine", action="store_true", help="лише матчі з розкладу (schedule.json) або з прогнозом у predictions.csv")
     p.add_argument("--interval", type=int, default=60, help="секунд між опитуваннями (не менше 30), за замовч. 60")
     p.add_argument("--hours", type=positive, help="зупинитися через стільки годин; за замовч. — до Ctrl+C")
     p.add_argument("--once", action="store_true", help="одне опитування і вихід")
+    p.add_argument("--source", choices=("gamma", "betclic"), default="gamma",
+                   help="звідки брати лайв: Polymarket Gamma (за замовч., з Польщі — лише через VPN) або сторінка Betclic")
 
 
 def _add_research(sub):

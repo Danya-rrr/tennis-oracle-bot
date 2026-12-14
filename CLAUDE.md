@@ -13,7 +13,7 @@
 python itf_bot.py auto --prepare --telegram                 # утро, шаг 1: пары и пробелы данных (сеть)
 python itf_bot.py forecast --oddspapi --telegram            # утро, шаг 2 после ручного ввода: прогнозы (сеть, платно)
 python itf_bot.py auto --oddspapi --fill-usd 1 --telegram   # запасной путь одной командой (сеть, платно)
-python itf_bot.py watch --telegram                          # уведомления о начале матчей по лайву Betclic (сеть, до Ctrl+C)
+python itf_bot.py watch --telegram                          # уведомления о начале матчей по Polymarket Gamma (VPN, сеть, до Ctrl+C)
 python itf_bot.py build                                     # data/ -> model.json, dq.json
 python itf_bot.py card "A" "B" --lines "15.5=2.11"          # карточка матча
 python itf_bot.py <команда> --help                          # все команды; список в начале itfbot/cli.py

@@ -1,9 +1,10 @@
-"""watch: уведомление о начале матчей женского ITF (в том числе квалификации) по открытой странице Betclic /live.
+"""watch: уведомление о начале матчей женского ITF (в том числе квалификации).
 
-Квалификацию контора показывает только в лайве, а время начала постоянно переносят: сигналом служит само появление матча
-в лайве, а не расписание. Публичные страницы без входа и без ставок; robots.txt закрывает только адреса с «?»
-(14.12.2026). Если сайт отказывает (401/403), наблюдение останавливается: отказ не обходим. Кэфы не читаются, прогноз
-берётся из predictions.csv.
+Источник по умолчанию — открытый API Polymarket Gamma (решение владельца 14.12.2026): серия ITF, у идущего матча есть
+live, счёт и startTime. Из Польши он доступен только через VPN владельца; бот блокировку не обходит. Запасной источник — открытая
+страница Betclic /live (--source betclic). Время начала постоянно переносят: сигналом служит сам признак «идёт», а не
+расписание. Без входа, без ключей и без ставок; цены и кэфы не читаются, прогноз берётся из predictions.csv. Если сервис
+отказывает (401/403), наблюдение останавливается: отказ не обходим.
 """
 import argparse, csv, datetime, gzip, http.client, json, os, re, sys, time, urllib.error, urllib.request, zlib
 from collections.abc import Callable
@@ -19,17 +20,23 @@ from .name_links import Links, is_other, load_links_safe, same_as
 from .util import (LockTimeout, _fnum, atomic_write, file_lock, fold_words, journal_lock, parse_start_ts, redact,
                    same_player, translit_match)
 
+GAMMA_URL = "https://gamma-api.polymarket.com/events"
+GAMMA_SERIES = "11634"                                # серия ITF; тег ITF (104923) в /events пуст (14.12.2026)
+GAMMA_PAGE = 100                                      # больше 50 — ответ только в gzip (Accept-Encoding есть в fetch)
+GAMMA_PAGES = 10                                      # потолок страниц за опрос: 1000 событий за PRED_DAYS дней
+GAMMA_FIELDS = ("id", "title")                        # live есть только у начавшихся матчей
 SITE = "https://www.betclic.pl"
 LIVE_URL = SITE + "/live"                             # все виды спорта, только то, что идёт сейчас
 TENNIS_URL = SITE + "/tenis-stennis"  # первые 20 матчей тенниса, лайв сверху: страховка при длинном списке
 LIVE_CHECKED = 30  # при 30 матчах страница отдавала весь лайв; при большем не проверено
 SCHEDULE_FILE = os.path.join(HERE, "schedule.json")  # расписание утреннего auto --prepare
-SEEN_FILE = os.path.join(HERE, "watch_seen.json")     # {id матча Betclic: день уведомления} — чтобы не повторяться
+SEEN_FILE = os.path.join(HERE, "watch_seen.json")     # {id матча источника: день уведомления} — чтобы не повторяться
 SEEN_DAYS = 3
 MIN_INTERVAL = 30                                     # секунд: чаще одну страницу не спрашивать
 MAX_PAUSE = 600
 FAILS_ALERT = 5                                       # столько сбоев подряд — сообщить, что уведомлений сейчас нет
 PRED_DAYS = 3  # прогноз перенесённого матча ищется в стольких днях от сегодняшнего
+JUST_STARTED = 20 * 60                                # секунд от начала: без счёта матч ещё «начался», а не «идёт»
 BATCH = 10                                            # матчей в одном сообщении: короче предела Telegram
 FIELDS = ("matchId", "isLive", "contestants", "competition")
 _COLORS = {v: k for k, v in _pred.REL_CODES.items()}
@@ -58,30 +65,37 @@ class LiveMatch:
     start: str          # ЧЧ:ММ местного времени или ''
     sets: tuple[tuple[str, str], ...]
     points: tuple[str, str]
+    since: float | None = None   # начало (unix-время) — для «начался ли только что», когда счёта нет
 
     @property
     def just_started(self) -> bool:
-        """Идёт первый сет и сыграно не больше одного гейма."""
+        """Идёт первый сет и сыграно не больше одного гейма. Счёта нет вовсе — по времени начала (JUST_STARTED)."""
+        if not self.sets and not any(self.points) and self.since is not None:
+            return time.time() - self.since <= JUST_STARTED
         return len(self.sets) <= 1 and sum(int(x) for s in self.sets for x in s if x.isdigit()) <= 1
 
     @property
     def score(self) -> str:
-        return " ".join(f"{a}:{b}" for a, b in self.sets or (("0", "0"),)) + f" ({self.points[0]}:{self.points[1]})"
+        if not self.sets and not any(self.points):
+            return "нет данных"
+        games = " ".join(f"{a}:{b}" for a, b in self.sets or (("0", "0"),))
+        return games + (f" ({self.points[0]}:{self.points[1]})" if any(self.points) else "")
 
 
 # ---------- источник ----------
-def fetch(url: str) -> str:
+def fetch(url: str, site: str = "Betclic") -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "itf-bot", "Accept-Encoding": "gzip"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             body = r.read()
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
-            raise Refused(f"Betclic отказал в доступе (HTTP {e.code})")
+            raise Refused(f"{site} отказал в доступе (HTTP {e.code})")
         after = str((e.headers or {}).get("Retry-After") or "")
-        raise WatchError(f"HTTP {e.code}", int(after) if after.isdigit() else MAX_PAUSE if e.code == 429 else 0)
+        raise WatchError(f"{site}: HTTP {e.code}", int(after) if after.isdigit() else MAX_PAUSE if e.code == 429 else 0)
     except (http.client.HTTPException, OSError) as e:      # URLError — тоже OSError; обрыв тела ответа — HTTPException
-        raise WatchError(redact(f"нет связи: {e}"))
+        vpn = " (VPN включён?)" if site == "Polymarket" else ""
+        raise WatchError(redact(f"нет связи с {site}{vpn}: {e}"))
     try:
         return (gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body).decode("utf-8")
     except (OSError, EOFError, UnicodeDecodeError, zlib.error) as e:
@@ -167,6 +181,85 @@ def live_matches() -> list[LiveMatch]:
     return list({m.id: m for m in map(_safe_live, raw) if m}.values())
 
 
+# ---------- источник Polymarket Gamma ----------
+def gamma_url(offset: int, now: datetime.datetime | None = None) -> str:
+    """Открытые события серии ITF, созданные не раньше PRED_DAYS дней назад: перенесённый матч тоже попадёт. Порядок по
+    id — страницы не перекрываются (без него порядок не гарантирован)."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    since = (now - datetime.timedelta(days=PRED_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (f"{GAMMA_URL}?series_id={GAMMA_SERIES}&closed=false&order=id&ascending=true&limit={GAMMA_PAGE}"
+            f"&offset={offset}&start_date_min={since}")
+
+
+def gamma_events() -> list[dict]:
+    """Все страницы ответа. Не список или у большинства событий нет нужных полей — WatchError (формат изменился)."""
+    out: list[dict] = []
+    for page in range(GAMMA_PAGES):
+        try:
+            d = json.loads(fetch(gamma_url(page * GAMMA_PAGE), "Polymarket"))
+        except ValueError as e:
+            raise WatchError(f"Polymarket: ответ не JSON ({e})")
+        if not isinstance(d, list):
+            raise WatchError("Polymarket: ответ не список событий — формат изменился")
+        out += d
+        if len(d) < GAMMA_PAGE:
+            break
+    else:
+        _say(f"✘ Polymarket: больше {GAMMA_PAGES * GAMMA_PAGE} событий, список мог обрезаться")
+    good = [x for x in out if isinstance(x, dict) and all(k in x for k in GAMMA_FIELDS)]
+    if len(good) * 2 < len(out):
+        raise WatchError("Polymarket: у событий нет нужных полей — формат изменился")
+    return good
+
+
+_GAMMA_TITLE = re.compile(r"^\s*(?P<tour>[^:]+):\s*(?P<p1>.+?)\s+vs\.?\s+(?P<p2>.+?)\s*$")
+
+
+def _gamma_sets(score: object) -> tuple[tuple[str, str], ...]:
+    """'6-2, 2-0' -> (('6','2'), ('2','0')); тай-брейк '7-6(5)' — без скобок; непонятное — пусто."""
+    out = []
+    for part in str(score or "").split(","):
+        m = re.fullmatch(r"\s*(\d+)(?:\(\d+\))?-(\d+)(?:\(\d+\))?\s*", part)
+        if m:
+            out.append((m.group(1), m.group(2)))
+    return tuple(out)
+
+
+def gamma_to_live(x: dict) -> LiveMatch | None:
+    """Событие Gamma -> LiveMatch; не идёт сейчас (или уже закончено), не женский ITF (W15…W100) или пары -> None.
+    Турнир — eventMetadata.league, а если там не «W…» — начало title."""
+    m = _GAMMA_TITLE.match(str(x.get("title") or ""))
+    if x.get("live") is not True or x.get("ended") is True or not m:
+        return None
+    meta = x.get("eventMetadata") if isinstance(x.get("eventMetadata"), dict) else {}
+    women = [t for t in (str(meta.get("league") or "").strip(), m.group("tour").strip()) if re.match(r"W\d{2,3}\b", t)]
+    teams = [str(t.get("name") or "").strip() for t in x.get("teams") or [] if isinstance(t, dict)]
+    names = teams if len(teams) == 2 and all(teams) else [m.group("p1"), m.group("p2")]
+    if not women or any("/" in n for n in names):
+        return None
+    tour = women[0]
+    ts = parse_start_ts(x.get("startTime"))
+    start = datetime.datetime.fromtimestamp(ts).strftime("%H:%M") if ts is not None else ""
+    qual = "qualifying" in str(x.get("description") or "").lower()
+    return LiveMatch(f"pm:{x['id']}", names[0], names[1], tour, qual, start, _gamma_sets(x.get("score")), ("", ""), ts)
+
+
+def _safe_gamma(x: dict) -> LiveMatch | None:
+    try:
+        return gamma_to_live(x)
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        _say(f"✘ событие {x.get('id')} пропущено: {type(e).__name__}")
+        return None
+
+
+def gamma_matches() -> list[LiveMatch]:
+    return list({m.id: m for m in map(_safe_gamma, gamma_events()) if m}.values())
+
+
+SOURCES: dict[str, tuple[str, Callable[[], list[LiveMatch]]]] = {
+    "gamma": ("Polymarket", gamma_matches), "betclic": ("Betclic", lambda: live_matches())}
+
+
 # ---------- пары из расписания и прогнозов ----------
 @dataclass(frozen=True)
 class Planned:
@@ -183,7 +276,7 @@ class Found:
     """Пара лайва нашлась в расписании или прогнозах. level: SAME — обе игрок по same_player или name_links; TRANSLIT —
     хотя бы одна только в другой транслитерации (util.translit_match: TRANSLIT — все слова, TYPO — ещё одна опечатка);
     PROBABLE — тот же турнир и совпала одна игрок, соперница записана иначе или заменена.
-    diff — (имя Betclic, имя у бота, уровень игрок) для несовпавших написаний."""
+    diff — (имя в источнике лайва, имя у бота, уровень игрок) для несовпавших написаний."""
     plan: Planned
     level: str
     diff: tuple[tuple[str, str, str], ...] = ()
@@ -339,7 +432,7 @@ def _names_line(f: Found) -> str:
     p = f.plan
     if f.level == PROBABLE:
         return f"⚠ Вероятно, у бота это пара {p.p1} — {p.p2} (тот же турнир, совпала одна игрок; соперница другая?)"
-    return "Имена у бота: " + ", ".join(f"{y} (на Betclic {x})" for x, y, _lv in f.diff)
+    return "Имена у бота: " + ", ".join(f"{y} (в лайве {x})" for x, y, _lv in f.diff)
 
 
 def _plan_line(m: LiveMatch, fc: Found | None, sc: Found | None, read_pred: bool, read_sched: bool) -> str:
@@ -457,7 +550,7 @@ def _say(text: str) -> None:
 def check_once(a: argparse.Namespace, seen: dict[str, str], send: Callable[[str], tuple[bool, str]] | None) -> int:
     """Один опрос -> сколько матчей женского ITF в лайве. Новые показывает и отправляет; в seen матч попадает, только
     когда сообщение ушло (сбой Telegram — повтор при следующем опросе). Без send файл не меняется: это просмотр."""
-    live = live_matches()
+    live = SOURCES[a.source][1]()
     today = datetime.date.today()
     new = [m for m in live if m.id not in seen and (m.qual or not a.qual)]
     if not new:
@@ -472,7 +565,7 @@ def check_once(a: argparse.Namespace, seen: dict[str, str], send: Callable[[str]
     for i in range(0, len(found), BATCH):
         part = found[i:i + BATCH]
         text = "\n\n".join(match_text(m, fc, sc, rows is not None, sched is not None) for m, fc, sc in part)
-        ok, why = send(f"{text}\n\n{LIVE_URL}") if send else (True, "")
+        ok, why = send(f"{text}\n\nЛайв Betclic: {LIVE_URL}") if send else (True, "")  # там владелец ставит
         _say("\n" + text)  # после отправки: выделение мышью в консоли Windows останавливает вывод
         if not ok:
             _say(f"✘ {why}; повторю при следующем опросе")
@@ -494,7 +587,7 @@ def _loop(a: argparse.Namespace, send: Callable[[str], tuple[bool, str]] | None)
         try:
             n = check_once(a, seen, send)
             if n != last:
-                _say(f"женский ITF в лайве Betclic: {n}")
+                _say(f"женский ITF в лайве ({SOURCES[a.source][0]}): {n}")
             if alerted and send:
                 alerted = not send("Наблюдение за матчами снова работает.")[0]
             fails, last = 0, n
@@ -524,7 +617,8 @@ def watch_cmd(a: argparse.Namespace) -> None:
     try:
         with file_lock(SEEN_FILE + ".lock", timeout=0):
             if not a.once:
-                _say(f"Слежу за {LIVE_URL}, опрос раз в {a.interval} с. Остановить — Ctrl+C.")
+                where = "Polymarket Gamma, серия ITF (нужен VPN)" if a.source == "gamma" else LIVE_URL
+                _say(f"Слежу: {where}, опрос раз в {a.interval} с. Остановить — Ctrl+C.")
             _loop(a, send)
     except LockTimeout:
         sys.exit("watch уже запущен в другом окне")
