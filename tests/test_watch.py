@@ -6,7 +6,7 @@ from unittest import mock
 from helpers import TmpCase, run_cli
 from netfake import FakeNet, http_error
 from itfbot import watch
-from itfbot.name_links import Links
+from itfbot.name_links import Links, _key
 
 TODAY = datetime.date.today()
 
@@ -89,30 +89,152 @@ class Forecast(unittest.TestCase):
     def test_played_match_is_not_the_rematch(self):
         self.assertIsNone(self.find([self.row("Sameeksha Shroff", "Pei Chi Lee", -1, result="L")]))
 
+    def plan(self, rows, links=None, **kw):
+        return watch.find_plan(watch.to_live(raw(**kw)), watch.plans_from_rows(rows), links or Links(), TODAY)
+
     def test_owner_name_link(self):
+        """Без рішення власника інша транслітерація знаходиться як TRANSLIT, з рішенням same — як SAME."""
         links = Links()
         links.pairs[frozenset(("a", "b"))] = (0, "Olena Iushchenko", "Yushchenko O.", "same")
         r = self.row("Yushchenko O.", "Pei Chi Lee")
-        self.assertIsNone(self.find([r], p1="Olena Iushchenko"))
-        self.assertIs(self.find([r], links, p1="Olena Iushchenko"), r)
+        f = self.plan([r], p1="Olena Iushchenko")
+        self.assertEqual((f.plan.row, f.level), (r, watch.TRANSLIT))
+        self.assertEqual(f.diff, (("Olena Iushchenko", "Yushchenko O.", "translit"),))
+        self.assertEqual(self.plan([r], links, p1="Olena Iushchenko").level, watch.SAME)
+
+    def test_owner_other_decision_beats_similarity(self):
+        links = Links()
+        a, b = "Olena Iushchenko", "Olena Yushchenko"
+        links.pairs[frozenset((_key(a), _key(b)))] = (0, a, b, "other")
+        r = self.row("Olena Yushchenko", "Pei Chi Lee")
+        self.assertIsNone(self.plan([r], links, p1="Olena Iushchenko"))
+        self.assertEqual(self.plan([r], p1="Olena Iushchenko").level, watch.TRANSLIT)
+
+    def test_transliterations(self):
+        for live, ours in (("Maryiana Makeichyk", "Mariana Makeychik"), ("Anastasia Zakharova", "Anastasiya Zaharova")):
+            self.assertEqual(self.plan([self.row(ours, "Pei Chi Lee")], p1=live).level, watch.TRANSLIT, live)
+        self.assertEqual(self.plan([self.row("Mckenna Schaefbauer", "pei chi lee")], p1="McKenna Schaefbauer").level,
+                         watch.SAME)
+
+    def test_probable_needs_same_tournament_and_recent_day(self):
+        r = self.row("Sameeksha Shroff", "Anna Blinkova", tournament="W15 Singapore")
+        f = self.plan([r])
+        self.assertEqual((f.level, f.diff), (watch.PROBABLE, (("Pei Chi Lee", "Anna Blinkova", ""),)))
+        self.assertIsNone(self.plan([r | {"tournament": "W35 Singapore"}]))
+        self.assertIsNone(self.plan([r | {"tournament": "W15 Antalya"}]))
+        for days in (-1, 1, -2):                                           # кваліфікація: учора — інше коло
+            self.assertIsNone(self.plan([self.row("Sameeksha Shroff", "Anna Blinkova", days, tournament="W15 Singapore")]))
+        full = self.row("Shroff S.", "Lee P. C.", -1)
+        self.assertIs(self.plan([r, full]).plan.row, full)                 # обидві гравчині — краще за «ймовірно»
+
+    def test_same_tournament(self):
+        for a, b, ok in (("W15 Mogi das Cruzes", "ITF W15 Mogi das Cruzes Kwalifikacje", True),
+                         ("W15 Olomouc", "W15 Ołomuniec", True), ("W15 Antalya", "W35 Antalya", False),
+                         ("W15 Antalya", "W15 Monastir", False), ("Antalya", "Antalya", False),
+                         ("W15 San Jose", "W15 San Diego", False), ("W15 Antalya 2", "W15 Monastir 2", False)):
+            self.assertEqual(watch.same_tournament(a, b), ok, (a, b))
+
+    def test_probable_forecast_dropped_when_schedule_knows_the_pair(self):
+        """Учора A–B без результату, сьогодні A–C: прогноз A–B не підписується під матч A–C."""
+        m = watch.to_live(raw())
+        old = watch.plans_from_rows([self.row("Sameeksha Shroff", "Anna Blinkova", tournament="W15 Singapore",
+                                              verdict="КАНДИДАТ")])
+        sched = [watch.Planned("Shroff S.", "Lee P. C.", TODAY, "W15 Singapore")]
+        fc, sc = watch.lookup(m, old, sched, Links(), TODAY)
+        self.assertEqual((fc, sc.level), (None, watch.SAME))
+        t = watch.match_text(m, fc, sc)
+        self.assertNotIn("КАНДИДАТ", t)
+        self.assertIn("В расписании бота, прогноза нет", t)
+        fc, sc = watch.lookup(m, old, [], Links(), TODAY)                  # розкладу немає — прогноз з попередженням
+        self.assertEqual(fc.level, watch.PROBABLE)
+        self.assertIn("⚠ Вероятно", watch.match_text(m, fc, sc))
+        self.assertIsNone(watch.forecast_for(m, [old[0].row], Links(), TODAY))
+
+    def test_typo_level_gets_no_star(self):
+        self.assertEqual(watch.player_level("Valeriya Strakhova", "Valeria Strachova", Links()), watch.TYPO)
+        r = self.row("Valeria Strachova", "Pei Chi Lee", fav="Pei Chi Lee", verdict="КАНДИДАТ", score="85", pick="H4.5",
+                     rel="90", rel_color="G", p20="0.7")
+        m = watch.to_live(raw(p1="Valeriya Strakhova"))
+        fc = watch.Found(watch.Planned(r["p1"], r["p2"], TODAY, "", r), watch.TRANSLIT,
+                         (("Valeriya Strakhova", "Valeria Strachova", watch.TYPO),))
+        t = watch.match_text(m, fc)
+        self.assertNotIn("⭐", t)
+        self.assertIn("Valeria Strachova (на Betclic Valeriya Strakhova)", t)
+
+    def test_link_hints_only_with_base_names(self):
+        m = watch.to_live(raw(p1="Olena Iushchenko"))
+        diff = (("Olena Iushchenko", "Yushchenko O.", watch.TRANSLIT),)
+        sc = watch.Found(watch.Planned("Yushchenko O.", "Pei Chi Lee", TODAY, ""), watch.TRANSLIT, diff)
+        self.assertEqual(watch.link_hints([(m, None, sc)], Links()), [])          # з розкладу name-link не прийме
+        links = Links()
+        links.pairs[frozenset(("a", "b"))] = (0, "Yushchenko O.", "Olena Yushchenko", "same")
+        self.assertEqual(watch.link_hints([(m, None, sc)], links),
+                         ['python itf_bot.py name-link "Olena Iushchenko" "Olena Yushchenko"'])
+        fc = watch.Found(watch.Planned("Olena Yushchenko", "Pei Chi Lee", TODAY, "", {}), watch.TRANSLIT,
+                         (("Olena Iushchenko", "Olena Yushchenko", watch.TRANSLIT),))
+        self.assertEqual(len(watch.link_hints([(m, fc, sc)], links)), 1)
+
+    def test_schedule_day_is_local_start_day(self):
+        utc = datetime.datetime(TODAY.year, TODAY.month, TODAY.day, 12, tzinfo=datetime.timezone.utc)
+        item = {"homePlayer": "A Bb", "awayPlayer": "C Dd", "date": "2000-01-01", "startTime": utc.isoformat()}
+        self.assertEqual(watch.plans_from_schedule([item])[0].day, utc.astimezone().date())
+        self.assertEqual(watch.plans_from_schedule([item | {"startTime": "?"}])[0].day, datetime.date(2000, 1, 1))
+        apify = utc.strftime("%Y-%m-%dT23:30:00.000Z")                     # формат Apify у schedule.json
+        local = datetime.datetime(utc.year, utc.month, utc.day, 23, 30, tzinfo=datetime.timezone.utc).astimezone().date()
+        self.assertEqual(watch.plans_from_schedule([item | {"startTime": apify}])[0].day, local)
+        self.assertEqual(watch.plans_from_schedule([item | {"startTime": "9999-12-31T23:59:00Z"}])[0].day,
+                         datetime.date(2000, 1, 1))                         # дата за межею — без падіння опитування
+
+    def test_schedule_items(self):
+        items = [{"homePlayer": "A Bb", "awayPlayer": "C Dd", "date": "2026-12-14", "tournament": "W15 X"},
+                 {"homePlayer": "A Bb / E Ff", "awayPlayer": "C Dd / G Hh", "date": "2026-12-14"},
+                 {"homePlayer": "A Bb", "awayPlayer": "C Dd", "date": "2026-12-14", "isDoubles": True},
+                 {"homePlayer": "A Bb", "awayPlayer": "", "date": "2026-12-14"},
+                 {"homePlayer": "A Bb", "awayPlayer": "C Dd"},
+                 "мусор"]
+        self.assertEqual(watch.plans_from_schedule(items),
+                         [watch.Planned("A Bb", "C Dd", datetime.date(2026, 12, 14), "W15 X")])
 
     def test_text(self):
         r = self.row("Sameeksha Shroff", "Pei Chi Lee", fav="Pei Chi Lee", verdict="КАНДИДАТ", score="85.4", pick="H4.5", rel="90",
                      rel_color="G", p20="0.7")
-        t = watch.match_text(watch.to_live(raw()), r)
+        m = watch.to_live(raw())
+
+        def fc(row, level=watch.SAME):
+            return watch.Found(watch.Planned(row["p1"], row["p2"], TODAY, "", row), level)
+        t = watch.match_text(m, fc(r))
         for part in ("⭐ Начался: Sameeksha Shroff — Pei Chi Lee", "W15 Singapore · квалификация · счёт 0:0 (0:0)",
                      "КАНДИДАТ · сильнее Lee · оценка 85 · главный выбор: фора −4.5 · надёжность данных 90"):
             self.assertIn(part, t)
         for weak in ({"rel": "60", "rel_color": "Y"}, {"p20": "0.4"}, {"verdict": "СЛАБКИЙ"}):      # як у ранковому чаті
-            t = watch.match_text(watch.to_live(raw()), r | weak)
+            t = watch.match_text(m, fc(r | weak))
             self.assertNotIn("⭐", t)
             self.assertNotIn("главный выбор", t)
-        t = watch.match_text(watch.to_live(raw()), r | {"verdict": "КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ"})
+        t = watch.match_text(m, fc(r | {"verdict": "КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ"}))
         self.assertIn("КАНДИДАТ, ПРОВЕРЬ СОПЕРНИЦУ", t)
         self.assertIn("⭐", t)
         t = watch.match_text(watch.to_live(raw(cur=("4", "2"))), None)
         self.assertIn("🎾 Уже идёт:", t)
-        self.assertIn("Прогноза бота нет", t)
+        self.assertIn("Нет в расписании бота", t)
+        sched = watch.Found(watch.Planned("Shroff S.", "Lee P. C.", TODAY, ""), watch.SAME)
+        self.assertIn("В расписании бота, прогноза нет", watch.match_text(m, None, sched))
+        self.assertIn("расписание не прочитано", watch.match_text(m, None, None, read_sched=False))
+        self.assertIn("predictions.csv занят", watch.match_text(m, None, sched, read_pred=False))
+
+    def test_text_other_spelling_and_probable_pair(self):
+        m = watch.to_live(raw(p1="Olena Iushchenko"))
+        r = self.row("Olena Yushchenko", "Pei Chi Lee", fav="Pei Chi Lee", verdict="КАНДИДАТ", score="85", pick="H4.5",
+                     rel="90", rel_color="G", p20="0.7")
+        diff = (("Olena Iushchenko", "Olena Yushchenko", "translit"),)
+        t = watch.match_text(m, watch.Found(watch.Planned(r["p1"], r["p2"], TODAY, "", r), watch.TRANSLIT, diff))
+        self.assertIn("⭐", t)
+        self.assertIn("Имена у бота: Olena Yushchenko (на Betclic Olena Iushchenko)", t)
+        p = r | {"p2": "Anna Blinkova"}
+        t = watch.match_text(m, watch.Found(watch.Planned(p["p1"], p["p2"], TODAY, "", p), watch.PROBABLE, ()))
+        self.assertIn("⚠ Вероятно, у бота это пара Olena Yushchenko — Anna Blinkova", t)
+        self.assertNotIn("⭐", t)
+        self.assertNotIn("главный выбор", t)
+        self.assertIn("КАНДИДАТ", t)
 
 
 class Loop(TmpCase):
@@ -122,6 +244,7 @@ class Loop(TmpCase):
         """pages — відповіді сайту по черзі; вичерпано -> Ctrl+C. Повертає (код, вивід, повідомлення Telegram)."""
         sent = [] if sent is None else sent
         it = iter(pages)
+        watch._LAST_SCHEDULE.clear()                                       # кожен запуск — новий процес
 
         def site(url, _data, _headers):
             self.assertIn(url, (watch.LIVE_URL, watch.TENNIS_URL))
@@ -213,6 +336,57 @@ class Loop(TmpCase):
             os.remove(watch.SEEN_FILE)
             self.assertEqual(self.run_watch([page(raw())], "--once", "--telegram", "--mine")[2], [])
         self.assertFalse(os.path.exists(watch.SEEN_FILE))
+
+    def write_schedule(self, *pairs, text=None):
+        items = [{"homePlayer": a, "awayPlayer": b, "date": TODAY.isoformat(), "tournament": "W15 Singapore"}
+                 for a, b in pairs]
+        with open(watch.SCHEDULE_FILE, "w", encoding="utf-8") as f:
+            f.write(json.dumps(items) if text is None else text)
+
+    def test_mine_takes_schedule_pairs_and_hints_name_link(self):
+        self.write_schedule(("Sameeksha Shroff", "Pei Chi Lee"), ("Olena Yushchenko", "Shiho Shibata"))
+        other = raw("2", p1="Olena Iushchenko", p2="Shiho Shibata")
+        stranger = raw("3", p1="Rira Kosaka", p2="Anna Player")
+        _c, out, sent = self.run_watch([page(raw(), other, stranger)], "--once", "--telegram", "--mine")
+        self.assertEqual(sent[0].count("🎾"), 2)
+        self.assertIn("В расписании бота, прогноза нет", sent[0])
+        self.assertIn("Olena Yushchenko (на Betclic Olena Iushchenko)", sent[0])
+        self.assertNotIn("Kosaka", sent[0])
+        self.assertNotIn("name-link", out)                                 # у розкладі не ім'я бази
+        self.assertFalse(os.path.exists(self.path("name_links.csv")))      # рішення — лише за власником
+        _c, _o, sent = self.run_watch([page(stranger)], "--once", "--telegram")
+        self.assertIn("Нет в расписании бота", sent[0])
+
+    def test_broken_schedule_with_mine_waits_for_next_poll(self):
+        self.write_schedule(text="{bad")
+        _c, out, sent = self.run_watch([page(raw())], "--once", "--telegram", "--mine")
+        self.assertEqual(sent, [])
+        self.assertIn("schedule.json не прочитан", out)
+        self.assertFalse(os.path.exists(watch.SEEN_FILE))
+        sent = self.run_watch([page(raw())], "--once", "--telegram")[2]
+        self.assertIn("расписание не прочитано", sent[0])
+
+    def test_busy_schedule_uses_last_read(self):
+        self.write_schedule(("Sameeksha Shroff", "Pei Chi Lee"))
+        watch._LAST_SCHEDULE.clear()
+        first = watch._read_schedule()
+        with mock.patch.object(watch, "journal_lock", side_effect=watch.LockTimeout("busy")):
+            self.assertEqual(watch._read_schedule(), first)
+            watch._LAST_SCHEDULE.clear()
+            self.assertIsNone(watch._read_schedule())
+        self.write_schedule(text='{"a": 1}')
+        self.assertIsNone(watch._load_schedule())
+        os.remove(watch.SCHEDULE_FILE)
+        self.assertEqual(watch._load_schedule(), [])
+
+    def test_old_and_broken_seen_records(self):
+        old = (TODAY - datetime.timedelta(days=watch.SEEN_DAYS + 1)).isoformat()
+        with open(watch.SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump({"1": old, "2": TODAY.isoformat()}, f)
+        self.assertEqual(watch.load_seen(TODAY), {"2": TODAY.isoformat()})
+        with open(watch.SEEN_FILE, "w", encoding="utf-8") as f:
+            f.write("[1, 2")
+        self.assertEqual(watch.load_seen(TODAY), {})
 
     def test_telegram_not_configured_stops_at_start(self):
         code, _out, err = run_cli("watch", "--telegram")
