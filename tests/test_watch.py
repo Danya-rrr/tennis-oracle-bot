@@ -1,5 +1,5 @@
-"""watch: розбір сторінки лайву Betclic, відбір жіночого ITF, прогноз пари, відсутність повторів і поведінка при збоях.
-Форма даних — зі справжньої сторінки https://www.betclic.pl/live (14.12.2026)."""
+"""watch: відбір жіночого ITF у лайві Polymarket Gamma, пара в розкладі й прогнозах, відсутність повторів і поведінка при
+збоях. Форма даних — зі справжньої відповіді /events?series_id=11634 (14.12.2026)."""
 import csv, datetime, gzip, http.client, json, os, unittest
 from unittest import mock
 
@@ -11,65 +11,27 @@ from itfbot.name_links import Links, _key
 TODAY = datetime.date.today()
 
 
-def raw(mid="1", p1="Sameeksha Shroff", p2="Pei Chi Lee", comp="ITF W15 Singapore Kwalifikacje", live=True, sport="tennis",
-        cur=("0", "0"), pts=("0", "0"), ended=()):
-    sb = {"endedPeriodScore": [{"score": {"contestant1": a, "contestant2": b}} for a, b in ended],
-          "currentScore": {"contestant1": pts[0], "contestant2": pts[1]}}
-    if cur:
-        sb["currentPeriodScore"] = {"score": {"contestant1": cur[0], "contestant2": cur[1]}}
-    return {"matchId": mid, "name": f"{p1} - {p2}", "matchDateUtc": "2026-12-14T09:02:00.0000000Z", "isLive": live,
-            "contestants": [{"name": p1}, {"name": p2}], "competition": {"name": comp, "sport": {"code": sport}}, "scoreboard": sb}
+def gev(eid="1", p1="Sameeksha Shroff", p2="Pei Chi Lee", tour="W15 Singapore", live=True, qual=True, teams=True,
+        start="2026-12-14T15:37:31.323Z"):
+    """Подія Gamma у формі справжньої відповіді /events?series_id=11634 (14.12.2026)."""
+    x = {"id": eid, "title": f"{tour}: {p1} vs {p2}", "live": live, "ended": False if live else None, "score": "6-2, 2-0",
+         "period": "S2", "startTime": start, "eventDate": start[:10], "eventMetadata": {"league": tour},
+         "description": f"This market refers to the tennis match between {p1} and {p2} in the {tour}"
+                        + (", Qualifying, originally scheduled" if qual else ", originally scheduled")}
+    if live is None:
+        del x["live"]                                                  # у матчу, що не почався, поля немає
+    if teams:
+        x["teams"] = [{"name": p1, "league": "itf"}, {"name": p2, "league": "itf"}]
+    return x
 
 
-def page(*matches):
-    state = {"header-state": {}, "grpc:1": {"response": {"payload": {"sports": []}}},
-             "grpc:2": {"response": {"payload": {"matches": list(matches), "filters": {}}}}}
-    return f'<html><script id="ng-state" type="application/json">{json.dumps(state)}</script></html>'
-
-
-class Parsing(unittest.TestCase):
-    def test_only_women_itf_singles_in_play(self):
-        for comp, ok in (("ITF W50 Punta Cana Kwalifikacje", True), ("ITF W15 Antalya", True), ("ITF M15 Monastir Kwalifikacje", False),
-                         ("UTR Ołomuniec Kobiety", False), ("Limoges WTA Challenger", False), ("ITF W35 Lima Debel", False),
-                         ("ITF J300 Merida", False)):
-            self.assertEqual(watch.to_live(raw(comp=comp)) is not None, ok, comp)
-        self.assertIsNone(watch.to_live(raw(live=False)))
-        self.assertIsNone(watch.to_live(raw(sport="football")))
-        self.assertIsNone(watch.to_live(raw(p1="Avdeeva J / Iatcenko P", p2="Falkowska W / Haverlag I")))
-
-    def test_fields(self):
-        m = watch.to_live(raw(cur=("3", "5"), pts=("30", "A"), ended=(("6", "1"),)))
-        self.assertEqual((m.tournament, m.qual, m.score, m.just_started), ("W15 Singapore", True, "6:1 3:5 (30:A)", False))
-        self.assertFalse(watch.to_live(raw(comp="ITF W15 Antalya")).qual)
-
-    def test_just_started_up_to_one_game(self):
-        for cur, ended, ok in ((("0", "0"), (), True), (None, (), True), (("1", "0"), (), True), (("1", "1"), (), False),
-                               (("0", "0"), (("6", "0"),), False)):
-            self.assertEqual(watch.to_live(raw(cur=cur, ended=ended)).just_started, ok, (cur, ended))
-
-    def test_changed_format_is_error_not_empty_list(self):
-        for html in ("<html></html>", '<script id="ng-state" type="application/json">{bad</script>',
-                     '<script id="ng-state" type="application/json">{"a": {"response": {"payload": {"sports": []}}}}</script>'):
-            with self.assertRaises(watch.WatchError):
-                watch.page_matches(html)
-        self.assertEqual(watch.page_matches(page()), [])
-        block = '<script id="ng-state" type="application/json">{"g": {"response": {"payload": {"filters": %s}}}}</script>'
-        self.assertEqual(watch.page_matches(block % "{}"), [])
-        with self.assertRaises(watch.WatchError):                  # виды спорту в лайві є, а списку матчів немає
-            watch.page_matches(block % '{"sports": [{"sportCode": "tennis"}]}')
-        renamed = [{("live" if k == "isLive" else k): v for k, v in raw(str(i)).items()} for i in range(3)]
-        with self.assertRaises(watch.WatchError):
-            watch.page_matches(page(*renamed))
-
-    def test_all_match_blocks_are_joined(self):
-        st = {str(i): {"response": {"payload": {"matches": [raw(str(i))]}}} for i in range(2)}
-        html = f'<script id="ng-state" type="application/json">{json.dumps(st)}</script>'
-        self.assertEqual([x["matchId"] for x in watch.page_matches(html)], ["0", "1"])
+def live(**kw):
+    return watch.gamma_to_live(gev(**kw))
 
 
 class Forecast(unittest.TestCase):
     def find(self, rows, links=None, **kw):
-        return watch.forecast_for(watch.to_live(raw(**kw)), rows, links or Links(), TODAY)
+        return watch.forecast_for(live(**kw), rows, links or Links(), TODAY)
 
     def row(self, p1, p2, days=0, **kw):
         return {"match_day": (TODAY + datetime.timedelta(days=days)).isoformat(), "p1": p1, "p2": p2, **kw}
@@ -90,7 +52,7 @@ class Forecast(unittest.TestCase):
         self.assertIsNone(self.find([self.row("Sameeksha Shroff", "Pei Chi Lee", -1, result="L")]))
 
     def plan(self, rows, links=None, **kw):
-        return watch.find_plan(watch.to_live(raw(**kw)), watch.plans_from_rows(rows), links or Links(), TODAY)
+        return watch.find_plan(live(**kw), watch.plans_from_rows(rows), links or Links(), TODAY)
 
     def test_owner_name_link(self):
         """Без рішення власника інша транслітерація знаходиться як TRANSLIT, з рішенням same — як SAME."""
@@ -136,7 +98,7 @@ class Forecast(unittest.TestCase):
 
     def test_probable_forecast_dropped_when_schedule_knows_the_pair(self):
         """Учора A–B без результату, сьогодні A–C: прогноз A–B не підписується під матч A–C."""
-        m = watch.to_live(raw())
+        m = live()
         old = watch.plans_from_rows([self.row("Sameeksha Shroff", "Anna Blinkova", tournament="W15 Singapore",
                                               verdict="КАНДИДАТ")])
         sched = [watch.Planned("Shroff S.", "Lee P. C.", TODAY, "W15 Singapore")]
@@ -154,7 +116,7 @@ class Forecast(unittest.TestCase):
         self.assertEqual(watch.player_level("Valeriya Strakhova", "Valeria Strachova", Links()), watch.TYPO)
         r = self.row("Valeria Strachova", "Pei Chi Lee", fav="Pei Chi Lee", verdict="КАНДИДАТ", score="85", pick="H4.5",
                      rel="90", rel_color="G", p20="0.7")
-        m = watch.to_live(raw(p1="Valeriya Strakhova"))
+        m = live(p1="Valeriya Strakhova")
         fc = watch.Found(watch.Planned(r["p1"], r["p2"], TODAY, "", r), watch.TRANSLIT,
                          (("Valeriya Strakhova", "Valeria Strachova", watch.TYPO),))
         t = watch.match_text(m, fc)
@@ -162,7 +124,7 @@ class Forecast(unittest.TestCase):
         self.assertIn("Valeria Strachova (в лайве Valeriya Strakhova)", t)
 
     def test_link_hints_only_with_base_names(self):
-        m = watch.to_live(raw(p1="Olena Iushchenko"))
+        m = live(p1="Olena Iushchenko")
         diff = (("Olena Iushchenko", "Yushchenko O.", watch.TRANSLIT),)
         sc = watch.Found(watch.Planned("Yushchenko O.", "Pei Chi Lee", TODAY, ""), watch.TRANSLIT, diff)
         self.assertEqual(watch.link_hints([(m, None, sc)], Links()), [])          # з розкладу name-link не прийме
@@ -198,12 +160,12 @@ class Forecast(unittest.TestCase):
     def test_text(self):
         r = self.row("Sameeksha Shroff", "Pei Chi Lee", fav="Pei Chi Lee", verdict="КАНДИДАТ", score="85.4", pick="H4.5", rel="90",
                      rel_color="G", p20="0.7")
-        m = watch.to_live(raw())
+        m = live()
 
         def fc(row, level=watch.SAME):
             return watch.Found(watch.Planned(row["p1"], row["p2"], TODAY, "", row), level)
         t = watch.match_text(m, fc(r))
-        for part in ("⭐ Начался: Sameeksha Shroff — Pei Chi Lee", "W15 Singapore · квалификация · счёт 0:0 (0:0)",
+        for part in ("⭐ В лайве: Sameeksha Shroff — Pei Chi Lee", "W15 Singapore · квалификация · начало ",
                      "КАНДИДАТ · сильнее Lee · оценка 85 · главный выбор: фора −4.5 · надёжность данных 90"):
             self.assertIn(part, t)
         for weak in ({"rel": "60", "rel_color": "Y"}, {"p20": "0.4"}, {"verdict": "СЛАБКИЙ"}):      # як у ранковому чаті
@@ -213,8 +175,9 @@ class Forecast(unittest.TestCase):
         t = watch.match_text(m, fc(r | {"verdict": "КАНДИДАТ, ПЕРЕВІР СУПЕРНИЦЮ"}))
         self.assertIn("КАНДИДАТ, ПРОВЕРЬ СОПЕРНИЦУ", t)
         self.assertIn("⭐", t)
-        t = watch.match_text(watch.to_live(raw(cur=("4", "2"))), None)
-        self.assertIn("🎾 Уже идёт:", t)
+        t = watch.match_text(m, None)
+        self.assertIn("🎾 В лайве:", t)
+        self.assertNotIn("счёт", t)
         self.assertIn("Нет в расписании бота", t)
         sched = watch.Found(watch.Planned("Shroff S.", "Lee P. C.", TODAY, ""), watch.SAME)
         self.assertIn("В расписании бота, прогноза нет", watch.match_text(m, None, sched))
@@ -222,7 +185,7 @@ class Forecast(unittest.TestCase):
         self.assertIn("predictions.csv занят", watch.match_text(m, None, sched, read_pred=False))
 
     def test_text_other_spelling_and_probable_pair(self):
-        m = watch.to_live(raw(p1="Olena Iushchenko"))
+        m = live(p1="Olena Iushchenko")
         r = self.row("Olena Yushchenko", "Pei Chi Lee", fav="Pei Chi Lee", verdict="КАНДИДАТ", score="85", pick="H4.5",
                      rel="90", rel_color="G", p20="0.7")
         diff = (("Olena Iushchenko", "Olena Yushchenko", "translit"),)
@@ -237,6 +200,10 @@ class Forecast(unittest.TestCase):
         self.assertIn("КАНДИДАТ", t)
 
 
+def page(*events):
+    return list(events)
+
+
 class Loop(TmpCase):
     """Опитування через CLI: мережа й Telegram підмінені."""
 
@@ -247,7 +214,7 @@ class Loop(TmpCase):
         watch._LAST_SCHEDULE.clear()                                       # кожен запуск — новий процес
 
         def site(url, _data, _headers):
-            self.assertIn(url, (watch.LIVE_URL, watch.TENNIS_URL))
+            self.assertTrue(url.startswith(watch.GAMMA_URL), url)
             body = next(it, None)
             if body is None:
                 raise KeyboardInterrupt
@@ -261,53 +228,60 @@ class Loop(TmpCase):
 
         with FakeNet(site) as net, mock.patch.object(watch, "tg_send", tg), \
                 mock.patch.object(watch, "_tg_conf", lambda: ("t", "c")):
-            code, out, err = run_cli("watch", "--source", "betclic", *args)
+            code, out, err = run_cli("watch", *args)
         self.net = net
         return code, out + err, sent
 
     def test_each_match_reported_once_even_after_restart(self):
-        a, b = raw("1"), raw("2", p1="Rira Kosaka", p2="Shiho Shibata")
-        _c, _o, sent = self.run_watch([page(), page(a), page(a, b), page(b)], "--telegram")
+        a, b = gev("1"), gev("2", p1="Rira Kosaka", p2="Shiho Shibata")
+        _c, _o, sent = self.run_watch([page(), page(a), gzip.compress(json.dumps(page(a, b)).encode()), page(b)],
+                                      "--telegram")                       # відповідь у gzip — як справжня
         self.assertEqual(len(sent), 2)
         self.assertIn("Shroff", sent[0])
         self.assertNotIn("Shroff", sent[1])
         self.assertEqual(self.run_watch([page(a, b)], "--telegram", "--once")[2], [])
 
     def test_failed_telegram_is_retried(self):
-        _c, out, sent = self.run_watch([page(raw())] * 3, "--telegram", ok=lambda n: n > 1)
+        _c, out, sent = self.run_watch([page(gev())] * 3, "--telegram", ok=lambda n: n > 1)
         self.assertEqual(len(sent), 2)
         self.assertIn("повторю", out)
 
     def test_console_run_does_not_mark_as_sent(self):
-        _c, out, sent = self.run_watch([page(raw())], "--once")
+        _c, out, sent = self.run_watch([page(gev())], "--once")
         self.assertIn("Shroff", out)
         self.assertEqual(sent, [])
         self.assertFalse(os.path.exists(watch.SEEN_FILE))
-        self.assertEqual(len(self.run_watch([page(raw())], "--once", "--telegram")[2]), 1)
+        self.assertEqual(len(self.run_watch([page(gev())], "--once", "--telegram")[2]), 1)
 
     def test_filters(self):
-        main = raw("2", p1="Rira Kosaka", p2="Shiho Shibata", comp="ITF W15 Antalya")
-        sent = self.run_watch([page(raw(), main)], "--once", "--telegram", "--qual")[2]
+        main = gev("2", p1="Rira Kosaka", p2="Shiho Shibata", tour="W15 Antalya", qual=False)
+        sent = self.run_watch([page(gev(), main)], "--once", "--telegram", "--qual")[2]
         self.assertNotIn("Kosaka", sent[0])
         with open(self.path("predictions.csv"), "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerows([["match_day", "p1", "p2"], [TODAY.isoformat(), "Rira Kosaka", "Shiho Shibata"]])
         os.remove(watch.SEEN_FILE)
-        sent = self.run_watch([page(raw(), main)], "--once", "--telegram", "--mine")[2]
+        sent = self.run_watch([page(gev(), main)], "--once", "--telegram", "--mine")[2]
         self.assertIn("Kosaka", sent[0])
         self.assertNotIn("Shroff", sent[0])
 
     def test_outage_reported_once_then_recovery_and_no_lost_match(self):
         down = [http_error("u", 503)] * (watch.FAILS_ALERT + 3)
-        _c, _o, sent = self.run_watch([page(), *down, page(raw())], "--telegram")
+        _c, _o, sent = self.run_watch([page(), *down, page(gev())], "--telegram")
         self.assertEqual([("не работает" in s, "Shroff" in s, "снова работает" in s) for s in sent],
                          [(True, False, False), (False, True, False), (False, False, True)])
 
     def test_broken_answers_do_not_stop_the_process(self):
         broken = [http.client.IncompleteRead(b"x"), b"\x1f\x8b" + b"\x00" * 20, gzip.compress(b"x" * 999)[:-9], ValueError("?")]
-        code, out, sent = self.run_watch([*broken, page(raw())], "--telegram")
+        code, out, sent = self.run_watch([*broken, page(gev())], "--telegram")
         self.assertEqual(code, 0, out)
         self.assertIn("Shroff", sent[-1])
+
+    def test_one_bad_event_does_not_break_the_poll(self):
+        _c, out, sent = self.run_watch([page({**gev("b"), "teams": 5}, gev(), gev())], "--once", "--telegram")
+        self.assertEqual((len(sent), sent[0].count("🎾")), (1, 1))                 # повтор id — одне повідомлення
+        self.assertIn("Shroff", sent[0])
+        self.assertIn("событие b пропущено", out)
 
     def test_rate_limit_is_respected_and_reported_at_once(self):
         e = http_error("u", 429)
@@ -316,25 +290,17 @@ class Loop(TmpCase):
         self.assertIn("повтор через 7200 с", out)
         self.assertEqual(len(sent), 1)
 
-    def test_one_bad_record_and_second_page_failure_keep_the_rest(self):
-        bad = {**raw("b", sport="football"), "contestants": [None]}
-        many = [raw(str(i), sport="football") for i in range(watch.LIVE_CHECKED)]
-        for err in (http_error("u", 403), http_error("u", 500)):
-            with mock.patch.object(watch, "load_seen", return_value={}):
-                _c, _o, sent = self.run_watch([page(bad, raw("w"), *many), err], "--once", "--telegram")
-            self.assertEqual(len(sent), 1)
-
     def test_long_list_sent_in_parts_without_repeats(self):
-        ms = [raw(str(i), p1=f"Anna Player{i}") for i in range(watch.BATCH + 2)]
+        ms = [gev(str(i), p1=f"Anna Player{i}") for i in range(watch.BATCH + 2)]
         _c, _o, sent = self.run_watch([page(*ms)] * 2, "--telegram", ok=lambda n: n != 2)
         self.assertEqual([s.count("🎾") for s in sent], [watch.BATCH, 2, 2])
 
     def test_busy_journal_is_said_not_hidden(self):
         with mock.patch.object(watch._pred, "read", side_effect=PermissionError):
-            sent = self.run_watch([page(raw())], "--once", "--telegram")[2]
+            sent = self.run_watch([page(gev())], "--once", "--telegram")[2]
             self.assertIn("не прочитан", sent[0])
             os.remove(watch.SEEN_FILE)
-            self.assertEqual(self.run_watch([page(raw())], "--once", "--telegram", "--mine")[2], [])
+            self.assertEqual(self.run_watch([page(gev())], "--once", "--telegram", "--mine")[2], [])
         self.assertFalse(os.path.exists(watch.SEEN_FILE))
 
     def write_schedule(self, *pairs, text=None):
@@ -345,9 +311,9 @@ class Loop(TmpCase):
 
     def test_mine_takes_schedule_pairs_and_hints_name_link(self):
         self.write_schedule(("Sameeksha Shroff", "Pei Chi Lee"), ("Olena Yushchenko", "Shiho Shibata"))
-        other = raw("2", p1="Olena Iushchenko", p2="Shiho Shibata")
-        stranger = raw("3", p1="Rira Kosaka", p2="Anna Player")
-        _c, out, sent = self.run_watch([page(raw(), other, stranger)], "--once", "--telegram", "--mine")
+        other = gev("2", p1="Olena Iushchenko", p2="Shiho Shibata")
+        stranger = gev("3", p1="Rira Kosaka", p2="Anna Player")
+        _c, out, sent = self.run_watch([page(gev(), other, stranger)], "--once", "--telegram", "--mine")
         self.assertEqual(sent[0].count("🎾"), 2)
         self.assertIn("В расписании бота, прогноза нет", sent[0])
         self.assertIn("Olena Yushchenko (в лайве Olena Iushchenko)", sent[0])
@@ -359,11 +325,11 @@ class Loop(TmpCase):
 
     def test_broken_schedule_with_mine_waits_for_next_poll(self):
         self.write_schedule(text="{bad")
-        _c, out, sent = self.run_watch([page(raw())], "--once", "--telegram", "--mine")
+        _c, out, sent = self.run_watch([page(gev())], "--once", "--telegram", "--mine")
         self.assertEqual(sent, [])
         self.assertIn("schedule.json не прочитан", out)
         self.assertFalse(os.path.exists(watch.SEEN_FILE))
-        sent = self.run_watch([page(raw())], "--once", "--telegram")[2]
+        sent = self.run_watch([page(gev())], "--once", "--telegram")[2]
         self.assertIn("расписание не прочитано", sent[0])
 
     def test_busy_schedule_uses_last_read(self):
@@ -394,15 +360,9 @@ class Loop(TmpCase):
         self.assertIn("Telegram не настроен", err)
 
     def test_refusal_stops_watching(self):
-        code, out, sent = self.run_watch([http_error("u", 403), page(raw())], "--telegram")
+        code, out, sent = self.run_watch([http_error("u", 403), page(gev())], "--telegram")
         self.assertEqual((code, len(self.net.calls), len(sent)), (1, 1, 1))
         self.assertIn("остановлено", out)
-
-    def test_gzip_and_long_list_asks_tennis_page(self):
-        many = [raw(str(i), sport="football") for i in range(watch.LIVE_CHECKED + 1)]
-        both = [gzip.compress(page(*many).encode()), page(raw("99"))]
-        self.assertEqual(len(self.run_watch(both, "--once", "--telegram")[2]), 1)
-        self.assertEqual([c[0] for c in self.net.calls], [watch.LIVE_URL, watch.TENNIS_URL])
 
     def test_request_is_honest_and_interval_limited(self):
         self.run_watch([page()], "--once")
@@ -417,32 +377,12 @@ class Loop(TmpCase):
         self.assertIn("уже запущен", out)
 
 
-def gev(eid="1", p1="Sameeksha Shroff", p2="Pei Chi Lee", tour="W15 Singapore", live=True, score="6-2, 2-0", qual=True,
-        teams=True, start="2026-12-14T15:37:31.323Z"):
-    """Подія Gamma у формі справжньої відповіді /events?series_id=11634 (14.12.2026)."""
-    x = {"id": eid, "title": f"{tour}: {p1} vs {p2}", "live": live, "ended": False if live else None, "score": score,
-         "period": "S2", "startTime": start, "eventDate": start[:10], "eventMetadata": {"league": tour},
-         "description": f"This market refers to the tennis match between {p1} and {p2} in the {tour}"
-                        + (", Qualifying, originally scheduled" if qual else ", originally scheduled")}
-    if live is None:
-        del x["live"]                                                  # у матчу, що не почався, поля немає
-    if teams:
-        x["teams"] = [{"name": p1, "league": "itf"}, {"name": p2, "league": "itf"}]
-    return x
-
-
 class Gamma(TmpCase):
     def test_event_to_match(self):
         m = watch.gamma_to_live(gev())
-        self.assertEqual((m.id, m.p1, m.p2, m.tournament, m.qual, m.score, m.just_started),
-                         ("pm:1", "Sameeksha Shroff", "Pei Chi Lee", "W15 Singapore", True, "6:2 2:0", False))
-        self.assertTrue(m.start)
-        recent = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
-        fresh = watch.gamma_to_live(gev(score=None, start=recent.strftime("%Y-%m-%dT%H:%M:%S.000Z")))
-        self.assertEqual((fresh.just_started, fresh.score), (True, "нет данных"))
-        old = recent - datetime.timedelta(seconds=watch.JUST_STARTED)
-        self.assertFalse(watch.gamma_to_live(gev(score=None, start=old.strftime("%Y-%m-%dT%H:%M:%SZ"))).just_started)
-        self.assertTrue(watch.gamma_to_live(gev(score="1-0")).just_started)
+        self.assertEqual((m.id, m.p1, m.p2, m.tournament, m.qual), ("pm:1", "Sameeksha Shroff", "Pei Chi Lee", "W15 Singapore", True))
+        start = datetime.datetime(2026, 12, 14, 15, 37, 31, tzinfo=datetime.timezone.utc).astimezone().strftime("%H:%M")
+        self.assertEqual(m.start, start)
         self.assertFalse(watch.gamma_to_live(gev(qual=False)).qual)
         self.assertEqual(watch.gamma_to_live(gev(teams=False, p2="LARISSA BRIGIDO DOUEK")).p2, "LARISSA BRIGIDO DOUEK")
         self.assertEqual(watch.gamma_to_live(gev(start="?")).start, "")
@@ -457,11 +397,6 @@ class Gamma(TmpCase):
         x = gev()
         x["eventMetadata"] = {"league": "itf"}                              # league не «W…» — турнір із title
         self.assertEqual(watch.gamma_to_live(x).tournament, "W15 Singapore")
-
-    def test_score(self):
-        self.assertEqual(watch._gamma_sets("7-6(5), 3-6, 10-8"), (("7", "6"), ("3", "6"), ("10", "8")))
-        self.assertEqual(watch._gamma_sets(None), ())
-        self.assertEqual(watch._gamma_sets("?"), ())
 
     def test_url(self):
         now = datetime.datetime(2026, 12, 14, 12, tzinfo=datetime.timezone.utc)
@@ -508,14 +443,15 @@ class Gamma(TmpCase):
             code, out, err = run_cli("watch", *args)
         return code, out + err, sent
 
-    def test_default_source_reports_once(self):
+    def test_reports_once_without_score(self):
         watch._LAST_SCHEDULE.clear()
         _c, out, sent = self.run_watch([[gev(), gev("2", live=False, p1="Rira Kosaka")]], "--once", "--telegram")
         self.assertEqual(len(sent), 1)
-        self.assertIn("🎾 Уже идёт: Sameeksha Shroff — Pei Chi Lee", sent[0])
-        self.assertIn("W15 Singapore · квалификация · счёт 6:2 2:0", sent[0])
+        self.assertIn("🎾 В лайве: Sameeksha Shroff — Pei Chi Lee", sent[0])
+        self.assertIn("W15 Singapore · квалификация · начало ", sent[0])
         self.assertNotIn("Kosaka", sent[0])
-        self.assertIn("Лайв Betclic: https://www.betclic.pl/live", sent[0])           # там ставить
+        for gone in ("счёт", "betclic", "Начался", "Уже идёт"):                         # власнику важливий лише факт лайву
+            self.assertNotIn(gone, sent[0])
         with open(watch.SEEN_FILE, encoding="utf-8") as f:
             self.assertEqual(list(json.load(f)), ["pm:1"])
         self.assertEqual(self.run_watch([[gev()]], "--once", "--telegram")[2], [])

@@ -1,10 +1,10 @@
-"""watch: уведомление о начале матчей женского ITF (в том числе квалификации).
+"""watch: уведомление о выходе в лайв матчей женского ITF (в том числе квалификации).
 
-Источник по умолчанию — открытый API Polymarket Gamma (решение владельца 14.12.2026): серия ITF, у идущего матча есть
-live, счёт и startTime. Из Польши он доступен только через VPN владельца; бот блокировку не обходит. Запасной источник — открытая
-страница Betclic /live (--source betclic). Время начала постоянно переносят: сигналом служит сам признак «идёт», а не
-расписание. Без входа, без ключей и без ставок; цены и кэфы не читаются, прогноз берётся из predictions.csv. Если сервис
-отказывает (401/403), наблюдение останавливается: отказ не обходим.
+Источник — открытый API Polymarket Gamma (решение владельца 14.12.2026): серия ITF, у идущего матча есть live и
+startTime. Из Польши он доступен только через VPN владельца; бот блокировку не обходит. Время начала постоянно переносят:
+сигналом служит сам признак «идёт», а не расписание. Без входа, без ключей и без ставок; цены не читаются, прогноз берётся
+из predictions.csv. Если сервис отказывает (401/403), наблюдение останавливается: отказ не обходим. Страница Betclic /live
+как источник убрана 14.12.2026: с VPN она отвечает 403, а счёт владельцу не нужен.
 """
 import argparse, csv, datetime, gzip, http.client, json, os, re, sys, time, urllib.error, urllib.request, zlib
 from collections.abc import Callable
@@ -25,22 +25,15 @@ GAMMA_SERIES = "11634"                                # серия ITF; тег I
 GAMMA_PAGE = 100                                      # больше 50 — ответ только в gzip (Accept-Encoding есть в fetch)
 GAMMA_PAGES = 10                                      # потолок страниц за опрос: 1000 событий за PRED_DAYS дней
 GAMMA_FIELDS = ("id", "title")                        # live есть только у начавшихся матчей
-SITE = "https://www.betclic.pl"
-LIVE_URL = SITE + "/live"                             # все виды спорта, только то, что идёт сейчас
-TENNIS_URL = SITE + "/tenis-stennis"  # первые 20 матчей тенниса, лайв сверху: страховка при длинном списке
-LIVE_CHECKED = 30  # при 30 матчах страница отдавала весь лайв; при большем не проверено
 SCHEDULE_FILE = os.path.join(HERE, "schedule.json")  # расписание утреннего auto --prepare
 SEEN_FILE = os.path.join(HERE, "watch_seen.json")     # {id матча источника: день уведомления} — чтобы не повторяться
 SEEN_DAYS = 3
-MIN_INTERVAL = 30                                     # секунд: чаще одну страницу не спрашивать
+MIN_INTERVAL = 30                                     # секунд: чаще сервис не спрашивать
 MAX_PAUSE = 600
 FAILS_ALERT = 5                                       # столько сбоев подряд — сообщить, что уведомлений сейчас нет
 PRED_DAYS = 3  # прогноз перенесённого матча ищется в стольких днях от сегодняшнего
-JUST_STARTED = 20 * 60                                # секунд от начала: без счёта матч ещё «начался», а не «идёт»
 BATCH = 10                                            # матчей в одном сообщении: короче предела Telegram
-FIELDS = ("matchId", "isLive", "contestants", "competition")
 _COLORS = {v: k for k, v in _pred.REL_CODES.items()}
-_STATE_RE = re.compile(r'<script id="ng-state" type="application/json">(.*?)</script>', re.S)
 
 
 class WatchError(Exception):
@@ -63,27 +56,10 @@ class LiveMatch:
     tournament: str
     qual: bool
     start: str          # ЧЧ:ММ местного времени или ''
-    sets: tuple[tuple[str, str], ...]
-    points: tuple[str, str]
-    since: float | None = None   # начало (unix-время) — для «начался ли только что», когда счёта нет
-
-    @property
-    def just_started(self) -> bool:
-        """Идёт первый сет и сыграно не больше одного гейма. Счёта нет вовсе — по времени начала (JUST_STARTED)."""
-        if not self.sets and not any(self.points) and self.since is not None:
-            return time.time() - self.since <= JUST_STARTED
-        return len(self.sets) <= 1 and sum(int(x) for s in self.sets for x in s if x.isdigit()) <= 1
-
-    @property
-    def score(self) -> str:
-        if not self.sets and not any(self.points):
-            return "нет данных"
-        games = " ".join(f"{a}:{b}" for a, b in self.sets or (("0", "0"),))
-        return games + (f" ({self.points[0]}:{self.points[1]})" if any(self.points) else "")
 
 
 # ---------- источник ----------
-def fetch(url: str, site: str = "Betclic") -> str:
+def fetch(url: str, site: str = "Polymarket") -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "itf-bot", "Accept-Encoding": "gzip"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -100,85 +76,6 @@ def fetch(url: str, site: str = "Betclic") -> str:
         return (gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body).decode("utf-8")
     except (OSError, EOFError, UnicodeDecodeError, zlib.error) as e:
         raise WatchError(f"ответ не читается: {e}")
-
-
-def page_matches(html: str) -> list[dict]:
-    """Матчи из JSON, встроенного в страницу. Формат не тот — WatchError: пустой список означал бы «матчей нет»."""
-    m = _STATE_RE.search(html)
-    try:
-        state = json.loads(m.group(1)) if m else None
-    except ValueError:
-        state = None
-    if not isinstance(state, dict):
-        raise WatchError("на странице нет встроенных данных: формат сайта изменился")
-    out, found = [], False
-    for v in state.values():
-        resp = v.get("response") if isinstance(v, dict) else None
-        p = resp.get("payload") if isinstance(resp, dict) else None
-        if not isinstance(p, dict):
-            continue
-        if isinstance(p.get("matches"), list):
-            found, out = True, out + p["matches"]
-        elif isinstance(p.get("filters"), dict) and not p["filters"].get("sports"):
-            found = True                              # лайв пуст: блок страницы есть, видов спорта в нём нет
-    if not found:
-        raise WatchError("на странице нет списка матчей: формат сайта изменился")
-    good = [x for x in out if isinstance(x, dict) and all(x.get(k) is not None for k in FIELDS)]
-    if len(good) * 2 < len(out):
-        raise WatchError("у матчей нет нужных полей: формат сайта изменился")
-    return good
-
-
-def is_women_itf(tournament: str) -> bool:
-    """«ITF W15 Monastir Kwalifikacje» — да; «ITF M15 …», «UTR … Kobiety», WTA и пары («Debel») — нет."""
-    other = re.search(r"\b[MJ]\d{2,3}\b|\bdebel\b|mężczy", tournament, re.I)
-    return bool(re.search(r"\bITF\b", tournament) and not other)
-
-
-def _pair(d: object) -> tuple[str, str]:
-    d = d if isinstance(d, dict) else {}
-    return str(d.get("contestant1") or "0"), str(d.get("contestant2") or "0")
-
-
-def to_live(x: dict) -> LiveMatch | None:
-    """Запись Betclic -> LiveMatch; не теннис, не лайв, не женский ITF или пары -> None."""
-    comp = x.get("competition") or {}
-    tour = str(comp.get("name") or "").strip()
-    names = [str(c.get("name") or "").strip() for c in x.get("contestants") or []]
-    if (x.get("isLive") is not True or (comp.get("sport") or {}).get("code") != "tennis" or not is_women_itf(tour)
-            or not x.get("matchId") or len(names) != 2 or not all(names) or any("/" in n for n in names)):
-        return None
-    try:
-        start = (datetime.datetime.fromisoformat(str(x.get("matchDateUtc"))[:19]).replace(tzinfo=datetime.timezone.utc)
-                 .astimezone().strftime("%H:%M"))
-    except (ValueError, OverflowError, OSError):
-        start = ""
-    sb = x.get("scoreboard") or {}
-    sets = [_pair(s.get("score")) for s in sb.get("endedPeriodScore") or []]
-    if sb.get("currentPeriodScore"):
-        sets.append(_pair(sb["currentPeriodScore"].get("score")))
-    qual = bool(re.search(r"kwalif|qualif", tour, re.I))
-    return LiveMatch(str(x["matchId"]), names[0], names[1], re.sub(r"^ITF\s+|\s+Kwalifikacje$", "", tour), qual, start,
-                     tuple(sets), _pair(sb.get("currentScore")))
-
-
-def _safe_live(x: dict) -> LiveMatch | None:
-    """Одна непонятная запись (например, футбол без команд) не срывает опрос."""
-    try:
-        return to_live(x)
-    except (AttributeError, KeyError, TypeError) as e:
-        _say(f"✘ матч {x.get('matchId')} пропущен: {type(e).__name__}")
-        return None
-
-
-def live_matches() -> list[LiveMatch]:
-    raw = page_matches(fetch(LIVE_URL))
-    if len(raw) > LIVE_CHECKED:
-        try:
-            raw = raw + page_matches(fetch(TENNIS_URL))
-        except (WatchError, Refused) as e:            # основной список уже есть: не терять его
-            _say(f"✘ страница тенниса: {e}; список только с {LIVE_URL}")
-    return list({m.id: m for m in map(_safe_live, raw) if m}.values())
 
 
 # ---------- источник Polymarket Gamma ----------
@@ -215,16 +112,6 @@ def gamma_events() -> list[dict]:
 _GAMMA_TITLE = re.compile(r"^\s*(?P<tour>[^:]+):\s*(?P<p1>.+?)\s+vs\.?\s+(?P<p2>.+?)\s*$")
 
 
-def _gamma_sets(score: object) -> tuple[tuple[str, str], ...]:
-    """'6-2, 2-0' -> (('6','2'), ('2','0')); тай-брейк '7-6(5)' — без скобок; непонятное — пусто."""
-    out = []
-    for part in str(score or "").split(","):
-        m = re.fullmatch(r"\s*(\d+)(?:\(\d+\))?-(\d+)(?:\(\d+\))?\s*", part)
-        if m:
-            out.append((m.group(1), m.group(2)))
-    return tuple(out)
-
-
 def gamma_to_live(x: dict) -> LiveMatch | None:
     """Событие Gamma -> LiveMatch; не идёт сейчас (или уже закончено), не женский ITF (W15…W100) или пары -> None.
     Турнир — eventMetadata.league, а если там не «W…» — начало title."""
@@ -241,7 +128,7 @@ def gamma_to_live(x: dict) -> LiveMatch | None:
     ts = parse_start_ts(x.get("startTime"))
     start = datetime.datetime.fromtimestamp(ts).strftime("%H:%M") if ts is not None else ""
     qual = "qualifying" in str(x.get("description") or "").lower()
-    return LiveMatch(f"pm:{x['id']}", names[0], names[1], tour, qual, start, _gamma_sets(x.get("score")), ("", ""), ts)
+    return LiveMatch(f"pm:{x['id']}", names[0], names[1], tour, qual, start)
 
 
 def _safe_gamma(x: dict) -> LiveMatch | None:
@@ -254,10 +141,6 @@ def _safe_gamma(x: dict) -> LiveMatch | None:
 
 def gamma_matches() -> list[LiveMatch]:
     return list({m.id: m for m in map(_safe_gamma, gamma_events()) if m}.values())
-
-
-SOURCES: dict[str, tuple[str, Callable[[], list[LiveMatch]]]] = {
-    "gamma": ("Polymarket", gamma_matches), "betclic": ("Betclic", lambda: live_matches())}
 
 
 # ---------- пары из расписания и прогнозов ----------
@@ -304,7 +187,7 @@ def player_level(live: str, planned: str, links: Links) -> str:
 
 
 def same_tournament(a: str, b: str) -> bool:
-    """Та же категория (w15) и общее слово города или его начало: Betclic пишет города по-польски ('Ołomuniec').
+    """Та же категория (w15) и общее слово города или его начало: города бывают в местном написании ('Ołomuniec').
     Частицы, номера ('de', '2') и общие начала городов ('San', 'Port') городом не считаются."""
     wa, wb = (set(fold_words(x)) - _TOUR_SKIP for x in (a, b))
     la, lb = ({w for w in s if re.fullmatch(r"w\d{2,3}", w)} for s in (wa, wb))
@@ -428,7 +311,7 @@ def _forecast_line(m: LiveMatch, r: dict, star_ok: bool = True) -> str:
 
 
 def _names_line(f: Found) -> str:
-    """Чем написание у бота отличается от Betclic."""
+    """Чем написание у бота отличается от источника лайва."""
     p = f.plan
     if f.level == PROBABLE:
         return f"⚠ Вероятно, у бота это пара {p.p1} — {p.p2} (тот же турнир, совпала одна игрок; соперница другая?)"
@@ -451,8 +334,8 @@ def match_text(m: LiveMatch, fc: Found | None, sc: Found | None = None, read_pre
     игрок без опечатки: «вероятная» пара или имя с опечаткой могут быть другим матчем."""
     star = (fc is not None and fc.level != PROBABLE and all(lv != TYPO for *_n, lv in fc.diff)
             and _starred(fc.plan.row or {}))
-    head = f"🎾 {'⭐ ' if star else ''}{'Начался' if m.just_started else 'Уже идёт'}: {m.p1} — {m.p2}"
-    info = [m.tournament, "квалификация" if m.qual else "основная сетка", f"счёт {m.score}"]
+    head = f"🎾 {'⭐ ' if star else ''}В лайве: {m.p1} — {m.p2}"
+    info = [m.tournament, "квалификация" if m.qual else "основная сетка"]
     if m.start:
         info.append(f"начало {m.start}")
     lines = [head, " · ".join(info)]
@@ -550,7 +433,7 @@ def _say(text: str) -> None:
 def check_once(a: argparse.Namespace, seen: dict[str, str], send: Callable[[str], tuple[bool, str]] | None) -> int:
     """Один опрос -> сколько матчей женского ITF в лайве. Новые показывает и отправляет; в seen матч попадает, только
     когда сообщение ушло (сбой Telegram — повтор при следующем опросе). Без send файл не меняется: это просмотр."""
-    live = SOURCES[a.source][1]()
+    live = gamma_matches()
     today = datetime.date.today()
     new = [m for m in live if m.id not in seen and (m.qual or not a.qual)]
     if not new:
@@ -565,7 +448,7 @@ def check_once(a: argparse.Namespace, seen: dict[str, str], send: Callable[[str]
     for i in range(0, len(found), BATCH):
         part = found[i:i + BATCH]
         text = "\n\n".join(match_text(m, fc, sc, rows is not None, sched is not None) for m, fc, sc in part)
-        ok, why = send(f"{text}\n\nЛайв Betclic: {LIVE_URL}") if send else (True, "")  # там владелец ставит
+        ok, why = send(text) if send else (True, "")
         _say("\n" + text)  # после отправки: выделение мышью в консоли Windows останавливает вывод
         if not ok:
             _say(f"✘ {why}; повторю при следующем опросе")
@@ -587,7 +470,7 @@ def _loop(a: argparse.Namespace, send: Callable[[str], tuple[bool, str]] | None)
         try:
             n = check_once(a, seen, send)
             if n != last:
-                _say(f"женский ITF в лайве ({SOURCES[a.source][0]}): {n}")
+                _say(f"женский ITF в лайве Polymarket: {n}")
             if alerted and send:
                 alerted = not send("Наблюдение за матчами снова работает.")[0]
             fails, last = 0, n
@@ -617,8 +500,7 @@ def watch_cmd(a: argparse.Namespace) -> None:
     try:
         with file_lock(SEEN_FILE + ".lock", timeout=0):
             if not a.once:
-                where = "Polymarket Gamma, серия ITF (нужен VPN)" if a.source == "gamma" else LIVE_URL
-                _say(f"Слежу: {where}, опрос раз в {a.interval} с. Остановить — Ctrl+C.")
+                _say(f"Слежу: Polymarket Gamma, серия ITF (нужен VPN), опрос раз в {a.interval} с. Остановить — Ctrl+C.")
             _loop(a, send)
     except LockTimeout:
         sys.exit("watch уже запущен в другом окне")
